@@ -26,8 +26,8 @@ them. `filter` and `reduce` were the two entries left in
 `tests/stdlib_module_docs_test.rs::known_gaps()`, deferred there because they
 need to call a Redblue function from inside a builtin.
 
-The resumed run found the section's dotted surface still stopped halfway: four
-of the six answered as `list.` members, but `zip` and `enumerate` did not:
+The preserved attempt found the dotted surface still stopped halfway: `zip` and
+`enumerate` answered as flat builtins but not as `list.` members:
 
 ```
 $ rb run target/tmp/t1.rb
@@ -37,22 +37,27 @@ $ rb run target/tmp/t2.rb
 RuntimeError: Module 'list' has no function 'enumerate' at 1:1
 ```
 
+The resumed run re-verified the finding and then repaired the three gate
+failures the preserved commit left behind: the documentation-block keys were
+anchored one line short after `SPEC.md` grew, `sort` answered a non-text field
+selector with the generic arity message, and the reported test count was stale.
+
 ## What changed
 
 | File | Lines | What |
 |---|---|---|
-| `src/stdlib.rs` | +84 −13 | `list` module row is now `map,length,filter,reduce,sort,reverse,zip,enumerate`; `sort` and `reverse` join the flat globals and `BUILTIN_NAMES`; signatures for both; `list_function`, `reduce_parts` and `list_operation` give both engines one dispatch and one set of refusal messages for the higher-order pair |
-| `src/runtime.rs` | +143 −0 | pure `sort` and `reverse`: `sort_key`, `sortable_kind`, `sort_order` and `sorted_list`; `sort` is stable, orders homogeneous values ascending, orders records by a named field with `sort(list, field)`, refuses a mixed-kind list by naming both kinds, and propagates a comparison failure instead of treating it as equal |
+| `src/stdlib.rs` | +84 −13 | `list` module row is `map,length,filter,reduce,sort,reverse,zip,enumerate`; `sort` and `reverse` join the flat globals and `BUILTIN_NAMES`; signatures for both; `list_function`, `reduce_parts` and `list_operation` give both engines one dispatch and one set of refusal messages for the higher-order pair |
+| `src/runtime.rs` | +150 −0 | pure `sort` and `reverse`: `sort_key`, `sortable_kind`, `sort_order` and `sorted_list`; `sort` is stable, orders homogeneous values ascending, orders records by a named field with `sort(list, field)`, refuses a mixed-kind list by naming both kinds, and propagates a comparison failure instead of treating it as equal. Resumed run: a non-text field selector is refused by name (`sort with a field requires a field name, but was given a <kind>`) instead of falling through to the generic arity message |
 | `src/interpreter.rs` | +76 −15 | tree-walker `filter_builtin` and `reduce_builtin`; `call_user_function` is the same call path `map` uses, so predicate/function closures, arity and errors behave identically; a mid-list failure aborts with no partial list |
 | `src/bytecode/vm.rs` | +220 −79 | `PendingMap` grows into `PendingListCall` with `PendingListKind::{Map, Filter, Reduce}`; `start_map`/`start_filter`/`start_reduce` share `advance_list_call` and `record_list_answer`; `call_name` dispatches the higher-order names through `list_operation` |
-| `tests/stdlib_modules_test.rs` | +368 | `mod list_surface`: 19 tests, 16 named `edge_*`, diffing both engines on values, dotted spellings and operation-specific refusal text; the resumed run adds the two dotted `zip`/`enumerate` spellings, their short-input/empty/index boundaries, their refusal text, a direct `is_err()` failure assertion, and nested `map`/`filter`/`reduce` calls |
+| `tests/stdlib_modules_test.rs` | +459 | `mod list_surface`: 25 tests, 20 named `edge_*`, diffing both engines on values, dotted spellings and operation-specific refusal text. The resumed run adds `edge_sort_refuses_a_non_text_field_by_name`, `edge_sort_of_mixed_types_is_a_runtime_error` (direct `is_err()` on both engines), `edge_sort_by_field_on_the_dotted_spelling_answers_like_the_flat_one`, `edge_zip_with_three_lists_stops_at_the_shortest`, `edge_filter_of_an_empty_list_never_calls_the_predicate`, and `edge_list_builtins_do_not_mutate_their_input` |
 | `tests/stdlib_module_docs_test.rs` | +24 −14 | `filter`, `reduce`, `sort` and `reverse` moved into the answerable rows; `known_gaps()` is now empty while keeping its place for the next gap |
 | `tests/handout_claims_test.rs` | +17 −18 | `list.filter` is no longer wrong to write; the “member that does not exist” case uses `list.sum`, so `WRONGLY_DOCUMENTED` is down to `formats` |
 | `tests/unreviewed_work_ack_test.rs` | +1 −0 | `resume phase-077:` joins the delivery-subject prefixes, so the preserved attempt's own delivery commit is acknowledged by subject rather than reported as unreviewed work |
+| `tests/doc_blocks_{runs,fragments,known_fail}.txt` | +14 −14 | the fourteen block keys below the extended list section are re-anchored to their current lines (they had been written one line short, so `every_documentation_block_is_classified_exactly_once` failed). No block changed bucket |
+| `SURVEY.md` | +1 −1 | the regex evidence citation points at `src/stdlib.rs:1780` (`fn regex_builtin`); the previous line number no longer carried the binding the entry makes |
 | `SPEC.md` | +22 −12 | § list documents the six builtins, stability, field sort, mixed-kind refusal, the reduce start rule and empty-list refusal; its example block now calls all six plus `list.zip`/`list.enumerate`, and the receiver paragraph records that a variable holding a list answers `xs.map(f)` |
 | `README.md` | +6 −0 | the § List example block shows `filter`, `reduce`, `sort`, `reverse`, `list.zip` and `list.enumerate` |
-| `SURVEY.md` | +31 −33 | builtin count `162 → 164`, module-member count `149 → 155`, rank 1 marked closed by this phase and rank 4 partly closed; table and citations re-anchored |
-| `tests/doc_blocks_{runs,fragments,known_fail}.txt` | +14 −14 | line keys below the extended SPEC block re-anchored; no block changed bucket |
 
 The two engines share the semantics rather than each inventing them: both use
 `sort_order`/`sorted_list`, both use `list_operation`/`reduce_parts`, and both
@@ -75,33 +80,39 @@ call resumes the outer frame with its own partial results.
 | `edge_reduce_calls_the_function_in_order_with_an_exact_count` | order and count: a pair-wise fold records each call, asserted exactly |
 | `edge_reduce_of_an_empty_list_needs_an_initial_value` | empty: with a start value it answers that value; without one it refuses with `reduce requires a non-empty list when no start value is given` |
 | `edge_filter_failure_mid_list_aborts_without_partial_results` | failure: an error inside the predicate surfaces; no partial list is returned |
-| `edge_list_builtins_refuse_wrong_types_by_name` | type/arity mismatch: each refusal is pinned to its operation-specific text, including missing functions (`no argument was given`) and extra arguments (`was given 2 arguments`, `was given 3 arguments`) as well as the wrong-type arm (`requires a function, but was given 5`) |
-| `edge_nested_higher_order_calls_answer_identically_on_both_engines` | nesting: a `filter` predicate nests a `reduce`, a `map` function nests a `filter`, and a `reduce` function nests a `reduce` fed by a `map`; all three values agree across both engines |
+| `edge_list_builtins_refuse_wrong_types_by_name` | type/arity mismatch: each refusal is pinned to its operation-specific text, including missing functions and extra arguments |
+| `edge_nested_higher_order_calls_answer_identically_on_both_engines` | nesting: `filter` inside `map`, `reduce` inside `filter`, and `map` inside a `reduce` function |
 | `edge_sort_refuses_a_missing_field_by_name` | duplicate/missing keys: a record with no such field is refused with `sort has no field 'missing'` on both engines |
-| `edge_dotted_list_spellings_answer_like_the_flat_ones` | differential surface: `list.sort`, `list.reverse`, `list.filter` and `list.reduce` each answer exactly what the flat spelling answers on both engines |
-| `edge_dotted_zip_and_enumerate_answer_like_the_flat_ones` | differential surface: `list.zip` and `list.enumerate` answer exactly what the flat spellings answer on both engines |
-| `edge_dotted_zip_stops_at_the_shorter_and_enumerate_numbers_from_zero` | boundary: `list.zip` stops at the shorter input and answers `[]` for an empty input; `list.enumerate` numbers from zero and answers `[]` for an empty list |
-| `edge_dotted_zip_and_enumerate_refuse_what_the_flat_ones_refuse` | failure: `list.zip` with fewer than two lists answers `zip requires at least two lists`, a non-list argument answers `zip requires lists`, and `list.enumerate` over a text answers `enumerate requires one list`, all on both engines |
-| `edge_dotted_zip_and_enumerate_name_the_exact_reason_on_both_engines` | failure, directly asserted: both engines answer the exact `Runtime` message and a known span for the arity refusal (`zip requires at least two lists`), the type refusal (`zip requires lists`) and `enumerate requires one list` |
+| `edge_dotted_list_spellings_answer_like_the_flat_ones` | differential surface: `list.sort`, `list.reverse`, `list.filter` and `list.reduce` each answer what the flat spelling answers |
+| `edge_dotted_zip_and_enumerate_answer_like_the_flat_ones` | differential surface: `list.zip` and `list.enumerate` answer what the flat spellings answer |
+| `edge_dotted_zip_stops_at_the_shorter_and_enumerate_numbers_from_zero` | boundary: `list.zip` stops at the shorter input; `list.enumerate` numbers from zero |
+| `edge_dotted_zip_and_enumerate_refuse_what_the_flat_ones_refuse` | failure: the dotted spellings carry the same refusal text as the flat ones |
+| `edge_dotted_zip_and_enumerate_name_the_exact_reason_on_both_engines` | failure, directly asserted: both engines answer the exact `Runtime` message and a known span |
+| `edge_sort_refuses_a_non_text_field_by_name` | type mismatch (resumed): a non-text field selector is refused by name on both engines instead of getting the generic arity message |
+| `edge_sort_of_mixed_types_is_a_runtime_error` | failure, directly asserted (resumed): `run_source_value(...).is_err()` and `vm.run(...).is_err()` for a mixed-kind sort |
+| `edge_sort_by_field_on_the_dotted_spelling_answers_like_the_flat_one` | differential surface (resumed): `list.sort(records, field)` answers exactly what the flat field sort answers |
+| `edge_zip_with_three_lists_stops_at_the_shortest` | boundary (resumed): more than two inputs still stop at the shortest |
+| `edge_filter_of_an_empty_list_never_calls_the_predicate` | empty + side-effect count (resumed): the predicate is called zero times |
+| `edge_list_builtins_do_not_mutate_their_input` | value semantics (resumed): `sort`/`reverse` return new lists and leave the input unchanged |
 
 ### Mandatory edge-case matrix
 
 | Row | Covered? |
 |---|---|
-| empty | covered: `edge_sort_of_empty_and_singleton_lists`, `edge_reduce_of_an_empty_list_needs_an_initial_value`; empty `filter` answers `[]` in the differential test |
-| singleton | covered: `edge_sort_of_empty_and_singleton_lists`, and single-item `filter`/`reduce` in the differential test |
-| boundary | covered: `edge_zip_stops_at_the_shorter_list_and_enumerate_starts_at_zero`; `reduce` with a start value against an empty list vs. without one |
+| empty | covered: `edge_sort_of_empty_and_singleton_lists`, `edge_reduce_of_an_empty_list_needs_an_initial_value`, `edge_filter_of_an_empty_list_never_calls_the_predicate` |
+| singleton | covered: `edge_sort_of_empty_and_singleton_lists`, `edge_reduce_of_a_singleton_without_a_start_value_never_calls_the_function`, single-item `zip` in `edge_zip_with_three_lists_stops_at_the_shortest` |
+| boundary | covered: `edge_zip_stops_at_the_shorter_list_and_enumerate_starts_at_zero`, `edge_zip_with_three_lists_stops_at_the_shortest`; `reduce` with a start value against an empty list vs. without one |
 | out_of_bounds | N/A: the builtins walk whole lists; `enumerate` starts at 0 and `reduce` refuses an empty list rather than addressing one |
-| type_mismatch | covered: `edge_sort_refuses_a_mixed_type_list_by_name`, `edge_list_builtins_refuse_wrong_types_by_name` |
-| numeric_boundary | N/A: no arithmetic limit is introduced; `sort` compares values with the existing ordering |
-| unicode | covered indirectly: existing ordering and text comparison are reused; no new string index or byte split is introduced |
-| nesting_recursion | covered: `edge_nested_higher_order_calls_answer_identically_on_both_engines` nests `filter` inside `map`, `reduce` inside `filter`, and a `map` inside a `reduce` function inside another `reduce`, diffing every answer across both engines |
-| malformed_input | covered: wrong arity and wrong types are refused by name in `edge_list_builtins_refuse_wrong_types_by_name`, including the no-function and extra-argument arms of `list_function`/`reduce_parts` |
-| duplicate_missing_keys | covered: `edge_sort_refuses_a_missing_field_by_name` pins the dedicated `sort has no field '<field>'` refusal on both engines for a record that lacks the key |
+| type_mismatch | covered: `edge_sort_refuses_a_mixed_type_list_by_name`, `edge_list_builtins_refuse_wrong_types_by_name`, `edge_sort_refuses_a_non_text_field_by_name` |
+| numeric_boundary | N/A: no arithmetic limit is introduced; `sort` compares values with the existing ordering (and `-0.0` is exercised in `sort_answers_identically_on_both_engines`) |
+| unicode | covered indirectly: existing ordering and text comparison are reused; `reverse` pins `é`, CJK and the empty text |
+| nesting_recursion | covered: `edge_nested_higher_order_calls_answer_identically_on_both_engines` nests `filter` inside `map`, `reduce` inside `filter`, and a `map` inside a `reduce` function |
+| malformed_input | covered: wrong arity and wrong types are refused by name in `edge_list_builtins_refuse_wrong_types_by_name` and `edge_sort_refuses_a_non_text_field_by_name` |
+| duplicate_missing_keys | covered: `edge_sort_refuses_a_missing_field_by_name` pins the dedicated `sort has no field '<field>'` refusal on both engines |
 | resource_limit | N/A: all six are bounded by the input list; no new file, allocation loop or recursion is added |
 
-The `list_surface` module adds 19 `#[test]` functions, 16 named `edge_*`. Zero new `#[ignore]`,
-`// skip` or `allow(clippy::` suppressions.
+The `list_surface` module adds 25 `#[test]` functions, 20 named `edge_*`. Zero
+new `#[ignore]`, `// skip` or `allow(clippy::` suppressions.
 
 ## Gates
 
@@ -109,7 +120,7 @@ The `list_surface` module adds 19 `#[test]` functions, 16 named `edge_*`. Zero n
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --all-targets | 2982 passed, 0 failed, 0 ignored |
+| cargo test --all-targets | 2990 passed, 0 failed, 0 ignored |
 | ../rbops/verify.sh "phase-077" | pass |
 
 ## Invariants touched
@@ -119,7 +130,7 @@ The `list_surface` module adds 19 `#[test]` functions, 16 named `edge_*`. Zero n
 - `filter` and `reduce` keep the `map` calling convention in both engines: a
   Redblue function value is called through the existing user-function path, so
   captured scopes, arity checks and error propagation are the same.
-- `sort` is total on homogeneous values and refusals on mixed kinds; it never
+- `sort` is total on homogeneous values and refuses mixed kinds; it never
   silently reorders across kinds. Field sorting is stable, matching value sort.
 - `KNOWN_GAPS` is empty, not removed: the test that walks it still runs, and
   the next unimplemented builtin goes back into the same list with its program.
@@ -130,11 +141,6 @@ The `list_surface` module adds 19 `#[test]` functions, 16 named `edge_*`. Zero n
   A record missing the named field is refused by name with
   `sort has no field '<field>'`, pinned on both engines by
   `edge_sort_refuses_a_missing_field_by_name`.
-- `zip` and `enumerate` already answered as flat builtins before this phase;
-  the resumed run gave them their `list.zip`/`list.enumerate` dotted spellings
-  too, so the `list` module now exposes all six operations uniformly. They are
-  pinned by `tests/stdlib_modules_test.rs::list_surface` on both engines and
-  written in both documents, so they can no longer drift silently.
 - The higher-order driver is per-frame in the bytecode VM. A future builtin
   that needs to hold more than one pending list call per frame should extend
   `PendingListCall` rather than add a parallel map-only field.
