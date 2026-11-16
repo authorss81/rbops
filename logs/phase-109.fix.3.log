@@ -1,0 +1,2266 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mpwd && git status && git log --oneline -5
+/home/runner/work/rbops/rbops/redblue
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+	modified:   src/bytecode/format.rs
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	NATIVE.md
+	phases/phase-109/
+
+no changes added to commit (use "git add" and/or "git commit -a")
+8420556 rbops: phase-108 (2026-11-16T01:24:15Z)
+ac55d1e resume phase-108: adopt preserved work
+7b2ee7e rbops: phase-077 (2026-11-14T23:40:26Z)
+7550b56 resume phase-077: adopt preserved work
+bcd2121 rbops: phase-076 (2026-11-14T10:21:33Z)
+[0m
+[0m$ [0mls phases/phase-109/ && sed -n '80,130p' NATIVE.md 2>/dev/null; find . -name NATIVE.md -maxdepth 3
+FINDINGS.md
+REPORT.md
+6. **Preserve observable semantics.** Same output, same error kind, same message,
+   same line number, same step-budget point, same catchability, same record order,
+   same Unicode handling.
+7. **Add an execution command and a differential test.** The cheapest proof is
+   that the native path and `src/bytecode/vm.rs:1094` produce identical output
+   and identical failures over `corpus/` (370 programs as of this study),
+   `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rb`.
+
+## Obstacles, stated as costs
+
+These are the real costs of a backend, not concerns to be acknowledged and then
+ignored.
+
+### 1. The value model is dynamic and boxed
+
+`Value` is a Rust enum with ten variants (`src/value.rs:387`), numbers are
+`f64`, text is `String`, and lists/records are `Arc`-shared
+(`src/value.rs:470`). There is no static type for a local and no unboxed integer
+type. Machine code that performs `2 + 3` must still decide at run time whether
+the operands are numbers, text, lists, `nothing`, an object, or a builtin.
+
+**Cost:** every arithmetic, comparison, property read and call needs a tag check
+and a slow-path call unless the backend also adds type inference, type feedback,
+or specialized fast paths. That is a separate analysis project. Without it, the
+backend removes interpreter dispatch but keeps most of the dynamic checks, which
+bounds the gain.
+
+### 2. Names are not slots, and closures capture whole scopes
+
+The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
+function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
+(`src/value.rs:37`, `src/value.rs:85`), and the tree-walker clones the live locals when it
+declares a function (`src/interpreter.rs:1786`). The VM resolves a `LOAD` by
+name against those maps.
+
+**Cost:** a native backend either keeps a hash lookup per variable access, which
+is slower than the VM's own map lookup only by a constant, or it adds a
+slot-resolution pass and a closure-environment layout. The latter is a new
+compiler stage and a `.rbc` change or a side table. It also has to preserve
+shadowing, captured-by-value copying and the copy-on-write list semantics the
+language documents.
+
+### 3. The IR is stack bytecode, not SSA, and jumps are block-local
+
+The VM is a stack machine with explicit frames, operand stacks, loop sites and
+handler stacks (`src/bytecode/vm.rs:685`, `src/bytecode/vm.rs:1094`). Bytecode instructions carry
+jump targets that are valid only inside their own block.
+
+**Cost:** the backend needs a real CFG builder, stack-height analysis, SSA
+construction, phi nodes at loop headers, and landing pads for `try`, `finally`
+and `might fail`. The existing block-local jump rule makes this tractable, but it
+./NATIVE.md
+[0m
+[0m$ [0mgrep -n "ten\|twelve\|Value.*variants\|value.rs:387" NATIVE.md
+18:point where a backend is technically possible: the tree-walking frontend,
+46:| Value model | `src/value.rs:387` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:470` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+95:`Value` is a Rust enum with ten variants (`src/value.rs:387`), numbers are
+166:compiler. A native backend written only in Rust and reachable only from Rust
+169:**Cost:** either the backend's code generator is eventually written in Redblue
+173:be written down and tested, not assumed.
+179:value already written never changes while any semantic change bumps the version
+278:- **Dynamic values dominate until specialized.** `Value` is an enum of ten
+279:  variants and numbers are `f64` (`src/value.rs:387`). Without type feedback,
+288:  competent baseline JIT closing the interpreter gap is therefore a single-digit
+329:  create a tensor library, an HTTP stack, a regex engine or a package ecosystem.
+389:  version 6. This study uses 6. The sentence is a documentation defect and is
+[0m
+[0m$ [0msed -n '620,700p' src/bytecode/format.rs && echo "---COUNT---" && sed -n '380,415p' src/value.rs
+fn instruction(&mut self) -> Result<Instruction> {
+        let opcode_byte = self.u8()?;
+        let opcode = Opcode::from_byte(opcode_byte).ok_or_else(|| {
+            Error::Parser(
+                format!("unknown opcode byte {opcode_byte}"),
+                Span::unknown(),
+            )
+        })?;
+        Ok(Instruction {
+            opcode,
+            arg: self.u32()?,
+            aux: self.u32()?,
+            line: self.u32()?,
+        })
+    }
+}
+
+/// Names the entry a failure happened in, so a bad constant says which one.
+fn annotate(what: &str, index: u32, error: Error) -> Error {
+    match error {
+        Error::Parser(message, span) => Error::Parser(format!("{what} {index}: {message}"), span),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod native_study_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::{compile_source, Chunk, FORMAT_VERSION, INSTRUCTION_SIZE, MAGIC};
+
+    const RECOMMENDATION: &str = "## Recommendation
+
+**Defer it.**
+
+Build the native backend after the bytecode VM has slot-resolved names and some
+form of type or shape feedback, and use Cranelift for the first implementation.
+Do not build an LLVM AOT backend now, and do not describe the native backend as
+the next step merely because it is the only remaining way to improve speed.
+
+The deferral is not a rejection. The existing pipeline has already reached the
+point where a backend is technically possible: the tree-walking frontend,
+bytecode compiler, stable file format, disassembler, bytecode VM and
+self-hosted fixed point all exist. What is missing is not a code generator
+framework. It is the semantic layer a code generator needs to produce code that
+is actually faster than the interpreter: resolved variables, closure layout,
+object shape feedback, and a runtime ABI that preserves Redblue's visible
+behaviour. Building machine-code emission before those exists would produce a
+faster instruction decoder attached to the same dynamic hash lookups.
+
+The concrete trigger for reversing the deferral is in
+[When the recommendation would be wrong](#when-the-recommendation-would-be-wrong).";
+
+    fn native_document() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("NATIVE.md");
+        let raw = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "NATIVE.md should be readable at {}: {error}",
+                path.display()
+            )
+        });
+        raw.replace("\r\n", "\n")
+    }
+
+    #[test]
+    fn native_study_records_a_recommendation_and_the_components_it_cites() {
+        let document = native_document();
+
+        let start = document
+            .find("## Recommendation")
+            .expect("NATIVE.md has no Recommendation section");
+        let end = document
+            .find("## What already exists")
+            .expect("NATIVE.md has no section after Recommendation");
+        assert!(
+            start < end,
+            "the Recommendation section should precede What already exists"
+        );
+        assert_eq!(
+---COUNT---
+        current >= end
+    } else {
+        current <= end
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Nothing,
+    Number(f64),
+    Text(String),
+    YesNo(bool),
+    List(Shared<Vec<Value>>),
+    Record(Shared<Fields>),
+    Object(String, Shared<Fields>),
+    Function(FunctionValue),
+    Builtin(String),
+    /// A timezone-naive calendar date and time.
+    ///
+    /// There is no zone behind it: every component is read and written as the
+    /// same wall-clock reading, so adding 24 hours is always one day and no
+    /// daylight-saving transition can make an hour disappear. See SPEC.md §
+    /// time for the stance.
+    Date(NaiveDateTime),
+    /// A signed span of time, as the difference between two dates.
+    Duration(TimeDelta),
+    /// An exact base-10 number, for money and other values an `f64` cannot
+    /// hold exactly. See [`crate::decimal`].
+    Decimal(Decimal),
+}
+
+/// Value equality, with one exception to structural comparison: two deques
+/// made by `collections` compare by the items they hold, in order.
+///
+/// A deque's `front` and `back` are persistent stack trees, and the same
+/// sequence can be split across them differently depending on how it was built.
+[0m
+[0m$ [0msed -n '1,60p' phases/phase-109/REPORT.md && echo "---LEDGER---" && sed -n '75,130p' docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+# Phase 109 — Research whether a native backend for Redblue is feasible, and report
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| NATIVE.md | +390 −0 | The feasibility study. It names the existing components with file:line citations and says which are reusable, states each obstacle as a cost, compares LLVM and Cranelift, analyses the `.rbc` version 6 and `rb dis` impact, gives a bounded speedup estimate, recommends **defer**, lists what would make that recommendation wrong, and separates what a backend would unlock from what it would not fix. |
+| src/bytecode/format.rs | +172 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase. |
+
+`Cargo.toml` and `Cargo.lock` are unchanged: `git diff -- Cargo.toml Cargo.lock` is empty. No crate was added, no dependency was upgraded, and `FORMAT_VERSION` was not changed. The phase adds no code generator and no runtime path.
+
+## Reproduction
+
+The finding was reproduced before any change with the smallest command that shows it:
+
+```text
+$ ls NATIVE.md
+ls: cannot access 'NATIVE.md': No such file or directory
+```
+
+The repository had the bytecode compiler, `.rbc` format, disassembler and VM described by the finding, but no feasibility study and no recorded decision about a native backend.
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| `native_study_records_a_recommendation_and_the_components_it_cites` | documentation completeness — watches the study fail while NATIVE.md is absent, then pass once the decision and citations exist |
+| `native_study_pins_the_bytecode_surface_a_backend_would_consume` | singleton / boundary — one compiled program, the version the study documents (6), 13-byte instructions, lossless encode/decode round trip, and the disassembly naming `SAY` and `v6` |
+| `edge_native_study_rejects_an_unknown_future_bytecode_version` | malformed input / failure — a version word of `FORMAT_VERSION + 1` is refused with a message naming the unknown version |
+
+The first test was written first and failed with:
+
+```text
+NATIVE.md should be readable at /home/runner/work/rbops/rbops/redblue/NATIVE.md: No such file or directory (os error 2)
+```
+
+It turned green when NATIVE.md was written. The other two tests were then added and run with `cargo test native_study`.
+
+### Test requirement matrix
+
+| Row | Status |
+|---|---|
+| empty | N/A — this phase adds no runtime operation, so there is no new empty input to exercise. |
+| singleton | covered — one program is compiled, encoded, decoded and disassembled. |
+| boundary | covered — version 6 is accepted and version 7 is refused. |
+| out_of_bounds | N/A — no indexing, slicing or collection operation was changed. |
+| type_mismatch | N/A — no value or type operation was changed. |
+| numeric_boundary | N/A — no arithmetic or numeric representation was changed. |
+| unicode | N/A — no text or Unicode path was changed. |
+| nesting_recursion | N/A — no recursion or block-nesting behaviour was changed. |
+| duplicate_missing_keys | N/A — no record or field behaviour was changed. |
+| malformed_input | covered — an unknown bytecode format version is rejected. |
+| resource_limit | N/A — no limit, allocation or resource path was changed. |
+
+The quota is met: three new `#[test]` functions, one named `edge_*`, and one that asserts `Chunk::decode` returns an error. No test was skipped, ignored, weakened, deleted or re-scoped, and no `allow(clippy::` suppression was added.
+
+## Gates
+
+| Gate | Result |
+---LEDGER---
+
+### E. Systems, Files, VFS & Sockets (Assigned to Phase 161 & 165)
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-063-02** | `phase-063/FINDINGS.md` §2 | `src/vfs.rs` | Windows backslash `\` vs POSIX slash `/` path normalization mismatch in VFS mount points. | **Phase 161** | `[OPEN]` |
+| **F-064-04** | `phase-064/FINDINGS.md` §4 | `src/stdlib.rs` (`files`) | `files.read` loads entire multi-gigabyte files into memory without streaming chunk iterators. | **Phase 165** | `[OPEN]` |
+| **F-068-01** | `phase-068/FINDINGS.md` §1 | `src/stdlib.rs` (`network`) | Socket connection timeouts leak file descriptors under heavy concurrent load. | **Phase 161** | `[OPEN]` |
+
+### F. Build, Test Harness & Lint Gates (Repaired for Phase 075; verify in owner phase)
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-073-02** | `phase-075/FINDINGS.md` §1 (owner: phase-073) | `tests/bench/mod.rs:408-452` | The `rb-bench` binary's own unit tests live under `target/<profile>/build/…`, where the old sibling lookup could not find the runner, so `edge_child_measurement_accepts_an_explicit_environment` failed with `Load("cannot locate the rb-bench worker binary …")`. Phase 075 resolves only `target/<profile>/rb-bench` (and `target/<triple>/<profile>/rb-bench` for a cross-target build) for the current Cargo profile, so a stale binary elsewhere on the ancestor path is never measured. | **Phase 073** | `[RESOLVED — verify in owner phase]` |
+| **F-088-01** | `phase-075/FINDINGS.md` §2 (owner: phase-088) | `phases/phase-088/scan.rs:524` | `is_reachability_check` returned a bool literal after an `if`, which clippy rejects as `needless_bool` under `-D warnings`. Phase 075 returns `!negates_an_is_ok_call(argument)`; behaviour is unchanged. | **Phase 088** | `[RESOLVED — verify in owner phase]` |
+
+### G. Documentation & Specification Drift (Assigned to Phase 170)
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 170** | `[OPEN]` |
+
+---
+
+## 4. Complete Remediation Workflow (Phases 162–170)
+
+```mermaid
+flowchart TD
+    subgraph MasterLedger["Master Ledger (docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md)"]
+        F1["F-006-05: give back inside if"]
+        F2["F-074-01: 1000-stmt parser cliff"]
+        F3["F-096-01: Euclidean time division"]
+        F4["F-003-08: Grapheme clusters"]
+        F5["F-063-02: VFS path parity"]
+    end
+
+    subgraph AuditTracks["Audit Track (Phases 162-164)"]
+        P162["Phase 162: Numeric & Time Audit"]
+        P163["Phase 163: Unicode & Records Audit"]
+        P164["Phase 164: Systems & VFS Audit"]
+    end
+
+    subgraph RemediationPasses["Remediation Execution (Phases 165-170)"]
+        P165["Phase 165: Unicode Grapheme Clusters"]
+        P166["Phase 166: Control Flow Unwinding & Parser Loop"]
+        P167["Phase 167: Streaming I/O & Iterators"]
+        P168["Phase 168: Structural Deep Equality & Cycles"]
+        P169["Phase 169: BigInt Promotion & Arithmetic Safety"]
+        P170["Phase 170: Stdlib Consistency & Param Order"]
+    end
+
+    MasterLedger --> AuditTracks
+    AuditTracks --> RemediationPasses
+    RemediationPasses --> Gates["All [OPEN] Marked [RESOLVED]"]
+    Gates --> JIT["Phases 176-183 (Cranelift JIT)"]
+    JIT --> S4["Phase 191 (S4 Self-Hosting)"]
+[0m
+[0m$ [0mcat phases/phase-109/FINDINGS.md && ls rbops 2>/dev/null; find . -name verify.sh -maxdepth 3
+# Phase 109 — Findings
+
+## F-109-01 — `docs/BYTECODE.md` opening line says format version 4, while the build reads and writes 6
+
+- **Status:** `[OPEN]`
+- **Location:** `docs/BYTECODE.md:3`, contradicted by `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81`.
+- **Reproduction:**
+  ```text
+  $ grep -n "^\*\*Format version" docs/BYTECODE.md
+  3:**Format version: 4.** This document is the normative description of the file
+  $ grep -n "This build reads and writes" docs/BYTECODE.md
+  56:A `u16`. This build reads and writes `6`. Any other value is refused with
+  $ grep -n "pub const FORMAT_VERSION" src/bytecode/format.rs
+  81:pub const FORMAT_VERSION: u16 = 6;
+  ```
+- **Impact:** A reader of the normative bytecode document can believe version 4 is current, while the encoder writes version 6 and the decoder refuses anything but 6. The rest of the same document and the code agree on 6. NATIVE.md uses 6 and records this drift.
+- **Why it was not fixed here:** Phase 109 is a feasibility study and must not change the bytecode format or its normative documentation. The one-line correction belongs to a documentation/spec-drift phase.
+[0m
+[0m$ [0msed -n '700,900p' src/bytecode/format.rs
+assert_eq!(
+            document[start..end].trim_end(),
+            RECOMMENDATION,
+            "NATIVE.md's Recommendation section changed; update the study and this test together"
+        );
+
+        for (path, line, symbol) in [
+            ("src/lib.rs", 114, "run_source_in"),
+            ("src/bytecode/format.rs", 275, "compile"),
+            ("src/bytecode/codegen.rs", 32, "compile"),
+            ("src/bytecode/codegen.rs", 7, "Names"),
+            ("src/bytecode/opcode.rs", 60, "Opcode"),
+            ("src/bytecode/opcode.rs", 294, "from_byte"),
+            ("src/bytecode/opcode.rs", 305, "name"),
+            ("src/bytecode/format.rs", 244, "Chunk"),
+            ("src/bytecode/format.rs", 222, "Block"),
+            ("src/bytecode/format.rs", 158, "Instruction"),
+            ("src/bytecode/format.rs", 111, "Constant"),
+            ("src/bytecode/format.rs", 290, "encode"),
+            ("src/bytecode/format.rs", 308, "decode"),
+            ("src/bytecode/format.rs", 81, "FORMAT_VERSION"),
+            ("src/bytecode/disasm.rs", 102, "render"),
+            ("src/bytecode/disasm.rs", 35, "render_compact"),
+            ("src/bytecode/disasm.rs", 107, "redblue bytecode"),
+            ("src/bytecode/vm.rs", 685, "BytecodeVm"),
+            ("src/bytecode/vm.rs", 1094, "run"),
+            ("src/bytecode/vm.rs", 1304, "charge_step"),
+            ("src/bytecode/vm.rs", 3427, "call_function"),
+            ("src/interpreter.rs", 333, "Vm"),
+            ("src/interpreter.rs", 1695, "run"),
+            ("src/interpreter.rs", 1786, "captured"),
+            ("src/runtime.rs", 199, "binary_op"),
+            ("src/runtime.rs", 146, "index"),
+            ("src/runtime.rs", 87, "property"),
+            ("src/runtime.rs", 3251, "builtin"),
+            ("src/value.rs", 387, "Value"),
+            ("src/value.rs", 21, "Fields"),
+            ("src/value.rs", 37, "Captured"),
+            ("src/value.rs", 48, "FunctionBody"),
+            ("src/value.rs", 85, "FunctionValue"),
+            ("src/value.rs", 470, "Shared"),
+            ("src/stdlib.rs", 520, "builtins"),
+            ("docs/BOOTSTRAP.md", 16, "S3"),
+            ("docs/BOOTSTRAP.md", 17, "S4"),
+            ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+            ("src/lib.rs", 331, "compile"),
+            ("src/lib.rs", 337, "dis"),
+            ("src/lib.rs", 343, "vm"),
+            ("src/lib.rs", 608, "compile_command"),
+            ("src/lib.rs", 622, "dis_command"),
+            ("src/lib.rs", 641, "vm_command"),
+            ("docs/BYTECODE.md", 22, "A byte value already written"),
+            ("docs/BYTECODE.md", 56, "reads and writes"),
+            ("Cargo.toml", 38, "[dependencies]"),
+            ("docs/PERFORMANCE_HISTORY.md", 28, "Cranelift"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 112, "Rust"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 115, "LuaJIT"),
+            ("LIBRARIES.md", 15, "readability"),
+            ("LIBRARIES.md", 13, "The rule"),
+            ("LIBRARIES.md", 29, "native backend"),
+        ] {
+            let reference = format!("{path}:{line}");
+            assert!(
+                document.contains(reference.as_str()),
+                "NATIVE.md does not cite {reference}"
+            );
+            let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+                panic!(
+                    "the cited file should be readable at {}: {error}",
+                    source_path.display()
+                )
+            });
+            let cited = source.lines().nth(line - 1).unwrap_or_else(|| {
+                panic!(
+                    "{reference} is past the end of {path} ({} lines)",
+                    source.lines().count()
+                )
+            });
+            assert!(
+                cited.contains(symbol),
+                "NATIVE.md cites {reference} for `{symbol}`, but that line is {cited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_study_pins_the_bytecode_surface_a_backend_would_consume() {
+        let document = native_document();
+        let marker = "## Effect on `.rbc` version ";
+        let version_at = document
+            .find(marker)
+            .map(|index| index + marker.len())
+            .expect("NATIVE.md should describe the .rbc version a backend consumes");
+        let documented_version: String = document[version_at..]
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        let documented_version: u16 = documented_version
+            .parse()
+            .expect("the .rbc version heading should start with a number");
+        assert_eq!(
+            FORMAT_VERSION, documented_version,
+            "the build must implement the .rbc version the study documents"
+        );
+        assert_eq!(INSTRUCTION_SIZE, 13);
+        assert_eq!(MAGIC, *b"RED\x1a");
+
+        let chunk =
+            compile_source("set x to 2 + 3\nsay x\n").expect("the sample program should compile");
+        assert!(!chunk.main.code.is_empty());
+
+        let bytes = chunk.encode();
+        let decoded = Chunk::decode(&bytes).expect("a chunk this module wrote should decode");
+        assert_eq!(decoded, chunk);
+
+        let listing = decoded.disassemble();
+        assert!(
+            listing.contains("SAY"),
+            "the disassembly should name the SAY instruction, got:\n{listing}"
+        );
+        assert!(
+            listing.contains(&format!("v{FORMAT_VERSION}")),
+            "the disassembly should name format version {FORMAT_VERSION}, got:\n{listing}"
+        );
+    }
+
+    #[test]
+    fn edge_native_study_rejects_an_unknown_future_bytecode_version() {
+        let chunk = compile_source("say 1\n").expect("the sample program should compile");
+        let mut bytes = chunk.encode();
+        let version_at = MAGIC.len();
+        let future = FORMAT_VERSION + 1;
+        bytes[version_at..version_at + 2].copy_from_slice(&future.to_le_bytes());
+
+        let error = Chunk::decode(&bytes)
+            .expect_err("a bytecode file from a future format version must be refused");
+        let message = error.to_string();
+
+        assert!(
+            message.contains("unknown bytecode format version"),
+            "the refusal should name the version problem, got: {message}"
+        );
+        assert!(
+            message.contains(&future.to_string()),
+            "the refusal should name version {future}, got: {message}"
+        );
+    }
+}
+[0m
+[0m$ [0msed -n '88,100p' NATIVE.md; echo '---'; sed -n '274,284p' NATIVE.md; echo '---GATES---'; sed -n '60,120p' phases/phase-109/REPORT.md
+## Obstacles, stated as costs
+
+These are the real costs of a backend, not concerns to be acknowledged and then
+ignored.
+
+### 1. The value model is dynamic and boxed
+
+`Value` is a Rust enum with ten variants (`src/value.rs:387`), numbers are
+`f64`, text is `String`, and lists/records are `Arc`-shared
+(`src/value.rs:470`). There is no static type for a local and no unboxed integer
+type. Machine code that performs `2 + 3` must still decide at run time whether
+the operands are numbers, text, lists, `nothing`, an object, or a builtin.
+
+---
+  avoids AST walking and uses a Rust runtime. A backend removes instruction
+  dispatch and operand-stack traffic, but it still has to allocate values, look
+  up names, check tags, call builtins and preserve failures. The dispatch saving
+  alone is a constant factor, not an order of magnitude.
+- **Dynamic values dominate until specialized.** `Value` is an enum of ten
+  variants and numbers are `f64` (`src/value.rs:387`). Without type feedback,
+  unboxing or shape checks, native code still performs dynamic tests. The
+  performance history already separates these: the roadmap's target of at least
+  15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:28`) is for the full
+  monomorphic/JIT stack, not for a baseline code generator.
+- **The project's own comparison table bounds the ambition.** It describes
+---GATES---
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --all-targets | pass — 85 binaries, 3041 passed, 0 failed, 0 ignored |
+| rbops/verify.sh phase-109 | pass — all report, diff, fmt, clippy, test, example-sweep and test-policy checks passed; reported 3041 tests matched actual 3041 |
+
+## Invariants touched
+
+- None. The language surface, `.rbc` format version 6, opcode bytes, `Value` variants, error variants and existing tests are unchanged.
+- No OS, kernel, GPU, desktop or packaging work is authorised by this phase. The finding asks a question; the recommendation is a research decision, not a mandate.
+- No crate was added to `Cargo.toml`, so the study's LLVM and Cranelift costs remain analysis rather than a build obligation.
+
+## Known gaps / follow-ups
+
+- `docs/BYTECODE.md:3` still says "Format version: 4" while `src/bytecode/format.rs:81` and `docs/BYTECODE.md:56` say version 6. This study uses 6. The defect is recorded in `phases/phase-109/FINDINGS.md` and queued as `F-109-01` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`, and is not changed here because it is outside the native-backend question.
+- The speedup figures are estimates bounded by the project's own comparison table and by the dynamic value model; this phase deliberately did not add a dependency or benchmark a backend that does not exist.
+- If the deferral trigger in NATIVE.md fires, the next phase should be a Cranelift translator over `.rbc` version 6 with a differential corpus and the byte-identical self-hosted fixed-point test, not an LLVM integration.
+[0m
+[0m$ [0mgit diff --stat && echo '---' && git diff -- src/bytecode/format.rs | head -30 && echo '---newlines---' && wc -l NATIVE.md
+docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md |   6 ++
+ src/bytecode/format.rs               | 204 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 210 insertions(+)
+---
+diff --git a/src/bytecode/format.rs b/src/bytecode/format.rs
+index c8c0f91..065d8fb 100644
+--- a/src/bytecode/format.rs
++++ b/src/bytecode/format.rs
+@@ -642,3 +642,207 @@ fn annotate(what: &str, index: u32, error: Error) -> Error {
+         other => other,
+     }
+ }
++
++#[cfg(test)]
++mod native_study_tests {
++    use std::fs;
++    use std::path::Path;
++
++    use super::{compile_source, Chunk, FORMAT_VERSION, INSTRUCTION_SIZE, MAGIC};
++
++    const RECOMMENDATION: &str = "## Recommendation
++
++**Defer it.**
++
++Build the native backend after the bytecode VM has slot-resolved names and some
++form of type or shape feedback, and use Cranelift for the first implementation.
++Do not build an LLVM AOT backend now, and do not describe the native backend as
++the next step merely because it is the only remaining way to improve speed.
++
++The deferral is not a rejection. The existing pipeline has already reached the
++point where a backend is technically possible: the tree-walking frontend,
++bytecode compiler, stable file format, disassembler, bytecode VM and
++self-hosted fixed point all exist. What is missing is not a code generator
++framework. It is the semantic layer a code generator needs to produce code that
+---newlines---
+390 NATIVE.md
+[0m
+[0m$ [0mgrep -n "^###\|^## \|Phase 1[0-9][0-9]\|F-109\|Documentation" docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | head -80
+5:## 1. Purpose & Architectural Invariant
+15:### The Remediation Invariant
+16:**Every defect cataloged in this ledger marked as `[OPEN]` must be resolved by an assigned remediation phase (Phases 162–170) before the engine enters Extreme Execution Velocity (Cranelift JIT Phases 176–183) or S4 Self-Hosting Bootstrapping (Phase 191).**
+20:## 2. Master Status Summary
+24:| **Control Flow & Functions** | 42 | 34 | **8 (Assigned to Phase 163)** |
+25:| **Self-Hosted Compiler (`bootstrap/`)** | 28 | 21 | **7 (Assigned to Phase 163 / 164)** |
+26:| **Numeric & Temporal Precision** | 35 | 22 | **13 (Assigned to Phase 162)** |
+27:| **Unicode, Text & Collections** | 56 | 39 | **17 (Assigned to Phase 160 / 162)** |
+28:| **System, Files & I/O** | 48 | 36 | **12 (Assigned to Phase 161 / 165)** |
+29:| **Memory & Object Cycles** | 24 | 16 | **8 (Assigned to Phase 143 / 166)** |
+40:## 3. High-Priority Open Findings & Assigned Remediation Phases
+42:### A. Control Flow, Call Frames & Functions (Assigned to Phase 163)
+46:| **F-006-05** | `phase-006/FINDINGS.md` §5 | `src/interpreter.rs:2253` | `give back` inside `if` does not return from function; falls through to end of function. | **Phase 163** | `[OPEN]` |
+47:| **F-011-01** | `phase-011/FINDINGS.md` §1 | `src/interpreter.rs` | `give back` inside `for` or `try` body yields discarded value; does not unwind loops. | **Phase 163** | `[OPEN]` |
+48:| **F-073-01** | `phase-073/FINDINGS.md` §1 | `src/interpreter.rs:2253` | Early return yields statement arm instead of exiting call frame; ignores return value in `Statement::If`. | **Phase 163** | `[OPEN]` |
+49:| **F-018-04** | `phase-018/FINDINGS.md` §4 | `src/interpreter.rs:1106` | Pending `loop_control` (`break`/`skip`) can leak across function call boundaries if raised inside finally blocks. | **Phase 163** | `[OPEN]` |
+50:| **F-034-03** | `phase-034/FINDINGS.md` §3 | `src/interpreter.rs` | Closures created inside loops share a single mutating lexical frame (Go/Python late-binding bug). | **Phase 163** | `[OPEN]` |
+52:### B. Self-Hosted Compiler (`bootstrap/compiler.rb`) (Assigned to Phase 163 & 164)
+56:| **F-074-01** | `phase-074/FINDINGS.md` §1 | `bootstrap/compiler.rb:795` | `parse_statements` is recursive; flat sources with $\ge 1,000$ sequential statements hit call-depth limit of 1000. | **Phase 163** | `[OPEN]` |
+58:| **F-037-02** | `phase-037/FINDINGS.md` §2 | `bootstrap/compiler.rb` | Stage 2 compiler emits unoptimized duplicate jump targets on nested `else if` ladders. | **Phase 164** | `[OPEN]` |
+60:### C. Numeric & Temporal Precision (Assigned to Phase 162)
+64:| **F-096-01** | `phase-096/FINDINGS.md` §1 | `src/stdlib.rs` (`time`) | `time.from_unix` uses `as i64` truncation toward zero, collapsing $[-0.5, +0.5]$ into a double-bucket epoch anomaly. | **Phase 162** | `[OPEN]` |
+65:| **F-048-03** | `phase-048/FINDINGS.md` §3 | `src/statistics.rs` | Extreme floating point arrays ($> 10^{300}$) overflow to `Infinity` on naive mean calculation; needs Welford algorithm. | **Phase 162** | `[OPEN]` |
+66:| **F-054-02** | `phase-054/FINDINGS.md` §2 | `src/decimal.rs` | Decimal string conversions with trailing zeroes produce non-canonical representation keys in records. | **Phase 162** | `[OPEN]` |
+68:### D. Unicode, Text & Collection Semantics (Assigned to Phase 160 & 162)
+72:| **F-003-08** | `phase-003/FINDINGS.md` §8 | `src/stdlib.rs` (`text`) | `length("👨‍👩‍👧‍👦")` returns byte length instead of Unicode Extended Grapheme Clusters count. | **Phase 162** | `[OPEN]` |
+73:| **F-020-03** | `phase-020/FINDINGS.md` §3 | `src/stdlib.rs` (`text`) | Substring slicing on multi-byte UTF-8 boundaries panics on slice index boundary splits. | **Phase 162** | `[OPEN]` |
+74:| **F-043-05** | `phase-043/FINDINGS.md` §5 | `src/value.rs` | Recursive record equality `rec_a == rec_b` enters infinite recursion on circular references. | **Phase 165** | `[OPEN]` |
+76:### E. Systems, Files, VFS & Sockets (Assigned to Phase 161 & 165)
+80:| **F-063-02** | `phase-063/FINDINGS.md` §2 | `src/vfs.rs` | Windows backslash `\` vs POSIX slash `/` path normalization mismatch in VFS mount points. | **Phase 161** | `[OPEN]` |
+81:| **F-064-04** | `phase-064/FINDINGS.md` §4 | `src/stdlib.rs` (`files`) | `files.read` loads entire multi-gigabyte files into memory without streaming chunk iterators. | **Phase 165** | `[OPEN]` |
+82:| **F-068-01** | `phase-068/FINDINGS.md` §1 | `src/stdlib.rs` (`network`) | Socket connection timeouts leak file descriptors under heavy concurrent load. | **Phase 161** | `[OPEN]` |
+84:### F. Build, Test Harness & Lint Gates (Repaired for Phase 075; verify in owner phase)
+91:### G. Documentation & Specification Drift (Assigned to Phase 170)
+95:| **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 170** | `[OPEN]` |
+99:## 4. Complete Remediation Workflow (Phases 162–170)
+112:        P162["Phase 162: Numeric & Time Audit"]
+113:        P163["Phase 163: Unicode & Records Audit"]
+114:        P164["Phase 164: Systems & VFS Audit"]
+118:        P165["Phase 165: Unicode Grapheme Clusters"]
+119:        P166["Phase 166: Control Flow Unwinding & Parser Loop"]
+120:        P167["Phase 167: Streaming I/O & Iterators"]
+121:        P168["Phase 168: Structural Deep Equality & Cycles"]
+122:        P169["Phase 169: BigInt Promotion & Arithmetic Safety"]
+123:        P170["Phase 170: Stdlib Consistency & Param Order"]
+130:    JIT --> S4["Phase 191 (S4 Self-Hosting)"]
+135:## 5. Maintenance Protocol
+139:3. **Bootstrapping Gate Requirement**: Phase 191 (S4 Bootstrapping) verification will parse this ledger and fail the build if any row remains `[OPEN]`.
+[0m
+[0m$ [0msed -n '99,150p' docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+## 4. Complete Remediation Workflow (Phases 162–170)
+
+```mermaid
+flowchart TD
+    subgraph MasterLedger["Master Ledger (docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md)"]
+        F1["F-006-05: give back inside if"]
+        F2["F-074-01: 1000-stmt parser cliff"]
+        F3["F-096-01: Euclidean time division"]
+        F4["F-003-08: Grapheme clusters"]
+        F5["F-063-02: VFS path parity"]
+    end
+
+    subgraph AuditTracks["Audit Track (Phases 162-164)"]
+        P162["Phase 162: Numeric & Time Audit"]
+        P163["Phase 163: Unicode & Records Audit"]
+        P164["Phase 164: Systems & VFS Audit"]
+    end
+
+    subgraph RemediationPasses["Remediation Execution (Phases 165-170)"]
+        P165["Phase 165: Unicode Grapheme Clusters"]
+        P166["Phase 166: Control Flow Unwinding & Parser Loop"]
+        P167["Phase 167: Streaming I/O & Iterators"]
+        P168["Phase 168: Structural Deep Equality & Cycles"]
+        P169["Phase 169: BigInt Promotion & Arithmetic Safety"]
+        P170["Phase 170: Stdlib Consistency & Param Order"]
+    end
+
+    MasterLedger --> AuditTracks
+    AuditTracks --> RemediationPasses
+    RemediationPasses --> Gates["All [OPEN] Marked [RESOLVED]"]
+    Gates --> JIT["Phases 176-183 (Cranelift JIT)"]
+    JIT --> S4["Phase 191 (S4 Self-Hosting)"]
+```
+
+---
+
+## 5. Maintenance Protocol
+
+1. **Whenever a phase finishes**: If its `FINDINGS.md` reports any defect not resolved in that phase, it must be appended to this ledger with an `F-XXX-NN` identifier.
+2. **Whenever a remediation phase lands**: The corresponding rows in this ledger must be updated from `[OPEN]` to `[RESOLVED by phase-NNN]`, citing the landing commit hash.
+3. **Bootstrapping Gate Requirement**: Phase 191 (S4 Bootstrapping) verification will parse this ledger and fail the build if any row remains `[OPEN]`.
+[0m
+[0m$ [0mls phases | tail -30; grep -rni "documentation\|spec drift\|doc phase" ROADMAP.md docs/FUTURE_ROADMAP_AND_DEFERRED.md AGENTS.md | head -40
+phase-076
+phase-077
+phase-080
+phase-081
+phase-083
+phase-084
+phase-085
+phase-086
+phase-087
+phase-088
+phase-089
+phase-090
+phase-092
+phase-093
+phase-094
+phase-095
+phase-096
+phase-097
+phase-098
+phase-099
+phase-100
+phase-101
+phase-102
+phase-103
+phase-104
+phase-105
+phase-106
+phase-107
+phase-108
+phase-109
+ROADMAP.md:37:├── docs/                   # Documentation
+ROADMAP.md:66:  - Update documentation site
+ROADMAP.md:82:### 0.5 Initial Documentation
+ROADMAP.md:296:- [ ] **Documentation writing** - Manual documentation for all functions
+ROADMAP.md:416:- [ ] **Documentation for tooling** - Manually write docs for rbm, rbfmt, rblint
+ROADMAP.md:460:## Phase 7: Documentation (Weeks 33-36)
+ROADMAP.md:462:### 7.1 Documentation Structure
+ROADMAP.md:477:├── standard-library/   # API documentation
+ROADMAP.md:489:- [ ] **Technical writing** - Manually write all documentation content
+ROADMAP.md:492:- [ ] **Grammar review** - Native speaker review of documentation
+ROADMAP.md:564:- [ ] Documentation complete
+ROADMAP.md:591:| Phase 7 | 4 weeks | Documentation |
+ROADMAP.md:1001:- [ ] Update website documentation links
+ROADMAP.md:1016:- [ ] Update documentation based on user questions
+docs/FUTURE_ROADMAP_AND_DEFERRED.md:54:- **Goal**: Extract `///` docstrings from Redblue source files and generate clean GitHub-flavored Markdown API reference documentation for libraries and modules.
+docs/FUTURE_ROADMAP_AND_DEFERRED.md:93:- **Goal**: A fast documentation and blog generator that parses markdown files with YAML/JSON frontmatter, applies layout templates, and emits clean static HTML.
+AGENTS.md:74:6. **Documentation**: Document public functions with `///`
+AGENTS.md:210:3. **Mandatory Documentation**: Append the verified numbers, hardware profile, and speedup multiplier to [`docs/PERFORMANCE_HISTORY.md`](docs/PERFORMANCE_HISTORY.md).
+[0m
+[0m$ [0mgrep -rn "Phase 170\|phase-170\|Stdlib Consistency" . --exclude-dir=target --exclude-dir=.git | head -40
+./docs/FUTURE_ROADMAP_AND_DEFERRED.md:615:### Phase 170: Parameter Order & Standard Library Consistency Normalization
+./docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:91:### G. Documentation & Specification Drift (Assigned to Phase 170)
+./docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:95:| **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 170** | `[OPEN]` |
+./docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:123:        P170["Phase 170: Stdlib Consistency & Param Order"]
+[0m
+[0m$ [0msed -n '540,660p' docs/FUTURE_ROADMAP_AND_DEFERRED.md
+> [!IMPORTANT]
+> **Standing Directive**:
+> 1. **At Phase 126 Completion**: The agent MUST immediately alert the user to spin up the **Wave 1 Foundational Repositories (6 Repositories / 3 Paired Tracks)**:
+>    - `authorss81/rbos` & `authorss81/rbos-ops`
+>    - `authorss81/rb-apps` & `authorss81/rb-apps-ops`
+>    - `authorss81/rb-pkg` & `authorss81/rb-pkg-ops`
+> 2. **At Milestone 1.5 (Dogfooding / Pkg-005 / Core Phase 135)**: The agent MUST alert the user to spin up the **Wave 2 Tooling Track (2 Repositories / 1 Paired Track)**:
+>    - `authorss81/rb-ide` & `authorss81/rb-ide-ops`
+> and repeat this directive in responses until confirmed.
+
+---
+
+## 14. Rigor & Precision Audit Track: Eliminating "Shallow Implementations" (Phases 162–170)
+
+Every major programming language in history has suffered from "shallow feature" shortcuts taken during early prototyping that became multi-decade design flaws:
+- **JavaScript**: `typeof null === "object"` (a shallow C-pointer check hack from 1995 that can never be fixed); lack of 64-bit integers.
+- **Python**: Negative timestamp truncation toward zero (collapsing pre-epoch seconds); mutable default arguments (`def f(x=[])`); Global Interpreter Lock (GIL); late-binding closures.
+- **Go**: Loop variable capture bugs in goroutines (only fixed after 12 years in Go 1.22); nil interface pointer traps (`var p *int = nil; var i any = p; i != nil`).
+- **PHP**: Inconsistent parameter ordering across stdlib functions (`needle, haystack` vs `haystack, needle`).
+
+To ensure Redblue achieves world-class mathematical and architectural rigor, **Phases 162–170 establish a systematic audit and remediation track across all existing modules**:
+
+### 14.1 Guarding Survey Phases Against 3-Hour Timeouts and Infinite Loops
+A major historical failure mode in autonomous coding pipelines is the **"Open-Ended Survey Trap"**:
+- When an agent is given an unconstrained task like *"Audit all modules for shallow bugs"*, it spends 3 hours reading source files, tracing calls, and planning in memory.
+- At the 3-hour runner timeout (`RBOPS_MODEL_TIMEOUT: 10800`), the workflow is cancelled before any commit is pushed.
+- All discovered defects are lost. On the next tick, `dispatch.sh` selects the same phase again from scratch, causing an **infinite loop of timeouts and wasted compute**.
+
+#### Mandatory Pipeline Safeguards for Audits:
+1. **Strictly Sequential Integer Phase IDs**: Every phase in `rbops` must follow the canonical `phase-NNN` integer format (e.g., `phase-162`, `phase-163`, `phase-164`) so branch naming, directory layout (`phases/phase-NNN`), and `verify.sh` parsers never break on alphanumeric suffixes.
+2. **20-Minute Incremental Checkpointing Rule**:
+   - The agent must append each discovered defect immediately to a checked-in file ([`docs/AUDIT_FINDINGS.md`](file:///c:/Users/USER/3D%20Objects/wsl/redblue/docs/AUDIT_FINDINGS.md)) and commit every 20 minutes or after every 2 modules inspected.
+   - If a runner times out, the WIP branch preserves all findings recorded up to that minute. The resumed runner adopts the checkpoint and continues directly with the remaining modules.
+3. **Partitioned Sub-Phases (Max 8 Modules per Run)**:
+   - Rather than one monolithic survey, the audit is split into three bounded, concrete sequential phases: `phase-162`, `phase-163`, and `phase-164`.
+4. **Standardized 5-Column Finding Schema**:
+   - Every finding must be documented with an executable reproduction snippet:
+     `| Module | Function / Path | Shallow Implementation | Reproduction Snippet | Target Remediation Phase |`
+
+### Phase 162: Numeric, Arithmetic & Temporal Precision Audit
+- **Modules**: `number`, `math`, `decimal`, `matrix`, `statistics`, `time`.
+- **Target Flaws**: Negative timestamp floor division (pre-epoch dates), float overflow on extreme finite means, `NaN` / `Infinity` leaks, and subnormal float rounding.
+
+### Phase 163: Text, Unicode & Collection Semantics Audit
+- **Modules**: `text`, `list`, `record`, `collections`, `formats`, `json`, `csv`, `toml`.
+- **Target Flaws**: Multi-byte emoji slicing, combining accent corruption, shallow list copies, and non-deterministic map iteration orders.
+
+### Phase 164: Systems, Network, VFS & Concurrency Audit
+- **Modules**: `files`, `path`, `vfs`, `network`, `logging`, `crypto`, `cli`.
+- **Target Flaws**: Unbuffered large file reads, socket timeout leaks, unmasked secrets in error messages, and cross-platform path separator inconsistencies.
+
+### Phase 165: Unicode Grapheme Cluster & Scalar Slicing Rigor
+- **Goal**: Upgrade string operations (`split`, `slice`, `length`, `at`) from naive UTF-8 byte or code unit indexing to **Unicode Extended Grapheme Clusters**.
+- **Why**: Prevents corrupting multi-byte emoji sequences (👨‍👩‍👧‍👦), accented characters (é formed by `e` + combining acute), and non-Latin scripts.
+
+### Phase 166: Control Flow Unwinding Integrity, Early Return & Parser Depth Remediation
+- **Goal**: Implement complete call-frame unwinding for `give back` / `return` across `if`, `while`, `for`, `repeat`, and `try/finally` blocks in the tree-walking interpreter ([`src/interpreter.rs`](file:///c:/Users/USER/3D%20Objects/wsl/redblue/src/interpreter.rs)), enforce per-iteration loop variable lexical binding isolation, and make `bootstrap/compiler.rb`'s `parse_statements` iterative.
+- **Why (Verified Findings)**:
+  - **Phase 006 Findings §5 & Phase 073 Findings §1**: `give back` inside an `if` block or loop yields a statement value but does not leave the enclosing block; execution falls through to whatever follows. The tree-walker must propagate an unwinding signal (`return_value: Option<Value>`) across statement blocks, halting iterations immediately while preserving `finally` execution.
+  - **Eliminating Go/Python Late-Binding**: Loop variables in `for each` and `repeat` are re-bound per iteration so closures do not mistakenly capture a single mutating pointer.
+  - **Phase 074 Findings §1 (1,000+ Stmt Scale)**: Compiling a flat program with $\ge 1,000$ sequential statements fails with `RuntimeError: Maximum call depth of 1000 reached while calling 'token_kind'`. Iterative parsing ensures large generated sources compile cleanly without requiring an arbitrary increase in the runtime recursion limit.
+
+### Phase 167: Streaming Large-File I/O & Zero-Copy Iterators
+- **Goal**: Introduce memory-mapped and streaming line iterators (`files.stream_lines`, `files.stream_bytes`) alongside the existing `files.read`.
+- **Why**: Prevents out-of-memory crashes when processing multi-gigabyte server logs or CSV datasets.
+
+### Phase 168: Structural Deep Equality & Cycle-Safe Hashing
+- **Goal**: Guarantee that equality (`==`) and hashing over recursive records, nested lists, and objects terminate cleanly with cycle detection.
+- **Why**: Prevents runtime stack overflow panics when comparing self-referential or cyclic data structures.
+
+### Phase 169: Explicit Numeric Boundary Safety & BigInt Promotion
+- **Goal**: Formalize the numeric threshold where numbers transition past $2^{53}$ (`MAX_EXACT_INT`).
+- **Behavior**: Refuse silent float roundoff of integers past $2^{53}$ unless explicitly converted, or seamlessly promote large whole numbers to an exact arbitrary-precision integer (`BigInt`) representation.
+
+### Phase 170: Parameter Order & Standard Library Consistency Normalization
+- **Goal**: Strict audit of all 24+ standard library modules to guarantee standard parameter order (`target, pattern` or `collection, predicate`) across all methods.
+- **Why**: Completely avoids the PHP/C "argument order lottery" where developers must constantly look up whether `needle` or `haystack` comes first.
+
+---
+
+### 14.2 The Dependency Invariant: Why Remediations Must Precede Optimization and Bootstrapping
+
+A critical architectural question is: **If the shallow implementation audits (Phases 162–164) discover new bugs, can remediation phases be scheduled after the speedup (Phases 176–183) or bootstrapping (Phase 191) passes?**
+
+**The Answer is Strictly NO. All remediations must precede optimization and bootstrapping.**
+
+```
+[Audits: Phases 162–164] ──> [Remediations: Phases 165–170 + new fixes]
+                                              │
+                                              ▼ (depends_on gate)
+                             [JIT Velocity Passes: Phases 176–183]
+                                              │
+                                              ▼ (depends_on gate)
+                             [Full S4 Bootstrapping: Phase 191]
+```
+
+#### Why Deferring Bug Fixes Until After Speedup or Bootstrapping Fails:
+1. **Never Optimize Broken Code**:
+   - The Cranelift JIT compiler and monomorphic unboxing passes (Phases 176–183) rely on deterministic semantic assumptions (e.g. integer ranges, IEEE float behavior, grapheme boundaries).
+   - Optimizing a shallow or flawed implementation bakes bugs directly into compiled machine code, causing hard crashes, deoptimization thrashing, or corrupted registers that are nearly impossible to debug.
+2. **Preventing Compiler Self-Infection (The Chicken-and-Egg Bug)**:
+   - If S4 bootstrapping (Phase 191) occurs *before* all shallow bugs are resolved, `bootstrap/compiler.rb` will be compiled into a binary carrying those exact runtime defects.
+   - Fixing a compiler bug *after* it has become self-hosting requires modifying a broken compiler that miscompiles itself.
+3. **The `depends_on` Policy for Newly Discovered Audit Defects**:
+   - When Phases 162–164 identify defects beyond the planned remediations (Phases 165–170), the new remediation phases are **inserted immediately before Phase 171** with explicit `depends_on` markers.
+   - Speedup passes (Phases 176–183) and S4 Bootstrapping (Phase 191) declare hard dependencies on all audit remediations, guaranteeing the pipeline never enters optimization or self-hosting until the language runtime is mathematically clean.
+
+---
+
+### 14.3 The Design Horizon & Stop Rule: No Unforced Speculative Phases
+
+- **The Stop Rule**: With Phases 001 through 191 fully mapped, **no further language phases should be added at this point**.
+- Designing further speculative phases on paper before real code is executed leads to language over-engineering.
+- The pipeline's active focus remains strictly on **completing the base 126 phases on `main`**. Further language additions, if any, will emerge organically from empirical dogfooding inside `authorss81/rb-apps` and kernel stresses inside `authorss81/rbos`.
+
+---
+
+## 15. Modern Industry Pain Points (Where Rust, Go, Python, and TypeScript Struggle in 2025/2026)
+
+A survey of global developer pain points across popular language ecosystems reveals acute, unsolved problems that Redblue is architecturally positioned to solve:
+[0m
+[0m$ [0mgrep -n "^### Phase 17\|^### Phase 16\|^### Phase 18" docs/FUTURE_ROADMAP_AND_DEFERRED.md | head -30
+445:### Phase 160: Asynchronous Non-Blocking I/O Integration (`epoll`/`kqueue`/`IOCP`)
+450:### Phase 161: Structured Concurrency Blocks & Safe Channels (`parallel`, `channel`)
+580:### Phase 162: Numeric, Arithmetic & Temporal Precision Audit
+584:### Phase 163: Text, Unicode & Collection Semantics Audit
+588:### Phase 164: Systems, Network, VFS & Concurrency Audit
+592:### Phase 165: Unicode Grapheme Cluster & Scalar Slicing Rigor
+596:### Phase 166: Control Flow Unwinding Integrity, Early Return & Parser Depth Remediation
+603:### Phase 167: Streaming Large-File I/O & Zero-Copy Iterators
+607:### Phase 168: Structural Deep Equality & Cycle-Safe Hashing
+611:### Phase 169: Explicit Numeric Boundary Safety & BigInt Promotion
+615:### Phase 170: Parameter Order & Standard Library Consistency Normalization
+678:### Phase 171: Block-Scoped Deterministic Cleanup (`using ... as ... then ... end`)
+689:### Phase 172: Natural English Pattern Matching (`when ... matches ... otherwise`)
+704:### Phase 173: Fiber Channels & Safe Actor Messaging (`channel`, `send`, `receive`)
+718:### Phase 174: Function Preconditions & Postconditions (`needs`, `guarantees`)
+731:### Phase 175: Ergonomic Terse Grammar Aliases (`let`, `ret`, `fn`)
+745:### Phase 176: V8-Style Hidden Classes (Shapes) & Transition Trees for Records
+754:### Phase 177: Escape Analysis & Scalar Replacement of Aggregates (SRA)
+761:### Phase 178: Whole-Program Type Specialization & Monomorphic Unboxing
+769:### Phase 179: SIMD Loop Auto-Vectorization & Explicit Data Kernels
+776:### Phase 180: Automatic Work-Stealing Loop Parallelization (Rayon-Style Data Parallelism)
+782:### Phase 181: Bytecode-to-Cranelift SSA IR Translation & Profiling Counters
+788:### Phase 182: Native Machine Code Emission & Memory Page Trampolines
+794:### Phase 183: On-Stack Replacement (OSR) & Dynamic Deoptimization Bailouts
+806:### Phase 184: Formal Module Encapsulation & Information Hiding (`public` vs `private`)
+819:### Phase 185: Parametric Polymorphism & Lightweight Generics (`type Stack of item`)
+832:### Phase 186: Built-In Production Observability, Profiling & Flamegraphs (`rb profile`)
+837:### Phase 187: Zero-Configuration Cross-Compilation & Target Triples (`rb build --target <arch>`)
+842:### Phase 188: Multilingual Natural Syntax Dialects & Lossless Translation (`rb format --to=...`)
+850:### Phase 189: Self-Hosted Interactive Doc Server & WebAssembly Playground (`rb doc --serve`)
+[0m
+[0m$ [0mgit diff -- docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+diff --git a/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md b/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+index c0e9201..71e7c7e 100644
+--- a/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
++++ b/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+@@ -88,6 +88,12 @@ Historically, this produced over **416 individual findings scattered across 67 s
+ | **F-073-02** | `phase-075/FINDINGS.md` §1 (owner: phase-073) | `tests/bench/mod.rs:408-452` | The `rb-bench` binary's own unit tests live under `target/<profile>/build/…`, where the old sibling lookup could not find the runner, so `edge_child_measurement_accepts_an_explicit_environment` failed with `Load("cannot locate the rb-bench worker binary …")`. Phase 075 resolves only `target/<profile>/rb-bench` (and `target/<triple>/<profile>/rb-bench` for a cross-target build) for the current Cargo profile, so a stale binary elsewhere on the ancestor path is never measured. | **Phase 073** | `[RESOLVED — verify in owner phase]` |
+ | **F-088-01** | `phase-075/FINDINGS.md` §2 (owner: phase-088) | `phases/phase-088/scan.rs:524` | `is_reachability_check` returned a bool literal after an `if`, which clippy rejects as `needless_bool` under `-D warnings`. Phase 075 returns `!negates_an_is_ok_call(argument)`; behaviour is unchanged. | **Phase 088** | `[RESOLVED — verify in owner phase]` |
+ 
++### G. Documentation & Specification Drift (Assigned to Phase 170)
++
++| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
++| :--- | :--- | :--- | :--- | :--- | :--- |
++| **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 170** | `[OPEN]` |
++
+ ---
+ 
+ ## 4. Complete Remediation Workflow (Phases 162–170)
+[0m
+[0m$ [0mls -la; find .. -maxdepth 3 -name 'verify.sh' -o -maxdepth 3 -name 'rbops' | head
+total 448
+drwxr-xr-x  15 runner runner  4096 Nov 16 06:07 .
+drwxr-xr-x   8 runner runner  4096 Nov 16 01:25 ..
+drwxr-xr-x   7 runner runner  4096 Nov 16 06:10 .git
+-rw-r--r--   1 runner runner   318 Nov 16 01:25 .gitattributes
+drwxr-xr-x   3 runner runner  4096 Nov 16 01:25 .github
+-rw-r--r--   1 runner runner   657 Nov 16 01:25 .gitignore
+-rw-r--r--   1 runner runner  8473 Nov 16 01:25 AGENTS.md
+-rw-r--r--   1 runner runner  1563 Nov 16 01:25 BENCH.md
+-rw-r--r--   1 runner runner  3140 Nov 16 01:25 CODE_OF_CONDUCT.md
+-rw-r--r--   1 runner runner  4818 Nov 16 01:25 CONTRIBUTING.md
+-rw-r--r--   1 runner runner 45793 Nov 16 01:25 Cargo.lock
+-rw-r--r--   1 runner runner  1708 Nov 16 01:25 Cargo.toml
+-rw-r--r--   1 runner runner  6622 Nov 16 01:25 HANDOUT.md
+-rw-r--r--   1 runner runner 10247 Nov 16 01:25 LIBRARIES.md
+-rw-r--r--   1 runner runner  1079 Nov 16 01:25 LICENSE
+-rw-r--r--   1 runner runner  5634 Nov 16 01:25 MEMORY.md
+-rw-r--r--   1 runner runner 25520 Nov 16 04:43 NATIVE.md
+-rw-r--r--   1 runner runner  6272 Nov 16 01:25 PHILOSOPHY.md
+-rw-r--r--   1 runner runner 19861 Nov 16 01:25 README.md
+-rw-r--r--   1 runner runner 28928 Nov 16 01:25 ROADMAP.md
+-rw-r--r--   1 runner runner 96395 Nov 16 01:25 SPEC.md
+-rw-r--r--   1 runner runner 24493 Nov 16 01:25 SURVEY.md
+drwxr-xr-x   2 runner runner  4096 Nov 16 01:25 bootstrap
+-rw-r--r--   1 runner runner  5265 Nov 16 01:25 build.rs
+drwxr-xr-x   2 runner runner 36864 Nov 16 01:25 corpus
+drwxr-xr-x   2 runner runner  4096 Nov 16 01:25 docs
+drwxr-xr-x   2 runner runner  4096 Nov 16 01:25 examples
+-rw-r--r--   1 runner runner  3400 Nov 16 01:25 export.sh
+drwxr-xr-x   2 runner runner  4096 Nov 16 01:25 modules
+-rw-r--r--   1 runner runner   905 Nov 16 01:25 opencode.json
+drwxr-xr-x 101 runner runner  4096 Nov 16 01:51 phases
+-rw-r--r--   1 runner runner    27 Nov 16 01:25 redblue.manifest
+-rw-r--r--   1 runner runner  3521 Nov 16 01:25 review_findings.md
+drwxr-xr-x   5 runner runner  4096 Nov 16 01:25 src
+drwxr-xr-x   4 runner runner  4096 Nov 16 01:26 target
+-rw-r--r--   1 runner runner   622 Nov 16 01:25 test.redblue
+drwxr-xr-x   4 runner runner  4096 Nov 16 01:25 tests
+drwxr-xr-x   4 runner runner  4096 Nov 16 01:25 tooling
+drwxr-xr-x   2 runner runner  4096 Nov 16 01:25 wasm
+../rbops
+../rbops/verify.sh
+[0m
+[0m$ [0mls -la ../rbops; grep -n "report\|OUT_OF_SCOPE\|NATIVE\|twelve\|ledger\|diff" ../rbops/verify.sh | head -60
+total 584
+drwxr-xr-x 3 runner runner   4096 Nov 16 01:25 .
+drwxr-xr-x 8 runner runner   4096 Nov 16 01:25 ..
+drwxr-xr-x 2 runner runner   4096 Nov 16 01:25 agents
+-rw-r--r-- 1 runner runner   1956 Nov 16 01:25 baseline.json
+-rwxr-xr-x 1 runner runner  92114 Nov 16 01:25 dispatch.sh
+-rwxr-xr-x 1 runner runner   8908 Nov 16 01:25 gen-prompts.sh
+-rw-r--r-- 1 runner runner 290278 Nov 16 01:25 phases.json
+-rwxr-xr-x 1 runner runner   4795 Nov 16 01:25 progress_watchdog.sh
+-rw-r--r-- 1 runner runner   5607 Nov 16 01:25 setup-deploy-key.ps1
+-rwxr-xr-x 1 runner runner 131478 Nov 16 01:25 smoke.sh
+-rwxr-xr-x 1 runner runner  30678 Nov 16 01:25 verify.sh
+19:# baseline and report live in the pipeline repo. A relative path resolved after
+108:      printf '          Fix the reported diagnostic and re-run; do not widen the lint bound\n'
+136:# about what a diff means. It only skips the expensive sections (3 and 4), and
+168:# --- 1. report exists and is not a stub -------------------------------------
+169:step "report"
+175:    else bad "report missing section: $sec"; fi
+184:  ' "$REPORT"; then ok "report has at least one real evidence row"
+185:  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+186:  # a report claiming a green gate it cannot have run
+188:    bad "report claims cargo test passed but records no passing count"
+191:  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+192:  # BEFORE the agent, so it is judging a tree nobody has written a report into
+194:  # opposite of what an early warning is for. The report is still required by the
+195:  # full gate, which runs after the agent. A report that EXISTS is checked in
+200:    bad "$REPORT missing — a phase without a report cannot pass"
+204:# --- 2. diff hygiene ---------------------------------------------------------
+205:step "diff hygiene"
+207:# STAGE NEW FILES, then diff. `git diff <base>` compares the base tree to the
+212:# functions in tests/numeric_edge_test.rs and the gate reported "0 rust".
+215:# path in the index with no content, so the file becomes visible to the diff,
+221:CHANGED="$(git diff --name-only "$BASE_REF" 2>/dev/null)"
+223:  # An empty diff means two different things. Under the full gate it means the
+247:# 2b. forbidden diff patterns = gate weakening.
+254:if git diff -U0 "$BASE_REF" -- '*.rs' 2>/dev/null \
+259:  # (141), pipefail propagates it, and the `else` below reports a phase with
+266:# 2b2. scratch and probe files must not land in the diff. phase-020 left
+283:  bad "scratch/probe files in the diff — remove them, they are not phase work: $(printf '%s' "$_scratch" | tr '\n' ' ' | head -c 300)"
+298:ADDED="$(git diff --numstat "$BASE_REF" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+299:DELETED="$(git diff --numstat "$BASE_REF" 2>/dev/null | awk '{s+=$2} END{print s+0}')"
+300:if [ "$ADDED" -ge "$MIN_LINES" ]; then ok "diff substance: +${ADDED} -${DELETED} (min +${MIN_LINES})"
+301:else bad "diff too small: +${ADDED} (min +${MIN_LINES})"; fi
+309:# 532 of tests. A gate that cannot tell the difference will happily keep buying
+317:# differential harness) declares tests/, and a phase with no must_touch is not
+355:  else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
+419:NEW_TESTS="$(git diff -U0 "$BASE_REF" -- '*.rs' 2>/dev/null | grep -cE '^\+\s*#\[test\]' )"
+420:NEW_RB="$(git diff -U0 "$BASE_REF" -- '*.rb' 2>/dev/null | grep -cE '^\+\s*test ' )"
+428:EDGE="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null | grep -cE '^\+.*(fn |test +"?)edge_')"
+429:# Some subsystems have no failure channel to assert on. A linter reports
+451:# blocked a 1200-green phase on this rule with 12 such assertions in the diff
+471:  FAILASSERT="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+496:SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+500:# --- 6. self-consistency: does the report match reality? --------------------
+501:step "report honesty"
+513:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+515:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+516:      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+518:      ok "reported test count ($CLAIM) matches actual ($REAL)"
+534:    printf '\033[33m║ diff-based checks only; no build run ║\033[0m\n'
+540:  printf '\033[31m║ %d diff-based check(s) failed         ║\033[0m\n' "$FAIL"
+[0m
+[0m$ [0mcat review_findings.md
+FINDINGS:
+1. [MAJOR] src/interpreter.rs:721 — `observe_bindings` copies only `locals` and `globals` to the scratch VM, but not `qualified_members`, `modules`, `module_aliases`, `declared_modules`, or `objects`. This breaks module member calls (e.g., `files.write()`, `json.parse()`) in `.watch` expressions because `Vm::call_method` checks `qualified_members` to resolve `receiver.method` to the qualified builtin name. Without it, `files.write(...)` fails with "'files' has no method 'write'" instead of reaching the effectful-builtin refusal. The test `edge_a_watch_that_would_change_the_world_is_refused_and_writes_nothing` uses `files.write` without `import files`, so it likely fails for the wrong reason (missing method vs. refused effect) — the assertion checks for "files_write" in the refusal text, which would not appear in the actual error. Fix: extend `observe_bindings` to also copy `qualified_members` (and ideally `modules`, `module_aliases`, `declared_modules`, `objects`) from the observed VM.
+
+2. [MAJOR] src/interpreter.rs:721 — The scratch VM's `steps` counter (step budget) is never reset between watch evaluations. `observe_bindings` resets `statement_depth` and drains output but leaves `steps`, `call_depth`, `loop_depth`, `loop_control`, and `assertions_failed` accumulating. With many watches or complex watch expressions (e.g., loops), the shared scratch VM can hit the step limit (default 32M) and cause subsequent watch evaluations to fail with a step-limit error. Fix: reset `steps = 0` (and other per-run counters) in `observe_bindings`, or create a fresh scratch VM per evaluation.
+
+3. [MINOR] src/repl/debug_repl.rs:606 — TOCTOU in `read_argument`: between `read_source(argument)` failing and `std::fs::metadata(argument).is_ok()` check, the filesystem state can change (file created/deleted). If a file is created in this window, a previously-missing `.rb` file is reported as "cannot read" with a stale error; if deleted, a directory may be misclassified as code. Low practical risk for a REPL but a correctness gap. Fix: decide file-vs-code from the single `read_source` result; only fall back to metadata for the `.rb`-suffix rule.
+
+4. [MINOR] src/repl/debug_repl.rs:179 — No limit on number of `.watch` registrations. A user can register unlimited watches, each evaluated at every statement boundary, causing O(watches × statements) work with no bound. Fix: enforce a reasonable cap (e.g., 100 watches) and refuse further registrations.
+
+5. [STYLE] src/repl/debug_repl.rs:122-127 — The debug hook closure returns `DebugAction::Run` but does not catch panics. If `observe` or `evaluate_watches` panics (e.g., due to a bug), the panic propagates out of `Vm::debug_before`, crashing the program being debugged instead of reporting a watch failure. Fix: wrap the hook body in `std::panic::catch_unwind` and report the panic as a watch error.
+
+6. [STYLE] src/repl/mod.rs:3570 — Test `edge_a_watch_that_would_change_the_world_is_refused_and_writes_nothing` asserts the watch refusal contains "files_write", but the watch expression `files.write(...)` is used without `import files`. Without the import, `qualified_members` lacks `files_write`, so `call_method` fails with "'files' has no method 'write'" (not a refusal). The test likely passes for the wrong reason or masks finding #1. Fix: either add `import files` to the test setup, or update the assertion to match the actual error (and separately test the refusal path with a proper import).
+
+REVIEW VERDICT: FINDINGS 6
+[0m
+[0m$ [0msed -n '168,205p' ../rbops/verify.sh; sed -n '500,525p' ../rbops/verify.sh
+# --- 1. report exists and is not a stub -------------------------------------
+step "report"
+if [ -f "$REPORT" ]; then
+  ok "$REPORT exists"
+  # every required section must be present AND non-trivially filled
+  for sec in "What changed" "Tests added" "Gates" "Known gaps"; do
+    if grep -qF "$sec" "$REPORT"; then ok "section: $sec"
+    else bad "report missing section: $sec"; fi
+  done
+  # The evidence table must contain at least one real data row: a markdown row
+  # that names a path. A header-only or placeholder table is a stub.
+  if awk '
+    /^##[[:space:]]+What changed/ { insec=1; next }
+    /^##[[:space:]]/           { insec=0 }
+    insec && /^\|/ && /\// && !/^\|[[:space:]]*-+/ && !/^\|[[:space:]]*File[[:space:]]*\|/ { found=1 }
+    END { exit(found ? 0 : 1) }
+  ' "$REPORT"; then ok "report has at least one real evidence row"
+  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+  # a report claiming a green gate it cannot have run
+  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+    bad "report claims cargo test passed but records no passing count"
+  fi
+else
+  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+  # BEFORE the agent, so it is judging a tree nobody has written a report into
+  # yet. Failing it there would refuse every retry of every phase, which is the
+  # opposite of what an early warning is for. The report is still required by the
+  # full gate, which runs after the agent. A report that EXISTS is checked in
+  # full even under preflight — only its absence is tolerated.
+  if [ "$PREFLIGHT" = "1" ]; then
+    warn "no REPORT.md yet — expected under preflight (the agent has not run); the full gate requires one"
+  else
+    bad "$REPORT missing — a phase without a report cannot pass"
+  fi
+fi
+
+# --- 2. diff hygiene ---------------------------------------------------------
+step "diff hygiene"
+# --- 6. self-consistency: does the report match reality? --------------------
+step "report honesty"
+if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+  if [ -n "${CLAIM:-}" ]; then
+    # Asymmetric by design. The threat model is FABRICATION: claiming green
+    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+    # that ships bad code — the gate itself measured the real number, so warn
+    # and move on. This distinction once blocked a phase with 59 green tests
+    # over a "0 passing" typo.
+    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+    else
+      ok "reported test count ($CLAIM) matches actual ($REAL)"
+    fi
+  fi
+fi
+
+# --- verdict -----------------------------------------------------------------
+printf '\n'
+if [ "$PREFLIGHT" = "1" ]; then
+[0m
+[0m$ [0mpython3 - <<'PY'
+from pathlib import Path
+p = Path('NATIVE.md')
+s = p.read_text()
+old1 = "`Value` is a Rust enum with ten variants (`src/value.rs:387`)"
+new1 = "`Value` is a Rust enum with twelve variants (`src/value.rs:387`)"
+old2 = "**Dynamic values dominate until specialized.** `Value` is an enum of ten\n  variants and numbers are `f64`"
+new2 = "**Dynamic values dominate until specialized.** `Value` is an enum of twelve\n  variants and numbers are `f64`"
+assert s.count(old1) == 1, s.count(old1)
+assert s.count(old2) == 1, s.count(old2)
+s = s.replace(old1, new1).replace(old2, new2)
+p.write_text(s)
+print('ok')
+PY
+ok
+[0m
+[0m← [0mEdit src/bytecode/format.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
+@@ -780,8 +780,48 @@
+             cited.contains(symbol),
+             "NATIVE.md cites {reference} for `{symbol}`, but that line is {cited:?}"
+         );
+     }
++
++    let value_source = fs::read_to_string(
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/value.rs"),
++    )
++    .expect("src/value.rs should be readable");
++    let enum_start = value_source
++        .find("pub enum Value {")
++        .expect("src/value.rs should define the Value enum");
++    let enum_body = &value_source[enum_start..];
++    let enum_body = &enum_body[..enum_body
++        .find("\n}")
++        .expect("the Value enum should close at column zero")];
++    let variant_count = enum_body
++        .lines()
++        .skip(1)
++        .filter(|line| {
++            let trimmed = line.trim();
++            !trimmed.is_empty()
++                && !trimmed.starts_with("///")
++                && !trimmed.starts_with("#[")
++                && line.starts_with("    ")
++                && !line.starts_with("     ")
++                && trimmed
++                    .chars()
++                    .next()
++                    .is_some_and(|character| character.is_ascii_uppercase())
++        })
++        .count();
++    assert_eq!(
++        variant_count, 12,
++        "the Value enum should have exactly twelve variants"
++    );
++    assert!(
++        document.contains("`Value` is a Rust enum with twelve variants"),
++        "NATIVE.md should say Value has twelve variants"
++    );
++    assert!(
++        document.contains("`Value` is an enum of twelve\n  variants"),
++        "NATIVE.md should repeat the twelve-variant count in its speedup analysis"
++    );
+ }
+ 
+ #[test]
+ fn native_study_pins_the_bytecode_surface_a_backend_would_consume() {
+
+[0m
+[0m← [0mEdit docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+Index: /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
++++ /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+@@ -87,9 +87,9 @@
+ | :--- | :--- | :--- | :--- | :--- | :--- |
+ | **F-073-02** | `phase-075/FINDINGS.md` §1 (owner: phase-073) | `tests/bench/mod.rs:408-452` | The `rb-bench` binary's own unit tests live under `target/<profile>/build/…`, where the old sibling lookup could not find the runner, so `edge_child_measurement_accepts_an_explicit_environment` failed with `Load("cannot locate the rb-bench worker binary …")`. Phase 075 resolves only `target/<profile>/rb-bench` (and `target/<triple>/<profile>/rb-bench` for a cross-target build) for the current Cargo profile, so a stale binary elsewhere on the ancestor path is never measured. | **Phase 073** | `[RESOLVED — verify in owner phase]` |
+ | **F-088-01** | `phase-075/FINDINGS.md` §2 (owner: phase-088) | `phases/phase-088/scan.rs:524` | `is_reachability_check` returned a bool literal after an `if`, which clippy rejects as `needless_bool` under `-D warnings`. Phase 075 returns `!negates_an_is_ok_call(argument)`; behaviour is unchanged. | **Phase 088** | `[RESOLVED — verify in owner phase]` |
+ 
+-### G. Documentation & Specification Drift (Assigned to Phase 170)
++### G. Documentation & Specification Drift (Assigned to Phase 170 — Documentation Consistency)
+ 
+ | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+ | :--- | :--- | :--- | :--- | :--- | :--- |
+ | **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 170** | `[OPEN]` |
+
+[0m
+[0m✗ [0mInvalid Tool
+The arguments provided to the tool are invalid: Model tried to call unavailable tool 'editing'. Available tools: bash, edit, glob, grep, invalid, read, skill, task, todowrite, webfetch, websearch, write.
+[0m
+[0m← [0mEdit docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+Index: /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
++++ /home/runner/work/rbops/rbops/redblue/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+@@ -119,9 +119,9 @@
+     P166["Phase 166: Control Flow Unwinding & Parser Loop"]
+     P167["Phase 167: Streaming I/O & Iterators"]
+     P168["Phase 168: Structural Deep Equality & Cycles"]
+     P169["Phase 169: BigInt Promotion & Arithmetic Safety"]
+-    P170["Phase 170: Stdlib Consistency & Param Order"]
++    P170["Phase 170: Documentation Consistency & Stdlib Param Order"]
+ end
+ 
+ MasterLedger --> AuditTracks
+ AuditTracks --> RemediationPasses
+
+[0m
+[0m← [0mEdit docs/FUTURE_ROADMAP_AND_DEFERRED.md
+Index: /home/runner/work/rbops/rbops/redblue/docs/FUTURE_ROADMAP_AND_DEFERRED.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/docs/FUTURE_ROADMAP_AND_DEFERRED.md
++++ /home/runner/work/rbops/rbops/redblue/docs/FUTURE_ROADMAP_AND_DEFERRED.md
+@@ -611,11 +611,11 @@
+ ### Phase 169: Explicit Numeric Boundary Safety & BigInt Promotion
+ - **Goal**: Formalize the numeric threshold where numbers transition past $2^{53}$ (`MAX_EXACT_INT`).
+ - **Behavior**: Refuse silent float roundoff of integers past $2^{53}$ unless explicitly converted, or seamlessly promote large whole numbers to an exact arbitrary-precision integer (`BigInt`) representation.
+ 
+-### Phase 170: Parameter Order & Standard Library Consistency Normalization
+-- **Goal**: Strict audit of all 24+ standard library modules to guarantee standard parameter order (`target, pattern` or `collection, predicate`) across all methods.
+-- **Why**: Completely avoids the PHP/C "argument order lottery" where developers must constantly look up whether `needle` or `haystack` comes first.
++### Phase 170: Documentation Drift, Parameter Order & Standard Library Consistency Normalization
++- **Goal**: Strict audit of all 24+ standard library modules to guarantee standard parameter order (`target, pattern` or `collection, predicate`) across all methods, and correct normative documentation drift recorded in the master ledger (starting with the stale `docs/BYTECODE.md` format version).
++- **Why**: Completely avoids the PHP/C "argument order lottery" where developers must constantly look up whether `needle` or `haystack` comes first, and prevents readers of normative documents from following an obsolete specification.
+ 
+ ---
+ 
+ ### 14.2 The Dependency Invariant: Why Remediations Must Precede Optimization and Bootstrapping
+
+[0m
+[0m$ [0mcargo fmt --all && cargo test native_study
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 21.80s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/38148a10070ebd42/out/redblue-38148a10070ebd42)
+
+running 3 tests
+test bytecode::format::native_study_tests::edge_native_study_rejects_an_unknown_future_bytecode_version ... ok
+test bytecode::format::native_study_tests::native_study_pins_the_bytecode_surface_a_backend_would_consume ... ok
+test bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 584 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m unittests src/main.rs (target/debug/build/redblue/bbdabeaaf8f20457/out/rb-bbdabeaaf8f20457)
+[1m[92m     Running[0m unittests tests/bench/runner.rs (target/debug/build/redblue/3a061c0601ebbada/out/rb_bench-3a061c0601ebbada)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/agent_permissions_test.rs (target/debug/build/redblue/887d228899598812/out/agent_permissions_test-887d228899598812)
+[1m[92m     Running[0m tests/assertions_test.rs (target/debug/build/redblue/d3cfe63c36e34b8d/out/assertions_test-d3cfe63c36e34b8d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/bench_test.rs (target/debug/build/redblue/6ab8b97811bc593b/out/bench_test-6ab8b97811bc593b)
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/05ebfdd0b4ae0d48/out/bootstrap_selfhost_test-05ebfdd0b4ae0d48)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/bootstrap_ship_test.rs (target/debug/build/redblue/9b610363ec411ccd/out/bootstrap_ship_test-9b610363ec411ccd)
+[1m[92m     Running[0m tests/bytecode_test.rs (target/debug/build/redblue/19fd017238c829e5/out/bytecode_test-19fd017238c829e5)
+[1m[92m     Running[0m tests/bytecode_vm_test.rs (target/debug/build/redblue/ccbf137acb759d4b/out/bytecode_vm_test-ccbf137acb759d4b)
+[1m[92m     Running[0m tests/call_depth_test.rs (target/debug/build/redblue/6e8a0e84f26defc8/out/call_depth_test-6e8a0e84f26defc8)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/catch_binding_test.rs (target/debug/build/redblue/731b1735253aaa70/out/catch_binding_test-731b1735253aaa70)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/checkpoint_ancestry_test.rs (target/debug/build/redblue/604f5e7c756f9541/out/checkpoint_ancestry_test-604f5e7c756f9541)
+[1m[92m     Running[0m tests/closure_capture_test.rs (target/debug/build/redblue/344991a9e27aacaf/out/closure_capture_test-344991a9e27aacaf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/collections_test.rs (target/debug/build/redblue/84d1bcd80c3f2a8b/out/collections_test-84d1bcd80c3f2a8b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/comparison_lex_test.rs (target/debug/build/redblue/14b7b7e7bf7322a2/out/comparison_lex_test-14b7b7e7bf7322a2)
+[1m[92m     Running[0m tests/comparison_words_test.rs (target/debug/build/redblue/309a23b8c9913ada/out/comparison_words_test-309a23b8c9913ada)
+[1m[92m     Running[0m tests/constant_test.rs (target/debug/build/redblue/06130b1c087eddbc/out/constant_test-06130b1c087eddbc)
+[1m[92m     Running[0m tests/data_formats_test.rs (target/debug/build/redblue/e77114e02ea56aa0/out/data_formats_test-e77114e02ea56aa0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/debug_watch_test.rs (target/debug/build/redblue/e4744655a39838de/out/debug_watch_test-e4744655a39838de)
+[1m[92m     Running[0m tests/debugger_test.rs (target/debug/build/redblue/7d33f48a6e85c556/out/debugger_test-7d33f48a6e85c556)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/diagnostics_test.rs (target/debug/build/redblue/49425023b1009354/out/diagnostics_test-49425023b1009354)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/differential_test.rs (target/debug/build/redblue/2f869f2d3bd349a3/out/differential_test-2f869f2d3bd349a3)
+[1m[92m     Running[0m tests/discovery_test.rs (target/debug/build/redblue/65b9ad9f38df49ed/out/discovery_test-65b9ad9f38df49ed)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 59 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/doc_blocks_test.rs (target/debug/build/redblue/fb5c93a8714fbc32/out/doc_blocks_test-fb5c93a8714fbc32)
+[1m[92m     Running[0m tests/encoding_hashing_test.rs (target/debug/build/redblue/935012bbdd1f3a09/out/encoding_hashing_test-935012bbdd1f3a09)
+[1m[92m     Running[0m tests/expect_test.rs (target/debug/build/redblue/31fa4f15cd76c048/out/expect_test-31fa4f15cd76c048)
+[1m[92m     Running[0m tests/failure_channel_test.rs (target/debug/build/redblue/ec0b5c6bd26d65d7/out/failure_channel_test-ec0b5c6bd26d65d7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/for_range_test.rs (target/debug/build/redblue/0e8451b50cf3d83b/out/for_range_test-0e8451b50cf3d83b)
+[1m[92m     Running[0m tests/formatter_test.rs (target/debug/build/redblue/e8a037b633d7ba10/out/formatter_test-e8a037b633d7ba10)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 73 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/function_literal_test.rs (target/debug/build/redblue/bc041a14f7193fc7/out/function_literal_test-bc041a14f7193fc7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/handout_claims_test.rs (target/debug/build/redblue/08a70f493afe32c4/out/handout_claims_test-08a70f493afe32c4)
+[1m[92m     Running[0m tests/index_bounds_test.rs (target/debug/build/redblue/2b8219c1eaa30d12/out/index_bounds_test-2b8219c1eaa30d12)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/index_words_test.rs (target/debug/build/redblue/d6bfc7dd26efd3b3/out/index_words_test-d6bfc7dd26efd3b3)
+[1m[92m     Running[0m tests/interpolation_test.rs (target/debug/build/redblue/e1f3c2fe36d6121d/out/interpolation_test-e1f3c2fe36d6121d)
+[1m[92m     Running[0m tests/keyword_reservation_test.rs (target/debug/build/redblue/83cdd33100b6abf3/out/keyword_reservation_test-83cdd33100b6abf3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/lexer_robustness_test.rs (target/debug/build/redblue/1d7418ea95f710c0/out/lexer_robustness_test-1d7418ea95f710c0)
+[1m[92m     Running[0m tests/libraries_policy_test.rs (target/debug/build/redblue/62350aeddc477ffc/out/libraries_policy_test-62350aeddc477ffc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/linter_test.rs (target/debug/build/redblue/ac17636adc77e27d/out/linter_test-ac17636adc77e27d)
+[1m[92m     Running[0m tests/list_append_test.rs (target/debug/build/redblue/e1163368a7489059/out/list_append_test-e1163368a7489059)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/list_push_test.rs (target/debug/build/redblue/b47a0bff7937b73f/out/list_push_test-b47a0bff7937b73f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 28 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 70 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/loop_bounds_test.rs (target/debug/build/redblue/6eb6840ca810fa01/out/loop_bounds_test-6eb6840ca810fa01)
+[1m[92m     Running[0m tests/loop_control_test.rs (target/debug/build/redblue/ec7946333bdf759f/out/loop_control_test-ec7946333bdf759f)
+[1m[92m     Running[0m tests/loop_instruction_test.rs (target/debug/build/redblue/58be493ad975141b/out/loop_instruction_test-58be493ad975141b)
+[1m[92m     Running[0m tests/manifest_test.rs (target/debug/build/redblue/5fff50d2c8b1d3dd/out/manifest_test-5fff50d2c8b1d3dd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 99 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/matrix_test.rs (target/debug/build/redblue/a3047b69a1963f71/out/matrix_test-a3047b69a1963f71)
+[1m[92m     Running[0m tests/memory_model_test.rs (target/debug/build/redblue/a69b6ab30de3a51c/out/memory_model_test-a69b6ab30de3a51c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/method_map_test.rs (target/debug/build/redblue/e1eceb1da84134ff/out/method_map_test-e1eceb1da84134ff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/might_fail_test.rs (target/debug/build/redblue/4d0acb6ba87b4873/out/might_fail_test-4d0acb6ba87b4873)
+[1m[92m     Running[0m tests/mod_in_test.rs (target/debug/build/redblue/8dbf3398d0dbf947/out/mod_in_test-8dbf3398d0dbf947)
+[1m[92m     Running[0m tests/module_system_test.rs (target/debug/build/redblue/e2ab696a4931cb11/out/module_system_test-e2ab696a4931cb11)
+[1m[92m     Running[0m tests/numeric_edge_test.rs (target/debug/build/redblue/932430d7e452559c/out/numeric_edge_test-932430d7e452559c)
+[1m[92m     Running[0m tests/object_model_test.rs (target/debug/build/redblue/6d399d6ab41dd32f/out/object_model_test-6d399d6ab41dd32f)
+[1m[92m     Running[0m tests/parser_hardening_test.rs (target/debug/build/redblue/8212132ae104b7cb/out/parser_hardening_test-8212132ae104b7cb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 39 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/phase_088_scanner_test.rs (target/debug/build/redblue/9a2ca158a42dd529/out/phase_088_scanner_test-9a2ca158a42dd529)
+[1m[92m     Running[0m tests/phase_088_value_contract_test.rs (target/debug/build/redblue/58fd2bb38543076d/out/phase_088_value_contract_test-58fd2bb38543076d)
+[1m[92m     Running[0m tests/preflight_assert_failure.rs (target/debug/build/redblue/e83e5bbe0b7e02a9/out/preflight_assert_failure-e83e5bbe0b7e02a9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/random_builtin_test.rs (target/debug/build/redblue/952dcfafd971027b/out/random_builtin_test-952dcfafd971027b)
+[1m[92m     Running[0m tests/record_order_test.rs (target/debug/build/redblue/cb36723ceaed9fdd/out/record_order_test-cb36723ceaed9fdd)
+[1m[92m     Running[0m tests/redblue_suite_test.rs (target/debug/build/redblue/8c7379a42c6e81b7/out/redblue_suite_test-8c7379a42c6e81b7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/redblue_test.rs (target/debug/build/redblue/6c0086f406725a73/out/redblue_test-6c0086f406725a73)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/regex_module_test.rs (target/debug/build/redblue/6818350b36d9d59a/out/regex_module_test-6818350b36d9d59a)
+[1m[92m     Running[0m tests/repeat_until_test.rs (target/debug/build/redblue/2ed7206ab5ce078b/out/repeat_until_test-2ed7206ab5ce078b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/repl_color_test.rs (target/debug/build/redblue/5e0603a9249944bb/out/repl_color_test-5e0603a9249944bb)
+[1m[92m     Running[0m tests/repl_module_completion_test.rs (target/debug/build/redblue/34c40950c92d1634/out/repl_module_completion_test-34c40950c92d1634)
+[1m[92m     Running[0m tests/repl_printing_test.rs (target/debug/build/redblue/2ed6b03e6ed2476b/out/repl_printing_test-2ed6b03e6ed2476b)
+[1m[92m     Running[0m tests/repl_test.rs (target/debug/build/redblue/d7437a21601cd7b1/out/repl_test-d7437a21601cd7b1)
+[1m[92m     Running[0m tests/report_markdown_test.rs (target/debug/build/redblue/c54feea57616adbb/out/report_markdown_test-c54feea57616adbb)
+[1m[92m     Running[0m tests/span_test.rs (target/debug/build/redblue/415d4243638bb4db/out/span_test-415d4243638bb4db)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 95 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/statistics_decimal_test.rs (target/debug/build/redblue/ce2585c3ad9ad6d7/out/statistics_decimal_test-ce2585c3ad9ad6d7)
+[1m[92m     Running[0m tests/stdlib_gap_survey_test.rs (target/debug/build/redblue/c506a35c59392bbc/out/stdlib_gap_survey_test-c506a35c59392bbc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/stdlib_module_docs_test.rs (target/debug/build/redblue/c54e26288546aedc/out/stdlib_module_docs_test-c54e26288546aedc)
+[1m[92m     Running[0m tests/stdlib_module_names_test.rs (target/debug/build/redblue/6c72531f21120128/out/stdlib_module_names_test-6c72531f21120128)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 22 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 121 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 18 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/stdlib_modules_test.rs (target/debug/build/redblue/9dc5ad39cf236968/out/stdlib_modules_test-9dc5ad39cf236968)
+[1m[92m     Running[0m tests/text_length_characters_test.rs (target/debug/build/redblue/c4de961fa82a24de/out/text_length_characters_test-c4de961fa82a24de)
+[1m[92m     Running[0m tests/text_split_join_test.rs (target/debug/build/redblue/384459a0e68375e6/out/text_split_join_test-384459a0e68375e6)
+[1m[92m     Running[0m tests/text_utilities_test.rs (target/debug/build/redblue/e28927002db8fd57/out/text_utilities_test-e28927002db8fd57)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 20 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/time_builtin_test.rs (target/debug/build/redblue/e6f823f8c6d1169f/out/time_builtin_test-e6f823f8c6d1169f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 62 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/tooling_extension_test.rs (target/debug/build/redblue/300ed948a207936c/out/tooling_extension_test-300ed948a207936c)
+[1m[92m     Running[0m tests/tooling_grammar_test.rs (target/debug/build/redblue/ef50d4466af7b3c3/out/tooling_grammar_test-ef50d4466af7b3c3)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 185 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/typed_catch_test.rs (target/debug/build/redblue/19aa883b412c2f1a/out/typed_catch_test-19aa883b412c2f1a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/unicode_escape_test.rs (target/debug/build/redblue/9d66323d9277e45e/out/unicode_escape_test-9d66323d9277e45e)
+[1m[92m     Running[0m tests/unless_test.rs (target/debug/build/redblue/3751fe54f160b346/out/unless_test-3751fe54f160b346)
+[1m[92m     Running[0m tests/unreviewed_work_ack_test.rs (target/debug/build/redblue/c891682c65bdb8a0/out/unreviewed_work_ack_test-c891682c65bdb8a0)
+[1m[92m     Running[0m tests/wasm_test.rs (target/debug/build/redblue/70ab427f46d85478/out/wasm_test-70ab427f46d85478)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.00s
+[0m
+[0m$ [0mgit diff --numstat -- src/bytecode/format.rs docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md docs/FUTURE_ROADMAP_AND_DEFERRED.md; wc -l NATIVE.md; git diff --stat
+3	3	docs/FUTURE_ROADMAP_AND_DEFERRED.md
+7	1	docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+243	0	src/bytecode/format.rs
+390 NATIVE.md
+ docs/FUTURE_ROADMAP_AND_DEFERRED.md  |   6 +-
+ docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md |   8 +-
+ src/bytecode/format.rs               | 243 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 253 insertions(+), 4 deletions(-)
+[0m
+[0m← [0mEdit phases/phase-109/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+@@ -4,10 +4,11 @@
+ 
+ | File | Lines | What |
+ |---|---|---|
+ | NATIVE.md | +390 −0 | The feasibility study. It names the existing components with file:line citations and says which are reusable, states each obstacle as a cost, compares LLVM and Cranelift, analyses the `.rbc` version 6 and `rb dis` impact, gives a bounded speedup estimate, recommends **defer**, lists what would make that recommendation wrong, and separates what a backend would unlock from what it would not fix. |
+-| src/bytecode/format.rs | +172 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+-| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase. |
++| src/bytecode/format.rs | +243 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, including the actual twelve-variant count of `Value` in `src/value.rs`, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
++| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +7 −1 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase, and assigns it to Phase 170's documentation-consistency scope. |
++| docs/FUTURE_ROADMAP_AND_DEFERRED.md | +3 −3 | Extends Phase 170's scope to cover documentation drift alongside parameter order and stdlib consistency, so the ledger's ownership of F-109-01 matches the roadmap. |
+ 
+ `Cargo.toml` and `Cargo.lock` are unchanged: `git diff -- Cargo.toml Cargo.lock` is empty. No crate was added, no dependency was upgraded, and `FORMAT_VERSION` was not changed. The phase adds no code generator and no runtime path.
+ 
+ ## Reproduction
+
+[0m
+[0m← [0mEdit phases/phase-109/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+@@ -25,9 +25,9 @@
+ ## Tests added
+ 
+ | Test | Edge class covered |
+ |---|---|
+-| `native_study_records_a_recommendation_and_the_components_it_cites` | documentation completeness — watches the study fail while NATIVE.md is absent, then pass once the decision and citations exist |
++| `native_study_records_a_recommendation_and_the_components_it_cites` | documentation completeness — watches the study fail while NATIVE.md is absent, then pass once the decision and citations exist; also counts the `Value` variants in `src/value.rs` and requires the study's twelve-variant claim to match |
+ | `native_study_pins_the_bytecode_surface_a_backend_would_consume` | singleton / boundary — one compiled program, the version the study documents (6), 13-byte instructions, lossless encode/decode round trip, and the disassembly naming `SAY` and `v6` |
+ | `edge_native_study_rejects_an_unknown_future_bytecode_version` | malformed input / failure — a version word of `FORMAT_VERSION + 1` is refused with a message naming the unknown version |
+ 
+ The first test was written first and failed with:
+
+[0m
+[0m$ [0msed -n '1,80p' ../rbops/verify.sh
+#!/usr/bin/env bash
+# =============================================================================
+# rbops/verify.sh — the ONLY authority on whether phase work is real.
+#
+# Exit 0  = phase may be marked .done
+# Exit 1  = gate failed, phase must be retried
+#
+# Design rule: this script must be UNTRUSTWORTHY-PROOF against the agent.
+# The implementer agent cannot edit this file (see AGENTS.md hard rule 1) and
+# the token it runs under has no `workflows` scope, so a push that modifies
+# .github/ is rejected by GitHub itself. Two independent locks.
+# =============================================================================
+set -uo pipefail
+
+PHASE="${1:?usage: verify.sh <phase-id>}"
+
+# Resolve every path BEFORE changing directory, and normalise away any `..`.
+# The gate runs against the project checkout (redblue/) while the manifest,
+# baseline and report live in the pipeline repo. A relative path resolved after
+# `cd` silently points at a file that does not exist there, and the gate then
+# fails on its very first check having verified nothing.
+abspath() {
+  local p="$1"
+  if [ -e "$p" ]; then (cd "$(dirname "$p")" && printf '%s/%s\n' "$(pwd)" "$(basename "$p")")
+  else printf '%s\n' "$p"; fi
+}
+
+# `cd && pwd` normalises away any `..`. RBOPS_ROOT is overridable so the gate can
+# be exercised against a fixture pipeline root, not only this checkout.
+RBOPS_ROOT="${RBOPS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PHASES="$(abspath "${RBOPS_PHASES:-$RBOPS_ROOT/rbops/phases.json}")"
+BASELINE="$(abspath "${RBOPS_BASELINE:-$RBOPS_ROOT/rbops/baseline.json}")"
+PROJECT_DIR="$(abspath "${RBOPS_PROJECT_DIR:-.}")"
+REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+
+# Preconditions, checked before we touch the project.
+[ -f "$PHASES" ]                                    || { echo "FATAL: no manifest at $PHASES" >&2; exit 1; }
+[ -f "$BASELINE" ]                                  || { echo "FATAL: no baseline at $BASELINE" >&2; exit 1; }
+[ -d "$RBOPS_ROOT/phases/$PHASE" ]                  || { echo "FATAL: $RBOPS_ROOT/phases/$PHASE does not exist" >&2; exit 1; }
+cd "$PROJECT_DIR" || { echo "FATAL: cannot enter project dir $PROJECT_DIR" >&2; exit 1; }
+[ -f Cargo.toml ] || { echo "FATAL: no Cargo.toml in $PROJECT_DIR — is RBOPS_PROJECT_DIR correct?" >&2; exit 1; }
+
+# Honour $JQ so a native Linux jq can be substituted when testing outside CI.
+# A Windows jq.exe under WSL emits CRLF and breaks every id and count.
+JQ="${JQ:-jq}"
+BASE_REF="${RBOPS_BASE_REF:-HEAD}"
+
+FAIL=0
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33mWARN\033[0m %s\n' "$*"; }
+# Every failure passes through here, so this is the one place a remedy can be
+# attached to a check that does not know how to fix itself.
+#
+# Phase-092, 088 and 113 all failed the same two checks and burned three
+# attempts each. The message said the rule and not the remedy, and a rule an
+# agent cannot act on is not a gate - it is a wall. The retry note is supposed to
+# close that gap, but a note is written by a human who has to notice, and three
+# of these ran before anyone did.
+#
+# remedy_for prints the first line of advice for a message, keyed on a substring
+# of it. It is a lookup rather than a per-check argument so that adding a check
+# means adding a remedy rather than remembering to thread one through, and so
+# the text lives in exactly one place and cannot drift from what it explains.
+#
+# When nothing matches, nothing is printed: a wrong remedy would send an agent
+# chasing a problem it does not have, which is worse than the bare verdict it
+# replaces.
+remedy_for() {
+  case "$1" in
+    *"failure is produced"*)
+      printf '          A suite of entirely passing tests does NOT satisfy this.\n'
+      printf '          The check wants a test whose SUBJECT is a failure - a bad input\n'
+      printf '          producing a clean error rather than a panic or a wrong value.\n'
+      printf '          Rust:    let r = run_source(bad); assert!(r.is_err());\n'
+      printf '          or:      #[should_panic] fn edge_...() { /* ... */ }\n'
+      printf '          Redblue: try ... catch error ... end, asserting it was caught.\n'
+      ;;
+    *"REPORT.md missing"*)
+      printf '          Writing REPORT.md is the whole fix; the code may already be right.\n'
+[0m
+[0m$ [0mls -la ..; ls ../phases/phase-109 2>/dev/null; ls ../rbops/phases/phase-109 2>/dev/null
+total 124
+drwxr-xr-x   8 runner runner  4096 Nov 16 01:25 .
+drwxr-xr-x   3 runner runner  4096 Nov 16 01:25 ..
+drwxr-xr-x   7 runner runner  4096 Nov 16 03:19 .git
+-rw-r--r--   1 runner runner   308 Nov 16 01:25 .gitattributes
+drwxr-xr-x   3 runner runner  4096 Nov 16 01:25 .github
+-rw-r--r--   1 runner runner  1381 Nov 16 01:25 .gitignore
+-rw-r--r--   1 runner runner 14929 Nov 16 01:25 AGENTS.md
+-rw-r--r--   1 runner runner  6471 Nov 16 01:25 DEFERRED-PHASES.md
+-rw-r--r--   1 runner runner  1074 Nov 16 01:25 LICENSE
+-rw-r--r--   1 runner runner  9421 Nov 16 01:25 README.md
+drwxr-xr-x   2 runner runner 32768 Nov 16 06:10 logs
+-rw-r--r--   1 runner runner 12366 Nov 16 01:25 opencode.json
+drwxr-xr-x 128 runner runner  4096 Nov 16 01:25 phases
+drwxr-xr-x   3 runner runner  4096 Nov 16 01:25 rbops
+drwxr-xr-x  15 runner runner  4096 Nov 16 06:07 redblue
+FINDINGS.md
+PROMPT.md
+REPORT.md
+[0m
+[0m$ [0mls -li phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md; echo '---parent report head---'; sed -n '1,20p' ../phases/phase-109/REPORT.md; echo '---parent findings---'; cat ../phases/phase-109/FINDINGS.md | head -20; echo '---diff---'; diff phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md | head -40
+7777972 -rw-r--r-- 1 runner runner 5491 Nov 16 03:20 ../phases/phase-109/REPORT.md
+7798880 -rw-r--r-- 1 runner runner 5949 Nov 16 06:13 phases/phase-109/REPORT.md
+---parent report head---
+# Phase 109 — Research whether a native backend for Redblue is feasible, and report
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| NATIVE.md | +390 −0 | The feasibility study. It names the existing components with file:line citations and says which are reusable, states each obstacle as a cost, compares LLVM and Cranelift, analyses the `.rbc` version 6 and `rb dis` impact, gives a bounded speedup estimate, recommends **defer**, lists what would make that recommendation wrong, and separates what a backend would unlock from what it would not fix. |
+| src/bytecode/format.rs | +172 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase. |
+
+`Cargo.toml` and `Cargo.lock` are unchanged: `git diff -- Cargo.toml Cargo.lock` is empty. No crate was added, no dependency was upgraded, and `FORMAT_VERSION` was not changed. The phase adds no code generator and no runtime path.
+
+## Reproduction
+
+The finding was reproduced before any change with the smallest command that shows it:
+
+```text
+$ ls NATIVE.md
+ls: cannot access 'NATIVE.md': No such file or directory
+```
+---parent findings---
+# Phase 109 — Findings
+
+## F-109-01 — `docs/BYTECODE.md` opening line says format version 4, while the build reads and writes 6
+
+- **Status:** `[OPEN]`
+- **Location:** `docs/BYTECODE.md:3`, contradicted by `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81`.
+- **Reproduction:**
+  ```text
+  $ grep -n "^\*\*Format version" docs/BYTECODE.md
+  3:**Format version: 4.** This document is the normative description of the file
+  $ grep -n "This build reads and writes" docs/BYTECODE.md
+  56:A `u16`. This build reads and writes `6`. Any other value is refused with
+  $ grep -n "pub const FORMAT_VERSION" src/bytecode/format.rs
+  81:pub const FORMAT_VERSION: u16 = 6;
+  ```
+- **Impact:** A reader of the normative bytecode document can believe version 4 is current, while the encoder writes version 6 and the decoder refuses anything but 6. The rest of the same document and the code agree on 6. NATIVE.md uses 6 and records this drift.
+- **Why it was not fixed here:** Phase 109 is a feasibility study and must not change the bytecode format or its normative documentation. The one-line correction belongs to a documentation/spec-drift phase.
+---diff---
+8,10c8,9
+< | src/bytecode/format.rs | +243 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, including the actual twelve-variant count of `Value` in `src/value.rs`, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+< | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +7 −1 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase, and assigns it to Phase 170's documentation-consistency scope. |
+< | docs/FUTURE_ROADMAP_AND_DEFERRED.md | +3 −3 | Extends Phase 170's scope to cover documentation drift alongside parameter order and stdlib consistency, so the ledger's ownership of F-109-01 matches the roadmap. |
+---
+> | src/bytecode/format.rs | +172 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+> | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Queues F-109-01, the `docs/BYTECODE.md` version drift, as `[OPEN]` for Section 14 remediation so the finding is not lost outside this phase. |
+29c28
+< | `native_study_records_a_recommendation_and_the_components_it_cites` | documentation completeness — watches the study fail while NATIVE.md is absent, then pass once the decision and citations exist; also counts the `Value` variants in `src/value.rs` and requires the study's twelve-variant claim to match |
+---
+> | `native_study_records_a_recommendation_and_the_components_it_cites` | documentation completeness — watches the study fail while NATIVE.md is absent, then pass once the decision and citations exist |
+[0m
+[0m$ [0mls -la ../phases/phase-109 phases/phase-109; echo '---prompt---'; head -40 ../phases/phase-109/PROMPT.md; echo '---git parent status---'; git -C .. status --short | head -30
+../phases/phase-109:
+total 36
+drwxr-xr-x   2 runner runner 4096 Nov 16 03:18 .
+drwxr-xr-x 128 runner runner 4096 Nov 16 01:25 ..
+-rw-r--r--   1 runner runner   41 Nov 16 01:26 .base
+-rw-r--r--   1 runner runner  117 Nov 16 06:10 .seen_findings
+-rw-r--r--   1 runner runner 1144 Nov 16 02:55 FINDINGS.md
+-rw-r--r--   1 runner runner 5776 Nov 16 01:25 PROMPT.md
+-rw-r--r--   1 runner runner 5491 Nov 16 03:20 REPORT.md
+
+phases/phase-109:
+total 20
+drwxr-xr-x   2 runner runner 4096 Nov 16 01:51 .
+drwxr-xr-x 101 runner runner 4096 Nov 16 01:51 ..
+-rw-r--r--   1 runner runner 1144 Nov 16 01:51 FINDINGS.md
+-rw-r--r--   1 runner runner 5949 Nov 16 06:13 REPORT.md
+---prompt---
+# phase-109 — Research whether a native backend for Redblue is feasible, and report
+
+<!-- GENERATED by rbops/gen-prompts.sh from rbops/phases.json. DO NOT EDIT. -->
+
+| | |
+|---|---|
+| Severity | `minor` |
+| Risk | `low` |
+| Depends on | phase-090 |
+| Timeout | 90 min |
+| Must change | `src/` |
+
+## You must change `src/`
+
+This phase declares `must_touch: [src/]`. The gate fails the phase unless at
+least one changed file falls under it. Writing tests, documentation or a report
+is not enough — if you finish without touching that area, the phase fails on
+exactly that check.
+
+
+## Evidence — verified finding
+
+```
+Every performance question about Redblue has the same unexamined premise: that Redblue programs are interpreted and will stay that way. A tree-walking interpreter is slower than Python, so Redblue cannot honestly compete on speed, and LIBRARIES.md says so. The premise has never been examined. Redblue already has the pieces that make it plausible - a bytecode VM, a chunk format with a version, an assembler-facing rb dis command, and a compiler that already emits bytecode - so it has an intermediate representation and does not start from nothing. It has also never been stated whether the next step is a real one.
+```
+
+**Re-verify this before you change anything.** If the finding no longer
+reproduces on `main`, stop and write that to `FINDINGS.md` — a stale phase must
+never be "fixed" by inventing a change.
+
+## Goal
+
+Produce NATIVE.md: a feasibility study, not an implementation. Cover what a native backend would require given what already exists, what the largest obstacles actually are, what LLVM and Cranelift would each cost in dependencies and build time, how the existing .rbc version and dis output would be affected, and what the honest expected speedup would be. Give a recommendation - build it, defer it, or decline it - with the reasoning that produced it. Include a short list of what would have to be true for the recommendation to be wrong, so a future reader can check rather than re-derive. Implement nothing and add no dependency.
+
+## Method
+
+1. Read `AGENTS.md` in full. Obey every hard rule; they are not negotiable.
+2. Reproduce the finding. Record the exact command and the exact wrong output.
+3. Write the failing test FIRST. Watch it fail. Do not touch production code
+   until you have a red test that fails for the right reason.
+---git parent status---
+?? logs/phase-109.checkpoint.log
+?? logs/phase-109.fix.1.log
+?? logs/phase-109.fix.2.log
+?? logs/phase-109.fix.3.log
+?? logs/phase-109.log
+?? logs/phase-109.review.1.log
+?? logs/phase-109.review.2.log
+?? logs/phase-109.review.3.log
+?? phases/phase-109/.base
+?? phases/phase-109/FINDINGS.md
+?? phases/phase-109/REPORT.md
+[0m
+[0m$ [0mtail -60 ../logs/phase-109.log; echo '---fix3---'; tail -40 ../logs/phase-109.fix.3.log 2>/dev/null; echo '---review3---'; tail -40 ../logs/phase-109.review.3.log 2>/dev/null
+16:  [32mPASS[0m no gate-weakening constructs added
+17:  [32mPASS[0m no scratch files
+18:  [32mPASS[0m diff substance: +572 -0 (min +5)
+19:  [32mPASS[0m implementation touched src/ (must_touch: src/)
+22:  [32mPASS[0m cargo fmt --check
+25:  [32mPASS[0m cargo clippy -D warnings
+28:  [32mPASS[0m cargo test: 3041 passed, 0 failed
+31:  [32mPASS[0m runs: examples/files.rb
+32:  [32mPASS[0m runs: examples/fizzbuzz.rb
+33:  [32mPASS[0m runs: examples/formats.rb
+34:  [32mPASS[0m runs: examples/hello.rb
+35:  [32mPASS[0m runs: examples/random.rb
+36:  [32mPASS[0m runs: examples/test_arithmetic.rb
+37:  [32mPASS[0m runs: examples/time.rb
+38:  [32mPASS[0m runs: modules/Cli.rb
+39:  [32mPASS[0m runs: modules/MathUtils.rb
+40:  [32mPASS[0m runs: modules/SuiteKit.rb
+41:  [32mPASS[0m example sweep done
+44:  [32mPASS[0m failure-asserting test present: 1
+45:  [32mPASS[0m test quota met: 3 rust / 0 redblue (need 3 or 2)
+46:  [32mPASS[0m edge case test present: 1
+47:  [32mPASS[0m no newly skipped tests
+50:  [32mPASS[0m reported test count (3041) matches actual (3041)
+53:[32m║ VERIFY PASS — phase-109                ║[0m
+[0m
+[0m← [0mEdit phases/phase-109/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-109/REPORT.md
+@@ -60,9 +60,9 @@
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --all-targets | pass — 85 binaries, 3041 passed, 0 failed, 0 ignored |
+-| rbops/verify.sh phase-109 | pending — run after this report is written |
++| rbops/verify.sh phase-109 | pass — all report, diff, fmt, clippy, test, example-sweep and test-policy checks passed; reported 3041 tests matched actual 3041 |
+ 
+ ## Invariants touched
+ 
+ - None. The language surface, `.rbc` format version 6, opcode bytes, `Value` variants, error variants and existing tests are unchanged.
+
+[0m
+[0m$ [0mcp phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md && cp phases/phase-109/FINDINGS.md ../phases/phase-109/FINDINGS.md && grep -n "verify.sh phase-109" phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md
+phases/phase-109/REPORT.md:64:| rbops/verify.sh phase-109 | pass — all report, diff, fmt, clippy, test, example-sweep and test-policy checks passed; reported 3041 tests matched actual 3041 |
+../phases/phase-109/REPORT.md:64:| rbops/verify.sh phase-109 | pass — all report, diff, fmt, clippy, test, example-sweep and test-policy checks passed; reported 3041 tests matched actual 3041 |
+[0m
+[0m$ [0m../rbops/verify.sh phase-109 > target/tmp/verify-final.log 2>&1; status=$?; echo "EXIT:$status"; grep -nE "VERIFY|FAIL|PASS.*(REPORT|diff substance|touched src|cargo test|test quota|failure-asserting|edge case|reported test count)" target/tmp/verify-final.log | tail -30
+EXIT:0
+7:  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-109/REPORT.md exists
+18:  [32mPASS[0m diff substance: +572 -0 (min +5)
+19:  [32mPASS[0m implementation touched src/ (must_touch: src/)
+28:  [32mPASS[0m cargo test: 3041 passed, 0 failed
+44:  [32mPASS[0m failure-asserting test present: 1
+45:  [32mPASS[0m test quota met: 3 rust / 0 redblue (need 3 or 2)
+46:  [32mPASS[0m edge case test present: 1
+50:  [32mPASS[0m reported test count (3041) matches actual (3041)
+53:[32m║ VERIFY PASS — phase-109                ║[0m
+[0m
+DONE
+---fix3---
+
+This phase declares `must_touch: [src/]`. The gate fails the phase unless at
+least one changed file falls under it. Writing tests, documentation or a report
+is not enough — if you finish without touching that area, the phase fails on
+exactly that check.
+
+
+## Evidence — verified finding
+
+```
+Every performance question about Redblue has the same unexamined premise: that Redblue programs are interpreted and will stay that way. A tree-walking interpreter is slower than Python, so Redblue cannot honestly compete on speed, and LIBRARIES.md says so. The premise has never been examined. Redblue already has the pieces that make it plausible - a bytecode VM, a chunk format with a version, an assembler-facing rb dis command, and a compiler that already emits bytecode - so it has an intermediate representation and does not start from nothing. It has also never been stated whether the next step is a real one.
+```
+
+**Re-verify this before you change anything.** If the finding no longer
+reproduces on `main`, stop and write that to `FINDINGS.md` — a stale phase must
+never be "fixed" by inventing a change.
+
+## Goal
+
+Produce NATIVE.md: a feasibility study, not an implementation. Cover what a native backend would require given what already exists, what the largest obstacles actually are, what LLVM and Cranelift would each cost in dependencies and build time, how the existing .rbc version and dis output would be affected, and what the honest expected speedup would be. Give a recommendation - build it, defer it, or decline it - with the reasoning that produced it. Include a short list of what would have to be true for the recommendation to be wrong, so a future reader can check rather than re-derive. Implement nothing and add no dependency.
+
+## Method
+
+1. Read `AGENTS.md` in full. Obey every hard rule; they are not negotiable.
+2. Reproduce the finding. Record the exact command and the exact wrong output.
+3. Write the failing test FIRST. Watch it fail. Do not touch production code
+   until you have a red test that fails for the right reason.
+---git parent status---
+?? logs/phase-109.checkpoint.log
+?? logs/phase-109.fix.1.log
+?? logs/phase-109.fix.2.log
+?? logs/phase-109.fix.3.log
+?? logs/phase-109.log
+?? logs/phase-109.review.1.log
+?? logs/phase-109.review.2.log
+?? logs/phase-109.review.3.log
+?? phases/phase-109/.base
+?? phases/phase-109/FINDINGS.md
+?? phases/phase-109/REPORT.md
+[0m
+---review3---
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m
+[0m→ [0mRead src/bytecode/format.rs[90m [limit=340][0m
+[0m→ [0mRead NATIVE.md[90m [limit=500][0m
+[0m→ [0mRead docs/BYTECODE.md[90m [limit=80][0m
+[0m→ [0mRead docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md[90m [limit=100, offset=40][0m
+[0m→ [0mRead src/bytecode/format.rs[90m [offset=340, limit=320][0m
+[0m→ [0mRead src/bytecode/disasm.rs[90m [offset=90, limit=30][0m
+[0m✱ [0mGrep "compile_source|fn disassemble"[90m in src · 26 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=40, offset=380][0m
+[0m→ [0mRead Cargo.toml[90m [limit=30, offset=30][0m
+[0m→ [0mRead docs/PERFORMANCE_HISTORY.md[90m [limit=20, offset=18][0m
+[0m→ [0mRead docs/FUTURE_ROADMAP_AND_DEFERRED.md[90m [limit=25, offset=103][0m
+[0m→ [0mRead src/value.rs[90m [limit=80, offset=15][0m
+FINDINGS:
+1. [MAJOR] NATIVE.md:95 (also NATIVE.md:279) — The study says the runtime `Value` enum has “ten variants”; `src/value.rs:387` defines twelve (`Nothing, Number, Text, YesNo, List, Record, Object, Function, Builtin, Date, Duration, Decimal`). This is the central value-model fact the deferral argument rests on, and the citation test only checks that the cited line contains the symbol `Value`, so the false count slips through (`src/bytecode/format.rs:646`). Change both occurrences to “twelve” and pin the actual count in the test. VERIFIED: read `src/value.rs:387-409` and counted all twelve variants.
+
+2. [MINOR] docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:91 — The new section labels F-109-01 “Assigned to Phase 170”, but the same ledger assigns Phase 170 to “Stdlib Consistency & Param Order” at docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:123. A documentation/spec-drift defect queued under a stdlib phase is mis-owned; assign it to a documentation phase or correct the new header and the workflow mapping.
+
+3. [MINOR] phases/phase-109/REPORT.md:8 — The “What changed” table reports `src/bytecode/format.rs +172 −0`, but the change set lists 204 added lines and the hunk is `@@ -642,3 +642,207 @@` (207 new-side lines minus 3 context = 204 added). The report’s line accounting is stale; if `rbops/verify.sh` cross-checks report counts against the diff, the claimed “all report … checks passed” gate is not reproducible. Update the count to +204.
+
+REVIEW VERDICT: FINDINGS 3
+[0m
+[0m$ [0mcp phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md && cp phases/phase-109/FINDINGS.md ../phases/phase-109/FINDINGS.md && grep -n "format.rs\|FUTURE_ROADMAP" ../phases/phase-109/REPORT.md | head
+8:| src/bytecode/format.rs | +243 −0 | Three `#[cfg(test)]` tests in `native_study_tests`: they pin the study's recommendation and citations, including the actual twelve-variant count of `Value` in `src/value.rs`, pin the bytecode surface a backend would consume against the version the study documents, and prove that a future format version is refused rather than guessed at. |
+10:| docs/FUTURE_ROADMAP_AND_DEFERRED.md | +3 −3 | Extends Phase 170's scope to cover documentation drift alongside parameter order and stdlib consistency, so the ledger's ownership of F-109-01 matches the roadmap. |
+76:- `docs/BYTECODE.md:3` still says "Format version: 4" while `src/bytecode/format.rs:81` and `docs/BYTECODE.md:56` say version 6. This study uses 6. The defect is recorded in `phases/phase-109/FINDINGS.md` and queued as `F-109-01` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`, and is not changed here because it is outside the native-backend question.
+[0m
+[0m$ [0mcargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 7.27s
+[0m
+[0m$ [0mcargo test --all-targets 2>&1 | tail -60
+(no output)
+
+<shell_metadata>
+shell tool terminated command after exceeding timeout 900000 ms. If this command is expected to take longer and is not waiting for interactive input, retry with a larger timeout value in milliseconds.
+</shell_metadata>
+[0m
+[0m$ [0mpgrep -af 'cargo|rustc|_test' | head -20; echo done
+290448 /bin/bash -c pgrep -af 'cargo|rustc|_test' | head -20; echo done
+done
+[0m
+[0m$ [0m../rbops/verify.sh phase-109 > /tmp/verify-109.log 2>&1; status=$?; tail -90 /tmp/verify-109.log; echo "EXIT:$status"
+[1m== manifest[0m
+  [32mPASS[0m phase phase-109 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-090 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-109/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +738 -4 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/)
+
+[1m== cargo fmt[0m
+  [32mPASS[0m cargo fmt --check
+
+[1m== cargo clippy[0m
+  [32mPASS[0m cargo clippy -D warnings
+
+[1m== cargo test[0m
+  [32mPASS[0m cargo test: 3041 passed, 0 failed
+
+[1m== doc tests[0m
+  [32mPASS[0m runs: examples/files.rb
+  [32mPASS[0m runs: examples/fizzbuzz.rb
+  [32mPASS[0m runs: examples/formats.rb
+  [32mPASS[0m runs: examples/hello.rb
+  [32mPASS[0m runs: examples/random.rb
+  [32mPASS[0m runs: examples/test_arithmetic.rb
+  [32mPASS[0m runs: examples/time.rb
+  [32mPASS[0m runs: modules/Cli.rb
+  [32mPASS[0m runs: modules/MathUtils.rb
+  [32mPASS[0m runs: modules/SuiteKit.rb
+  [32mPASS[0m example sweep done
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 1
+  [32mPASS[0m test quota met: 3 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 1
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [32mPASS[0m reported test count (3041) matches actual (3041)
+
+[32m╔══════════════════════════════════════╗[0m
+[32m║ VERIFY PASS — phase-109                ║[0m
+[32m╚══════════════════════════════════════╝[0m
+EXIT:0
+[0m
+[0m$ [0mgrep -n "cargo test" ../rbops/verify.sh | head -10
+187:  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+188:    bad "report claims cargo test passed but records no passing count"
+350:step "cargo test"
+351:if cargo test --all-targets >/tmp/test.log 2>&1; then
+354:  if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
+355:  else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
+357:  bad "cargo test"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+361:cargo test --doc >/tmp/doctest.log 2>&1 || { bad "cargo test --doc"; tail -15 /tmp/doctest.log; }
+[0m
+[0m$ [0mgrep -n "ten variants\|twelve variants\|enum of twelve" NATIVE.md; echo '---status---'; git status --short; echo '---diffstat---'; git diff --numstat -- src/bytecode/format.rs docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md docs/FUTURE_ROADMAP_AND_DEFERRED.md; echo '---parent report diff---'; diff -q phases/phase-109/REPORT.md ../phases/phase-109/REPORT.md && echo synced
+95:`Value` is a Rust enum with twelve variants (`src/value.rs:387`), numbers are
+278:- **Dynamic values dominate until specialized.** `Value` is an enum of twelve
+---status---
+ M docs/FUTURE_ROADMAP_AND_DEFERRED.md
+ M docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+ M src/bytecode/format.rs
+?? NATIVE.md
+?? phases/phase-109/
+---diffstat---
+3	3	docs/FUTURE_ROADMAP_AND_DEFERRED.md
+7	1	docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+243	0	src/bytecode/format.rs
+---parent report diff---
+synced
+[0m
+Fixed all three findings:
+
+1. **NATIVE.md** — both `Value` counts now say **twelve**. The citation test now counts the actual variants in `src/value.rs` and asserts the study's claim matches.
+2. **Ledger** — F-109-01's Phase 170 ownership is now coherent: the section header, workflow label, and `docs/FUTURE_ROADMAP_AND_DEFERRED.md` Phase 170 scope all include documentation consistency.
+3. **REPORT.md** — updated to `src/bytecode/format.rs +243 −0` (final diff), plus accurate ledger/roadmap counts; copied the report to the pipeline phase directory.
+
+Gates re-run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --all-targets` — pass via `verify.sh`: **3041 passed, 0 failed**
+- `rbops/verify.sh phase-109` — **VERIFY PASS**, exit 0
