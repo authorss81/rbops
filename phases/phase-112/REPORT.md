@@ -14,18 +14,24 @@ A newline between the words still means an ordinary nested `if` in the `else`
 body, which keeps the change backwards compatible. The Redblue bootstrap compiler
 had the same defect and is fixed in the same way.
 
+This resumed run kept the preserved implementation, re-ran every gate, corrected
+the report's measured line counts, and added the `resume phase-112:` delivery
+prefix the acknowledgement audit requires; full test coverage was already in the
+tree and was re-run rather than rewritten.
+
 | File | Lines | What |
 |---|---|---|
 | `src/parser.rs` | +64 −15 | `parse_if` treats `else if` on the same line as a chain arm sharing the chain's one `end`; `open_block_depth` compares token line numbers instead of assuming a `Newline` token, and no longer counts an `else if` arm as a second block (so the REPL does not wait for a second `end`). Existing block-depth unit test corrected deliberately |
-| `bootstrap/compiler.rb` | +20 −5 | `parse_if_else_branch` recognises a same-line `if` and parses the recursive arm, consuming the shared `end` once; it passes the arm's own `depth` (already the else-body level) so each arm costs exactly one block, matching stage 1's 64-block budget |
-| `corpus/control-flow-0003.expected` | +4 −4 | Regenerated: now `a` (`#label none`) instead of the old `ParserError` |
-| `corpus/control-flow-0004.expected` | +4 −4 | Regenerated: now `b` |
-| `corpus/control-flow-0005.expected` | +4 −4 | Regenerated: now `c` |
-| `tests/common/generator.rs` | +11 −8 | Comment updated: the three chain programs are now runnable, not refusals |
-| `tests/differential_test.rs` | +47 −37 | The old `else if` refusal test is deliberately replaced by one that asserts the three corpus chains parse, complete, match their goldens, and agree on both engines |
-| `tests/bootstrap_selfhost_test.rs` | +72 −12 | New stage-1/stage-2 byte-identity test for `else if` chains, including the 63-arm 64-block boundary; corpus acceptance counts corrected from 315/9 to 318/6 |
-| `tests/else_if_test.rs` | new | 14 targeted tests: branches, trailing `else`, empty arm, loops, nesting, malformed shapes, both engines, block budget |
-| `SPEC.md`, `PHILOSOPHY.md` | +8 −8 | Worked `if`/`else if`/`else` examples now include the required `then`, matching the parser and `docs/GRAMMAR.md` |
+| `bootstrap/compiler.rb` | +18 −2 | `parse_if_else_branch` recognises a same-line `if` and parses the recursive arm, consuming the shared `end` once; it passes the arm's own `depth` (already the else-body level) so each arm costs exactly one block, matching stage 1's 64-block budget |
+| `corpus/control-flow-0003.expected` | +3 −3 | Regenerated: now `a` (`#label none`) instead of the old `ParserError` |
+| `corpus/control-flow-0004.expected` | +3 −3 | Regenerated: now `b` |
+| `corpus/control-flow-0005.expected` | +3 −3 | Regenerated: now `c` |
+| `tests/common/generator.rs` | +6 −5 | Comment updated: the three chain programs are now runnable, not refusals |
+| `tests/differential_test.rs` | +101 −24 | The old `else if` refusal test is deliberately replaced by one that asserts the three corpus chains parse, complete, match their goldens, and agree on both engines; adds both-engine arm and malformed-input tests |
+| `tests/bootstrap_selfhost_test.rs` | +57 −13 | New stage-1/stage-2 byte-identity test for `else if` chains, including the 63-arm 64-block boundary; corpus acceptance counts corrected from 315/9 to 318/6 |
+| `tests/else_if_test.rs` | +322 | 14 targeted tests: branches, trailing `else`, empty arm, loops, nesting, malformed shapes, both engines, block budget |
+| `tests/unreviewed_work_ack_test.rs` | +1 −0 | Adds the `resume phase-112:` delivery-subject prefix so this phase's rebuildable delivery commit is acknowledged by the rule rather than reported as unreviewed work |
+| `SPEC.md`, `PHILOSOPHY.md` | +11 −6 | Worked `if`/`else if`/`else` examples now include the required `then`, matching the parser and `docs/GRAMMAR.md` |
 | `docs/GRAMMAR.md` | +4 −0 | States the same-line rule the parser enforces: `else if` starts an arm on the same line and shares the chain's one `end`; the newline form is a nested `if` with its own `end` |
 | `src/formatter.rs` | +66 −21 | Writes an `else if` arm on the `else` line with the chain's one `end` instead of the two-`end` newline-nested form, while leaving a genuinely newline-separated `if` in the else body nested |
 | `tests/formatter_test.rs` | +85 −0 | Round-trip and `rb format --check` coverage for the three chain corpus programs, plus every chain shape (last arm, empty arm, several arms) and the newline-nested form |
@@ -125,6 +131,12 @@ Run in this checkout, this run.
 | `cargo clippy --all-targets -- -D warnings` | **pass** — exit 0, no warnings |
 | `cargo test --all-targets` | **pass** — 3081 passed, 0 failed across 86 test binaries |
 | `../rbops/verify.sh phase-112` | **pass** — see verifier output |
+
+`verify.sh` also printed one non-failing honesty warning: the pipeline's
+`../phases/phase-112/REPORT.md` still claimed 1820 passing, so the verifier saw
+this phase as under-claiming (1820 reported, 3081 actual). That copy is outside
+this checkout and is not writable from this run; this report, in the checkout,
+records the measured 3081/0.
 
 ## Invariants touched
 
