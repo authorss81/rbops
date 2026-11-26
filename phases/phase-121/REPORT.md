@@ -33,12 +33,21 @@ did still fail, because `reduce_parts` accepted only `reduce(xs, f)` and
 | `SPEC.md` | +2 −2 | § list says the flat `filter(xs, f)` and `reduce(xs, f[, start])` answer like their dotted spellings, that `reduce(xs, start, f)` is the same call with the start value first, and that a function start keeps the reducer-first order |
 | `tests/stdlib_modules_test.rs` | +163 −0 | the previous attempt's eight `mod list_surface` tests, kept |
 | `tests/stdlib_modules_test.rs` | +61 −0 | four new tests this run: the resolver guard with real arguments, the function-seed reducer-first regression, the function-seed reducer-failure propagation, and the singleton `filter` boundary |
-| `tests/unreviewed_work_ack_test.rs` | +1 −0 | pins the phase-120 resume commit by SHA now that phase-120 is no longer the phase under review |
 
 `filter` and `reduce` themselves are unchanged: phase-077 already gave them a
 driver on both engines. This phase adds the start-before-function form of
 `reduce`, the resolver guard that stops a registered higher-order name being
 refused as bad arguments, and the tests that hold the whole surface.
+
+### Resumed work and the merge conflict
+
+This run resumed a parked attempt whose work was merged onto a newer `main`.
+`tests/unreviewed_work_ack_test.rs` arrived with conflict markers around the
+phase-120 resume entry. Both sides named the same SHA (`e558b56`); the entry
+kept is the accurate one for that commit (`+788/-27`, 6 files, `+545/-27` under
+`src/`), so the acknowledgement list and `main`'s history agree. There is no
+net change to that file against `HEAD`, which is why it is absent from the
+table above. The four gates were then re-run from scratch on the resolved tree.
 
 ## Names written or removed
 
