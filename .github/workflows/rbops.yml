@@ -28,6 +28,10 @@ on:
         required: false
         type: boolean
         default: false
+      version_bump:
+        description: "SemVer override: auto | major | minor | patch | none"
+        required: false
+        default: "auto"
   push:
     branches: [main]
     paths-ignore:
@@ -496,23 +500,57 @@ jobs:
             exit 0
           fi
 
-          # Starting at phase-127, automatically increment Redblue's SemVer patch
-          # version (e.g. 0.2.0 -> 0.2.1) and tag each landed phase cleanly.
+          # Starting at phase-127, automatically differentiate MAJOR / MINOR / PATCH SemVer bumps:
+          #   - MAJOR (X+1.0.0): Explicit 'major' (e.g. v1.0.0 once 10k+ pkgs & apps verify), or breaking ABI post-1.0
+          #   - MINOR (X.Y+1.0): New backward-compatible features, stdlib modules, keywords, opcodes, or pre-1.0 ABI bump
+          #   - PATCH (X.Y.Z+1): Bug fixes, small patches, warning cleanup, and doc corrections
           PHASE_NUM=$(printf '%s' "${PHASE#phase-}" | tr -cd '0-9')
           TAG_NAME=""
-          if [ -n "$PHASE_NUM" ] && [ "$PHASE_NUM" -ge 127 ] 2>/dev/null; then
-            CURR_VER=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"/\1/p' Cargo.toml | head -n1)
+          INPUT_BUMP="${{ inputs.version_bump || 'auto' }}"
+          if [ -n "$PHASE_NUM" ] && [ "$PHASE_NUM" -ge 127 ] 2>/dev/null && [ "$INPUT_BUMP" != "none" ]; then
+            CURR_VER=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"/\1/p' Cargo.toml | head -n1 || true)
             if [ -n "$CURR_VER" ]; then
               IFS='.' read -r V_MAJ V_MIN V_PAT <<< "$CURR_VER"
-              NEXT_VER="${V_MAJ}.${V_MIN}.$((V_PAT + 1))"
-              sed -i "s/^version = \"${CURR_VER}\"/version = \"${NEXT_VER}\"/" Cargo.toml
-              cargo update -p redblue --offline 2>/dev/null || python3 -c "p='Cargo.lock'; s=open(p).read(); s=s.replace('name = \"redblue\"' + chr(10) + 'version = \"${CURR_VER}\"','name = \"redblue\"' + chr(10) + 'version = \"${NEXT_VER}\"',1); open(p,'w').write(s)" || true
-              git add Cargo.toml Cargo.lock
-              if ! git diff --cached --quiet; then
-                git commit -m "chore(release): mark v${NEXT_VER} (${PHASE})" || true
-                TAG_NAME="v${NEXT_VER}"
-                git tag -f "$TAG_NAME" HEAD || TAG_NAME=""
-                echo "::notice::version bumped ${CURR_VER} -> ${NEXT_VER} (${PHASE})"
+              PHASE_BUMP=$(jq -r --arg p "$PHASE" '.phases[]|select(.id==$p)|.version_bump // ""' ../rbops/phases.json 2>/dev/null || true)
+              BUMP_KIND="$INPUT_BUMP"
+              [ "$BUMP_KIND" = "auto" ] && [ -n "$PHASE_BUMP" ] && BUMP_KIND="$PHASE_BUMP"
+
+              if [ "$BUMP_KIND" = "auto" ]; then
+                BUMP_KIND="patch"
+                PHASE_TITLE=$(jq -r --arg p "$PHASE" '.phases[]|select(.id==$p)|.title // ""' ../rbops/phases.json 2>/dev/null || true)
+                NEW_MODS=$(git diff --diff-filter=A --name-only origin/main..HEAD 2>/dev/null | grep -E '^modules/.*\.rb$' || true)
+                FMT_CHG=$(git diff -U0 origin/main..HEAD -- src/bytecode/format.rs phases/INVARIANTS.md 2>/dev/null | grep -E '^\+.*FORMAT_VERSION|\+.*Invariant' || true)
+                API_ADD=$(git diff -U0 origin/main..HEAD -- src/stdlib.rs src/lexer.rs src/lib.rs 2>/dev/null | grep -E '^\+.*(TokenKind::|pub const BUILTIN|Commands::)' || true)
+
+                if [ -n "$FMT_CHG" ]; then
+                  if [ "$V_MAJ" -ge 1 ]; then
+                    BUMP_KIND="major"
+                  else
+                    # Pre-1.0 breaking changes bump MINOR (1.0.0 is reserved for explicit maturity milestone)
+                    BUMP_KIND="minor"
+                  fi
+                elif [ -n "$NEW_MODS" ] || [ -n "$API_ADD" ] || printf '%s' "$PHASE_TITLE" | grep -qiE '^(Add|Implement|Support|Introduce|Build|Create|Enable|Launch|Upgrade|Optimize)\b'; then
+                  BUMP_KIND="minor"
+                fi
+              fi
+
+              case "$BUMP_KIND" in
+                major) NEXT_VER="$((V_MAJ + 1)).0.0" ;;
+                minor) NEXT_VER="${V_MAJ}.$((V_MIN + 1)).0" ;;
+                patch) NEXT_VER="${V_MAJ}.${V_MIN}.$((V_PAT + 1))" ;;
+                *) NEXT_VER="" ;;
+              esac
+
+              if [ -n "$NEXT_VER" ]; then
+                sed -i "s/^version = \"${CURR_VER}\"/version = \"${NEXT_VER}\"/" Cargo.toml
+                cargo update -p redblue --offline 2>/dev/null || python3 -c "p='Cargo.lock'; s=open(p).read(); s=s.replace('name = \"redblue\"' + chr(10) + 'version = \"${CURR_VER}\"','name = \"redblue\"' + chr(10) + 'version = \"${NEXT_VER}\"',1); open(p,'w').write(s)" || true
+                git add Cargo.toml Cargo.lock
+                if ! git diff --cached --quiet; then
+                  git commit -m "chore(release): bump ${BUMP_KIND} v${NEXT_VER} (${PHASE})" || true
+                  TAG_NAME="v${NEXT_VER}"
+                  git tag -f "$TAG_NAME" HEAD || TAG_NAME=""
+                  echo "::notice::version bumped (${BUMP_KIND}) ${CURR_VER} -> ${NEXT_VER} (${PHASE})"
+                fi
               fi
             fi
           fi
