@@ -6,7 +6,7 @@ the auditor can turn it into a phase without re-measuring.
 
 ## 1. `record_literal` in `docs/GRAMMAR.md` §1.4 is not implemented either
 
-`docs/GRAMMAR.md:99` (before this phase's edits; §1.4 "Literals") spells
+`docs/GRAMMAR.md:104` (§1.4 "Literals") spells
 
 ```
 record_literal     = 'record' '{' [ property { ',' property } ] '}'
@@ -32,10 +32,9 @@ told not to smuggle in. The §1.4 note belongs to whoever owns literals.
 
 ## 2. `isnt` in `docs/GRAMMAR.md` §1.5 / §5.6 is not implemented
 
-`docs/GRAMMAR.md:120` spells `'isnt'` as an operator alternative in
-`not_op`'s neighbourhood (`docs/GRAMMAR.md:104`), and `docs/GRAMMAR.md:130`-era
-comparison productions spell it too. It is not a keyword and there is no parser
-arm:
+`docs/GRAMMAR.md:120` spells `'isnt'` as an operator alternative among the
+comparison productions (`docs/GRAMMAR.md:118`–`124`), just above `not_op`
+(`docs/GRAMMAR.md:129`). It is not a keyword and there is no parser arm:
 
 ```
 $ printf 'say 1 isnt 2\n' > t.rb && rb run t.rb
@@ -68,15 +67,3 @@ the grammar spells as literals and that *are* implemented but are *not* in
 own stated rule ("A word is listed here only while the parser has a rule that
 reads it") and needs no change; it is recorded so the next audit does not
 re-derive it.
-
-## 4. `SPEC.md:673` still shows a type-annotated signature
-
-`tests/doc_blocks_fragments.txt:59` classifies the block at `SPEC.md:673` as an
-excerpt with the reason "a type-annotated signature; `a as number` and `as
-number` are not forms the parser accepts". The note added by this phase is in
-"Complex Types" and "Explicit Types"; this third block sits in the Functions
-section and is a fourth promise of the same unimplemented syntax. It is
-classified correctly (a fragment, not a promise the suite runs), so no gate is
-red — but a reader who lands there meets no note. Promoting the "Explicit Types"
-note's wording to that section is a one-line change for whoever owns the
-Functions section.
