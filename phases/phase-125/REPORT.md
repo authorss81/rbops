@@ -16,24 +16,26 @@ $ grep -c 'to_number(' SPEC.md README.md
 ```
 
 The check that found them is now the check that keeps them found:
-`edge_every_registered_builtin_name_is_documented` walks
-`redblue::stdlib::BUILTIN_NAMES` and fails if any name has no documented
-spelling in `SPEC.md` or `README.md`.
+`edge_every_registered_builtin_name_is_documented` walks the `Value::Builtin`
+keys of `stdlib::builtins()` — the table both engines dispatch — asserts that
+set is identical to `stdlib::BUILTIN_NAMES`, and fails if any name has no
+documented spelling in `SPEC.md` or `README.md`.
 
 ## What changed
 
 | File | Lines | What |
 |---|---|---|
 | `SPEC.md` | +58 −0 | § list documents `pop`/`shift` (last/first item, list unchanged, empty list and non-list refused by name); a new "type checks and conversion" subsection documents `is_number`/`is_text`/`is_list`/`is_record`, record-versus-object, `to_text`, `to_number` (whitespace, fractions, empty text, finite-range refusal) and `to_list` (whitespace split, one-element text, empty text, list passthrough, other kinds refused). The two new examples are runnable programs and are classified as RUNS in `tests/doc_blocks_runs.txt` |
-| `README.md` | +30 −1 | the same nine names in the list surface summary, with the copy-on-write answer and the refusal rules; the resumed run adds the fraction/scientific-notation and any-whitespace boundaries; the stricter completeness guard also required documented calls for the flat `append` and the `expect`/`assert` call forms |
+| `README.md` | +31 −1 | the same nine names in the list surface summary, with the copy-on-write answer and the refusal rules; the resumed run adds the fraction/scientific-notation and any-whitespace boundaries; the stricter completeness guard also required documented calls for the flat `append` and the `expect`/`assert` call forms |
 | `README.md` | +6 −3 | the resumed gate pass documents the leading-plus read and the whole-text refusal (`to_number("3x")` names `'3x'`, whitespace-only text refused), the one-character `to_list`, and that the predicates do not coerce (`is_number("1")` is `no`) |
-| `tests/stdlib_module_docs_test.rs` | +402 −2 | thirteen tests: the registry/document check, the nine-call check, behaviour tests per group (`pop`/`shift`, predicates, `to_text`, `to_number`, `to_list`), and four resumed boundary tests |
+| `tests/stdlib_module_docs_test.rs` | +477 −2 | sixteen tests: the registry/document check, the nine-call check, behaviour tests per group (`pop`/`shift`, predicates, `to_text`, `to_number`, `to_list`), and four resumed boundary tests |
 | `src/stdlib.rs` | +7 −7 | the `pop`, `shift` and `to_number` signature strings now say the empty list is refused by name and that `to_number` names the text it cannot read, matching SPEC.md/README and the runtime |
+| `SURVEY.md` | +1 −1 | re-anchors the `regex_builtin` evidence line from `src/stdlib.rs:1867` to `:1881` after the signature edits moved it |
 | `tests/stdlib_module_docs_test.rs` | review fix | `fails()` now runs the bytecode VM for every compilable failure and asserts both engines name the same refusal; the four boundary tests assert the refusal message instead of bare `is_err()`; the completeness guard requires a documented call and excludes dotted mentions of another module's member |
 | `tests/doc_blocks_fragments.txt` | +7 −12 | re-anchors the SPEC citations after the inserted § lines moved them; the resumed merge keeps main's newer classifications and re-anchors every key against the current documents |
 | `tests/doc_blocks_known_fail.txt` | +5 −9 | re-anchors the SPEC known-failure citations, including `SPEC.md:1759`, after the inserted § lines moved them |
 | `tests/doc_blocks_runs.txt` | +40 −38 | re-anchors every SPEC runnable-block line number after the inserted § lines moved them, and adds the two new phase-125 blocks (`SPEC.md:1631`, `SPEC.md:1642`) |
-| `tests/unreviewed_work_ack_test.rs` | +2 −5 | acknowledges the already-merged `b91c51b` phase-124 resume commit and the `ee9f298` phase-122 delivery commit by SHA, both reported as unacknowledged once their phase left review |
+| `tests/unreviewed_work_ack_test.rs` | +2 −2 | acknowledges the already-merged `b91c51b` phase-124 resume commit and the `ee9f298` phase-122 delivery commit by SHA, both reported as unacknowledged once their phase left review |
 | `README.md`, `src/stdlib.rs` | review fix round 2 | `append` is documented as the name-taking call it is — `append("xs", x)` grows the list bound to `xs` and answers `nothing` — in both README and `BUILTIN_SIGNATURES`; the `pop`/`shift` comment now says an empty list or a non-list is refused by name rather than answered as `nothing` |
 
 The documentation and the first nine tests are the preserved phase-125 work
