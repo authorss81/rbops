@@ -1594,7 +1594,7 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
     local fctx="$LOG_DIR/$phase.fix.$round.ctx"
     {
       printf '# Fix the review findings for phase %s (round %s)\n\n' "$phase" "$round"
-      printf 'Read the reviewer output below and fix every BLOCKER and CRITICAL.\n'
+      printf 'Read the reviewer output below and fix every BLOCKER, CRITICAL, and MAJOR finding.\n'
       printf 'Do not weaken any gate. Do not add #[ignore], `// skip`, or an'
       printf ' allow(clippy:: suppression. Do not delete a test.\n'
       printf 'Then run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, targeted tests (`cargo test --lib` and touched `cargo test --test <file>`), and `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "%s"` — do NOT re-run `cargo test --all-targets` yourself (the dispatcher runs the full gate right after you finish).\n\n' "$phase"
@@ -1656,6 +1656,16 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
       log "fix round $round added ${fix_delta} lines to the phase diff — disproportionate for a fix round? scope check only, not failing on this"
     fi
     rm -f "$cited" "$before" "$after"
+
+    # Keep the pipeline's copy of REPORT.md / FINDINGS.md in sync with any
+    # edits made during the fix round before re-gating and re-reviewing.
+    for artefact in REPORT.md FINDINGS.md; do
+      if [ -f "$PROJECT_DIR/phases/$phase/$artefact" ]; then
+        mkdir -p "$RBOPS_ROOT/phases/$phase"
+        cp "$PROJECT_DIR/phases/$phase/$artefact" "$RBOPS_ROOT/phases/$phase/$artefact"
+        log "re-harvested $artefact after fix round $round"
+      fi
+    done
 
     # --- re-gate after fixes. Mandatory. -----------------------------------
     normalize_tree
