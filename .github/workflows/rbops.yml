@@ -657,16 +657,51 @@ jobs:
           mkdir -p phases logs
           cp -r redblue/phases/. phases/ 2>/dev/null || true
           cp -r redblue/logs/. logs/ 2>/dev/null || true
-          # rbops/phases.json must be staged too, or an audit that appends real
-          # phases generates them into a file nobody commits and the work is lost.
-          [ -n "$(git status --porcelain phases logs rbops/phases.json rbops/agents)" ] || { echo "no state change"; exit 0; }
-          git add phases logs rbops/phases.json rbops/agents
-          git commit -m "rbops: state after ${RBOPS_PHASE}" || exit 0
-          for i in 1 2 3 4 5; do
-            git push origin HEAD:main && exit 0
-            git pull --rebase -X theirs origin main || { git rebase --abort; git pull --no-edit origin main; } || true
-            sleep 3
-          done
+
+          # Scrub common secret/token patterns from raw LLM logs so GitHub Push Protection
+          # (GH013) does not reject the push while keeping full model reasoning & diffs in git.
+          python3 - <<'PY' || true
+          import glob, re
+          pats = [
+              (re.compile(r'\b(ghp|gho|ghs|ghu|github_pat)_[A-Za-z0-9_]{16,}'), r'<REDACTED_\1>'),
+              (re.compile(r'\bsk-[A-Za-z0-9_-]{20,}'), '<REDACTED_SK>'),
+              (re.compile(r'(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._-]{16,}'), r'\1<REDACTED_TOKEN>'),
+          ]
+          for path in glob.glob('logs/*.log') + glob.glob('logs/*.ctx'):
+              try:
+                  orig = open(path, 'r', encoding='utf-8', errors='replace').read()
+                  cleaned = orig
+                  for pat, rep in pats:
+                      cleaned = pat.sub(rep, cleaned)
+                  if cleaned != orig:
+                      open(path, 'w', encoding='utf-8').write(cleaned)
+              except Exception:
+                  pass
+          PY
+
+          push_state() {
+            for i in 1 2 3 4 5; do
+              git push origin HEAD:main && return 0
+              git pull --rebase -X theirs origin main || { git rebase --abort; git pull --no-edit origin main; } || true
+              sleep 3
+            done
+            return 1
+          }
+
+          # Push phase state (.done, REPORT.md, phases.json) FIRST so a stray scanner hit on
+          # raw logs can never block .done from landing and cause a duplicate 4h rerun.
+          if [ -n "$(git status --porcelain phases rbops/phases.json rbops/agents)" ]; then
+            git add phases rbops/phases.json rbops/agents
+            git commit -m "rbops: state after ${RBOPS_PHASE}" || true
+            push_state || true
+          fi
+
+          # Push scrubbed logs separately as a second commit.
+          if [ -n "$(git status --porcelain logs)" ]; then
+            git add logs
+            git commit -m "rbops: logs after ${RBOPS_PHASE}" || true
+            push_state || echo "::warning::logs push failed; logs remain in workflow artifacts"
+          fi
 
       - name: Upload recovery artifacts
         if: always()

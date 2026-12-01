@@ -888,12 +888,12 @@ You have one job, described below. Work in this order and do not deviate:
 2. Write ONE failing test that demonstrates it. Run ONLY your targeted test: `cargo test <test_name>` (fast). Do NOT run `cargo test --all-targets` during iteration — the full suite runs 67 binaries, takes 15 minutes, and will burn your time budget. Watch your test fail.
 3. Make the smallest change that turns that test green. Re-run `cargo test <test_name>`.
 4. Add the remaining edge-case tests required below. Test each with `cargo test <test_name>`.
-5. Only now run the four gates (full suite at the end):
+5. Only now run the fast local checks before stopping:
    - cargo fmt --all -- --check
    - cargo clippy --all-targets -- -D warnings
-   - cargo test --all-targets
-   - ../rbops/verify.sh "__PHASE__"
-6. Write REPORT.md.
+   - cargo test --lib (and targeted `cargo test --test <target>` for your touched suites — do NOT re-run `cargo test --all-targets` or heavy `differential_test` unless you touched `src/`, `bootstrap/`, or `corpus/`, because the dispatcher immediately runs the full `verify.sh` gate after you stop)
+   - RBOPS_PREFLIGHT=1 ../rbops/verify.sh "__PHASE__"
+6. Write REPORT.md recording only the exact passing test count you observed.
 
 Budget: reproduce in 2 minutes, first test by 5, first edit by 10. If you
 still have not written code by then, you have misread the task — re-read this
@@ -1547,7 +1547,7 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
       printf 'Read the reviewer output below and fix every BLOCKER and CRITICAL.\n'
       printf 'Do not weaken any gate. Do not add #[ignore], `// skip`, or an'
       printf ' allow(clippy:: suppression. Do not delete a test.\n'
-      printf 'Then re-run the four gates yourself.\n\n'
+      printf 'Then run `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, targeted tests (`cargo test --lib` and touched `cargo test --test <file>`), and `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "%s"` — do NOT re-run `cargo test --all-targets` yourself (the dispatcher runs the full gate right after you finish).\n\n' "$phase"
       printf '## Reviewer output\n\n'
       if grep -qE '^FINDINGS:' "$LOG_DIR/$phase.review.$round.log" 2>/dev/null; then
         sed -n '/^FINDINGS:/,$p' "$LOG_DIR/$phase.review.$round.log" | emit_capped 60000 "reviewer findings"

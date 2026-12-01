@@ -32,6 +32,9 @@ PHASES="$(abspath "${RBOPS_PHASES:-$RBOPS_ROOT/rbops/phases.json}")"
 BASELINE="$(abspath "${RBOPS_BASELINE:-$RBOPS_ROOT/rbops/baseline.json}")"
 PROJECT_DIR="$(abspath "${RBOPS_PROJECT_DIR:-.}")"
 REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+if [ ! -f "$REPORT" ] && [ -f "$PROJECT_DIR/phases/$PHASE/REPORT.md" ]; then
+  REPORT="$PROJECT_DIR/phases/$PHASE/REPORT.md"
+fi
 
 # Preconditions, checked before we touch the project.
 [ -f "$PHASES" ]                                    || { echo "FATAL: no manifest at $PHASES" >&2; exit 1; }
@@ -348,7 +351,41 @@ else
 fi
 
 step "cargo test"
-if cargo test --all-targets >/tmp/test.log 2>&1; then
+if [ -f "tests/differential_test.rs" ] && [ -f "tests/bootstrap_selfhost_test.rs" ] && [ -f "tests/bootstrap_ship_test.rs" ]; then
+  # Pre-build once so parallel test runners do not contend on Cargo's target lock,
+  # then run the three long-pole integration suites concurrently alongside all fast suites.
+  if ! cargo test --no-run --all-targets >/tmp/test.log 2>&1; then
+    bad "cargo test"; grep -E 'error(\[.*\])?:|FAILED|panicked' /tmp/test.log | sed -n '1,20p'
+  else
+    _fast_args=(--lib --bins)
+    for _tf in tests/*.rs; do
+      [ -f "$_tf" ] || continue
+      _tn="$(basename "$_tf" .rs)"
+      case "$_tn" in
+        differential_test|bootstrap_selfhost_test|bootstrap_ship_test) continue ;;
+      esac
+      _fast_args+=(--test "$_tn")
+    done
+    cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 & _p1=$!
+    cargo test --test differential_test >/tmp/test.diff.log 2>&1 & _p2=$!
+    cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 & _p3=$!
+    cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 & _p4=$!
+    _trc=0
+    wait "$_p1" || _trc=1
+    wait "$_p2" || _trc=1
+    wait "$_p3" || _trc=1
+    wait "$_p4" || _trc=1
+    cat /tmp/test.fast.log /tmp/test.diff.log /tmp/test.self.log /tmp/test.ship.log >> /tmp/test.log 2>/dev/null || true
+    if [ "$_trc" -eq 0 ]; then
+      PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+      FAILED="$(grep -oE '[0-9]+ failed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+      if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
+      else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
+    else
+      bad "cargo test"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+    fi
+  fi
+elif cargo test --all-targets >/tmp/test.log 2>&1; then
   PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
   FAILED="$(grep -oE '[0-9]+ failed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
   if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
