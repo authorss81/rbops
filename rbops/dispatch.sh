@@ -459,6 +459,16 @@ run_agent() {
   # owes the phase a change - can be judged by the tree.
   local role="${RBOPS_AGENT_ROLE:-build}"
   local no_work_seconds="${RBOPS_NO_WORK_SECONDS:-2700}"
+  local call_timeout="${RBOPS_MODEL_TIMEOUT:-3000}"
+  # Read-only reviews and audits finish in 2-12 minutes when healthy; inheriting
+  # a 3h build timeout (10800s) lets one stalled API stream burn half a job.
+  if [ "$role" = "review" ] || [ "$role" = "audit" ]; then
+    local review_cap="${RBOPS_REVIEW_TIMEOUT:-1500}"
+    case "$call_timeout" in
+      ''|*[!0-9]*) ;;
+      *) [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap" ;;
+    esac
+  fi
   local nowork_count=0 nowork_note="" prev_model="" prev_elapsed=0
   for m in $models; do
     m="$(printf '%s' "$m" | tr -d ' \r')"
@@ -475,9 +485,9 @@ run_agent() {
       call_msg="$msg"
       [ -n "$nowork_note" ] && call_msg="$nowork_note
 $msg"
-      timeout "${RBOPS_MODEL_TIMEOUT:-3000}" opencode run --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1
+      timeout "$call_timeout" opencode run --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1
     else
-      timeout "${RBOPS_MODEL_TIMEOUT:-3000}" opencode run --model "$m" "$@" >>"$logfile" 2>&1
+      timeout "$call_timeout" opencode run --model "$m" "$@" >>"$logfile" 2>&1
     fi
     code=$?
     call_elapsed=$(( $(date +%s) - call_started ))
