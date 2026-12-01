@@ -460,10 +460,13 @@ run_agent() {
   local role="${RBOPS_AGENT_ROLE:-build}"
   local no_work_seconds="${RBOPS_NO_WORK_SECONDS:-2700}"
   local call_timeout="${RBOPS_MODEL_TIMEOUT:-3000}"
-  # Read-only reviews and audits finish in 2-12 minutes when healthy; inheriting
-  # a 3h build timeout (10800s) lets one stalled API stream burn half a job.
+  local idle_cap="${RBOPS_IDLE_TIMEOUT:-1200}"
+  # Read-only reviews and audits finish in 2-12m normally, but slow deepseek
+  # turns should not be cut off while actively streaming. Grant 60m (3600s)
+  # total, while killing ONLY if zero bytes/tree changes occur for idle_cap.
   if [ "$role" = "review" ] || [ "$role" = "audit" ]; then
-    local review_cap="${RBOPS_REVIEW_TIMEOUT:-1500}"
+    local review_cap="${RBOPS_REVIEW_TIMEOUT:-3600}"
+    idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-720}"
     case "$call_timeout" in
       ''|*[!0-9]*) ;;
       *) [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap" ;;
@@ -475,7 +478,7 @@ run_agent() {
     [ -n "$m" ] || continue
     log "model → $m"
     pre="$(wc -c < "$logfile")"
-    local call_started call_elapsed call_msg tree_before tree_after
+    local call_started call_elapsed call_msg tree_before tree_after ag_pid=0 stalled=0
     call_started="$(date +%s)"
     tree_before="$(tree_fingerprint)"
     if [ -n "$msg" ]; then
@@ -485,11 +488,48 @@ run_agent() {
       call_msg="$msg"
       [ -n "$nowork_note" ] && call_msg="$nowork_note
 $msg"
-      timeout "$call_timeout" opencode run --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1
+      timeout "$call_timeout" opencode run --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1 &
+      ag_pid=$!
     else
-      timeout "$call_timeout" opencode run --model "$m" "$@" >>"$logfile" 2>&1
+      timeout "$call_timeout" opencode run --model "$m" "$@" >>"$logfile" 2>&1 &
+      ag_pid=$!
     fi
+    # Quick probe loop first so sub-second stub runs in smoke tests do not wait 15s.
+    local _q
+    for _q in 1 2 3 4 5; do
+      kill -0 "$ag_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    local last_activity last_bytes last_tree cur_bytes cur_tree now_ts idle_for
+    last_activity="$(date +%s)"
+    last_bytes="$(wc -c < "$logfile" 2>/dev/null || echo 0)"
+    last_tree="$tree_before"
+    while kill -0 "$ag_pid" 2>/dev/null; do
+      sleep 15
+      kill -0 "$ag_pid" 2>/dev/null || break
+      now_ts="$(date +%s)"
+      cur_bytes="$(wc -c < "$logfile" 2>/dev/null || echo 0)"
+      cur_tree="$last_tree"
+      [ "$role" = "build" ] && cur_tree="$(tree_fingerprint)"
+      if [ "$cur_bytes" != "$last_bytes" ] || [ "$cur_tree" != "$last_tree" ]; then
+        last_bytes="$cur_bytes"
+        last_tree="$cur_tree"
+        last_activity="$now_ts"
+      elif [ "$idle_cap" -gt 0 ] 2>/dev/null; then
+        idle_for=$(( now_ts - last_activity ))
+        if [ "$idle_for" -ge "$idle_cap" ]; then
+          stalled=1
+          log "model $m stalled (0 bytes output and no tree changes for ${idle_for}s >= ${idle_cap}s) — terminating"
+          kill -TERM "$ag_pid" 2>/dev/null || true
+          sleep 2
+          kill -KILL "$ag_pid" 2>/dev/null || true
+          break
+        fi
+      fi
+    done
+    wait "$ag_pid" 2>/dev/null
     code=$?
+    [ "$stalled" -eq 1 ] && [ "$code" -eq 0 ] && code=124
     call_elapsed=$(( $(date +%s) - call_started ))
     tree_after="$(tree_fingerprint)"
     post="$(wc -c < "$logfile")"; growth=$((post-pre))

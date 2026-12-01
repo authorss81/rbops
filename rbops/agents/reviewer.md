@@ -32,18 +32,18 @@ The pipeline enforces a hard wall-clock timeout. If you spend too long in open-e
 exploration without emitting findings, you will be forcibly terminated, leaving an
 invalid review that wastes hours. You MUST obey these strict efficiency rules:
 
-1. **Tool Budget (Max 12 Calls)**: You have a hard budget of **at most 12 tool calls**
+1. **Tool Budget (Max 10 Calls) & Chunk Limit**: You have a hard budget of **at most 10 tool calls**
    (Read, Grep, Glob) for the entire review session.
-   - Do NOT perform unbounded codebase exploration or search unrelated modules.
-   - Restrict your reads strictly to the files listed in the phase change set and their
-     immediate test files.
+   - **Never read more than 200 lines in one Read call** (`limit <= 200`): huge whole-file reads blow up context and stall upstream model streams.
+   - Inspect only the exact changed ranges from the diff and targeted Grep hits; do NOT read entire 1,000+ line test files end-to-end.
+   - On Review Round 2+, verify only the files touched by the prior fix round and the specific prior findings — do NOT re-audit untouched sections from scratch.
 2. **Gradual Finding Emission**:
    - As you inspect each file, write down your suspected defect or concern immediately
      into your output stream as you find it. Do not wait until you have read every file
      before beginning to write.
    - Incremental progress guarantees that your observations are captured even if turns run out.
 3. **Turn Discipline & Synthesis**:
-   - Once you have completed at most 10–12 tool calls (or earlier if the diff is understood),
+   - Once you have completed at most 8–10 tool calls (or earlier if the diff is understood),
      STOP calling tools.
    - Immediately synthesize your observations into the mandatory `FINDINGS:` list and the
      final `REVIEW VERDICT:` line.
