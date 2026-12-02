@@ -38,7 +38,7 @@ escape machinery would not have fixed the reproduction.
 | `tests/formatter_test.rs` | +18 −? | The one-word `give`/`back 1` spellings are asserted to normalise to the two-word statement instead of being listed as self-formatting singletons. |
 | `src/repl/mod.rs` | +2 −2 | Tree-walker failure column moves from `2:10` to `2:5`, where the call statement now begins; bytecode's `2:1` stays. |
 | `corpus/functions-0008.expected` | 1 output | `first`/`second`, the corrected branch result. |
-| `corpus/functions-0009.rb`, `.expected` | 2 | `count_down` returns its recursive answer; `count_down(3)` is `0`. |
+| `corpus/functions-0009.rb`, `.expected` | 2 | `count_down` returns its recursive answer; `count_down(3)` is `6`. The final resumed pass restored the generator's `give back n + count_down(n - 1)` body and its `6` golden, which the earlier pass had wrongly recorded as `0`. |
 | `corpus/functions-0010.expected` | 1 output | `fact(5)` is `120` instead of a depth error. |
 | `corpus/nesting-0014.expected` | 1 output | Nested return answers `10` instead of a depth error. |
 | `SPEC.md` | +5 | Documents that `give back`/`return` leave the function from a branch, loop, `try`, `catch` or `finally`, gives the `max` answer examples, and names `give back`/`return` alongside `break`/`skip` as abrupt exits that drop a `finally`'s active failure. |
@@ -89,7 +89,9 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test loop_control_test` | 70 passed, 0 failed |
 | `cargo test --test formatter_test` | 76 passed, 0 failed |
-| `cargo test --test differential_test every_corpus_program` | 3 passed, 0 failed |
+| `cargo test --test differential_test` | 85 passed, 0 failed |
+| `cargo test --test call_depth_test` | 11 passed, 0 failed |
+| `cargo test --test closure_capture_test` | 26 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test` | 32 passed, 0 failed |
 | `cargo test --test bootstrap_ship_test` | 16 passed, 0 failed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | clean |
@@ -98,11 +100,17 @@ The counts above are the ones observed by this resumed pass, which ran `cargo fm
 --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test
 --lib`, `cargo test --test return_unwind_test`, `cargo test --test
 bytecode_vm_test`, `cargo test --test loop_control_test`, `cargo test --test
-formatter_test`, `cargo test --test differential_test every_corpus_program`,
-`cargo test --test bootstrap_selfhost_test`, `cargo test --test
-bootstrap_ship_test`, and the preflight. The full `cargo test --all-targets`
-suite was not run locally, per the task instruction to use targeted suites; the
-dispatcher's full gate remains the authority.
+formatter_test`, `cargo test --test differential_test` (85 passed, 0 failed), `cargo test --test
+bootstrap_selfhost_test`, `cargo test --test bootstrap_ship_test`, and the
+preflight. The full `cargo test --all-targets` suite was not run locally, per
+the task instruction to use targeted suites; the dispatcher's full gate remains
+the authority.
+
+The final resumed pass found the only outstanding defect: `corpus/functions-0009.rb`
+had been rewritten to `give back count_down(n - 1)` with a `0` golden, so it no
+longer matched `tests/common/generator.rs` and `the_checked_in_corpus_is_the_one_the_generator_produces`
+failed. Restoring the generator's `give back n + count_down(n - 1)` and the `6`
+golden made the whole `differential_test` suite green (85 passed).
 
 After the final panic-path hardening in `finish_top_for_return`, the resumed
 pass re-ran `cargo fmt --all -- --check` (pass), `cargo clippy --all-targets --
