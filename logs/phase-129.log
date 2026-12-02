@@ -1,0 +1,3051 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '800,900p' bootstrap/compiler.rb && echo "---" && ls tests/ | grep -i bootstrap
+to contains(kinds, kind)
+    set contains_found to 0
+    set contains_i to 0
+    set contains_found to no
+    set contains_i to 0
+    while contains_i < length(kinds)
+        if kinds[contains_i] is kind then
+            set contains_found to yes
+        end
+        set contains_i to contains_i + 1
+    end
+    give back contains_found
+end
+
+// The deepest a block body or an expression may nest — the same bound
+// `parser::MAX_BLOCK_DEPTH` and `MAX_NESTING_DEPTH` use.
+to check_depth(line, depth, what)
+    if depth > 64 then
+        refuse(line, what + " nest more than 64 levels deep")
+    end
+    give back depth
+end
+
+// ---------------------------------------------------------------------------
+// Statements
+//
+// A note on the shape of everything below, because it decides how it is
+// written. A name a Redblue function assigns is one **program-wide** name: the
+// VM binds it where no scope holds it and keeps it after the function returns
+// (see FINDINGS.md). So a name assigned here is shared by every live invocation
+// of this function, and a recursive function that keeps one in a variable
+// across a call reads back the innermost call's value.
+//
+// Two rules follow, and every function below follows both:
+//
+//   1. State a recursive function carries — the list it is building, the node it
+//      is building it from, the position it is at — is a **parameter**, and the
+//      next invocation gets it by tail call.
+//   2. A value computed before a call is either a parameter of that call, or it
+//      is assigned again afterwards, or it is re-derived from the tokens.
+//
+// `token_kind`, `token_line`, `skip_newlines`, `contains`, `word_at`,
+// `expect_kind` and `check_depth` are leaves: they call nothing that calls back,
+// so a name read on either side of one of them is safe. Everything else is a
+// call that could be inside a nested parse.
+// ---------------------------------------------------------------------------
+
+// `[statements, next position]`
+to parse_program(tokens)
+    set parse_program_body to parse_statements(tokens, 0, 0, [])
+    give back parse_program_body[0]
+end
+
+// The statement list of a program or of a block body, built by tail recursion so
+// that the list it is building is a parameter rather than a name every nested
+// statement would overwrite.
+to parse_statements(tokens, pos, depth, body)
+    set parse_statements_p to skip_newlines(tokens, pos)
+    set parse_statements_out to nothing
+    if token_kind(tokens, parse_statements_p) is "eof" then
+        set parse_statements_out to [body, parse_statements_p]
+    end
+    if type_of(parse_statements_out) is "nothing" then
+        set parse_statements_r to parse_statement(tokens, parse_statements_p, depth, token_line(tokens, parse_statements_p))
+        set parse_statements_next to body
+        if parse_statements_r[0] is not nothing then
+            set parse_statements_next to push(body, parse_statements_r[0])
+        end
+        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+    end
+    give back parse_statements_out
+end
+
+// The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
+// keyword so that no branch nests inside another. `line` is a parameter because
+// the line is needed after the branch's own parse has run.
+to parse_statement(tokens, pos, depth, line)
+    set parse_statement_stmt to nothing
+    set parse_statement_pos to pos
+
+    if token_kind(tokens, pos) is "say" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "say", l: line, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "print" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "print", l: line, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "set" then
+        set parse_statement_r to parse_set(tokens, pos + 1, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "constant" then
+        set parse_statement_r to parse_constant(tokens, pos + 1, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "import" then
+---
+bootstrap_selfhost_test.rs
+bootstrap_ship_test.rs
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,60p' src/interpreter.rs && echo --- && grep -n "MAX_CALL_DEPTH\|REDBLUE_MAX_CALL_DEPTH" -r src/ | head -30
+//! The tree-walking interpreter: what `rb run` executes.
+//!
+//! It is the specification of Redblue's behaviour. The bytecode VM in
+//! [`crate::bytecode::vm`] has to answer the same way, so the operations both
+//! need — arithmetic, indexing, the builtin library — live in
+//! [`crate::runtime`] and are read from here rather than written twice.
+
+use crate::debugger::{DebugEvent, DebugHook};
+use crate::error::{Error, Result, Span};
+use crate::failure::{value_of as failure_value, FailureKind};
+use crate::lexer::Lexer;
+use crate::parser as redblue_parser;
+use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::runtime;
+use crate::stdlib;
+use crate::value::{
+    expect_range_number, expect_repeat_count, finite_number, range_has_next, reset_caches,
+    Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+// The HTTP timeouts belong to the builtin library, which is `runtime`'s; they
+// are part of this module's public surface because they were declared here
+// before the move.
+pub use crate::runtime::{NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS};
+
+// The call-depth limit and the stack one call frame is allowed are declared in
+// `build.rs`, which writes them into `$OUT_DIR/stack_budget.rs` for the
+// `include!` below.
+//
+// They live there and not here because they are the same number twice: the
+// interpreter counts calls against `MAX_CALL_DEPTH`, and the linker sizes the
+// WebAssembly shadow stack at `MAX_CALL_DEPTH * STACK_BYTES_PER_CALL` so that
+// counter is physically reachable there. Two copies could drift, and drift
+// between them would make the playground trap on a program the native binary
+// reports a catchable `Limit` for.
+include!(concat!(env!("OUT_DIR"), "/stack_budget.rs"));
+
+/// The environment variable that overrides [`MAX_CALL_DEPTH`].
+pub const MAX_CALL_DEPTH_ENV: &str = "REDBLUE_MAX_CALL_DEPTH";
+
+/// The default number of iterations any single loop may run. A `while` whose
+/// condition never becomes false, or a `repeat` with a huge count, stops with a
+/// `RuntimeError` naming this limit instead of running until the host kills the
+/// process.
+pub const MAX_ITERATIONS: usize = 1_000_000;
+
+/// The environment variable that overrides [`MAX_ITERATIONS`].
+pub const MAX_ITERATIONS_ENV: &str = "REDBLUE_MAX_ITERATIONS";
+
+/// The default number of statements the VM may execute for one program.
+///
+/// [`MAX_ITERATIONS`] bounds one loop; this bounds the program, because
+/// unboundedness can also be written as many short loops rather than one long
+/// one. It is what a test harness lowers to bound a run deterministically.
+///
+/// It was 10 000 000, and that is below what the project needs its own compiler
+---
+src/wasm.rs:63:/// with a message, on the same `Error::Limit` channel [`crate::interpreter::MAX_CALL_DEPTH`]
+src/bytecode/vm.rs:20://! [`DEFAULT_MAX_CALL_DEPTH`](crate::interpreter::MAX_CALL_DEPTH) costs heap rather than
+src/bytecode/vm.rs:53:    resolve_max_steps_from, MAX_CALL_DEPTH, MAX_ITERATIONS, MAX_STEPS,
+src/bytecode/vm.rs:3595:    /// and is bounded by [`crate::MAX_CALL_DEPTH`], so a `map` that nests inside
+src/bytecode/vm.rs:4940:pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
+src/bytecode/vm.rs:4941:/// See [`DEFAULT_MAX_CALL_DEPTH`].
+src/bytecode/vm.rs:4943:/// See [`DEFAULT_MAX_CALL_DEPTH`].
+src/interpreter.rs:35:// interpreter counts calls against `MAX_CALL_DEPTH`, and the linker sizes the
+src/interpreter.rs:36:// WebAssembly shadow stack at `MAX_CALL_DEPTH * STACK_BYTES_PER_CALL` so that
+src/interpreter.rs:42:/// The environment variable that overrides [`MAX_CALL_DEPTH`].
+src/interpreter.rs:43:pub const MAX_CALL_DEPTH_ENV: &str = "REDBLUE_MAX_CALL_DEPTH";
+src/interpreter.rs:136:/// Reads the call-depth limit from [`MAX_CALL_DEPTH_ENV`], falling back to
+src/interpreter.rs:137:/// [`MAX_CALL_DEPTH`] for an absent, non-numeric or zero value — a limit of zero
+src/interpreter.rs:141:    match std::env::var(MAX_CALL_DEPTH_ENV) {
+src/interpreter.rs:144:            _ => MAX_CALL_DEPTH,
+src/interpreter.rs:146:        Err(_) => MAX_CALL_DEPTH,
+src/interpreter.rs:230:/// `MAX_CALL_DEPTH` frames of `STACK_BYTES_PER_CALL` is what the depth counter
+src/lib.rs:54:    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls target/debug/rb 2>/dev/null; sed -n '1,80p' tests/bootstrap_selfhost_test.rs
+target/debug/rb
+//! `bootstrap/compiler.rb` — the compiler written in Redblue (ladder stage S2).
+//!
+//! Stage 1 is the Rust `rb compile`: `src/lexer.rs` -> `src/parser.rs` ->
+//! `src/bytecode/codegen.rs` -> `Chunk::encode`. Stage 2 is
+//! `bootstrap/compiler.rb`: the same four stages, written in Redblue and run by
+//! the Rust `rb`. The ladder's rule is that stage 2 is not a *second* compiler
+//! but the *same* one, and the only evidence that says so is the bytes: for a
+//! program both engines accept, the two must produce one file, byte for byte.
+//!
+//! So every test here compares `fs::read(stage2.rbc)` against
+//! `compile_source(source).encode()` and nothing else. A stage-2 compiler that
+//! runs, emits a plausible file and differs in one byte fails every test here.
+//!
+//! Nothing in `bootstrap/` is reachable from `rb compile`, and nothing in `src/`
+//! special-cases a path: the tests would notice, because a shim would make the
+//! two byte-identical without the Redblue source doing the work.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The self-hosted compiler under test.
+fn compiler() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb")
+}
+
+/// A path under `target/tmp/`. Nothing is ever written to `corpus/` or
+/// `bootstrap/`: a test that rewrote what it is checking proves nothing.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/bootstrap");
+    fs::create_dir_all(&dir).expect("scratch directory");
+    dir.join(name)
+}
+
+/// What one stage-2 run did.
+struct Stage2 {
+    bytes: Vec<u8>,
+    stderr: String,
+    succeeded: bool,
+}
+
+/// Reads a stage-2 output file, treating *absent* as "wrote nothing" and every
+/// other failure as the failure it is.
+///
+/// A stage 2 that refuses a program writes no file, and "no file" is a result
+/// several tests here assert. But that is the *only* absence these runs are
+/// allowed to have: `unwrap_or_default()` also turned an unreadable path — a
+/// directory where the file should be, a permissions failure, a full disk — into
+/// the same empty `Vec`, so a run whose output could not be read at all was
+/// reported as a compile that wrote nothing. That is the wrong diagnosis for the
+/// wrong cause, and on the byte-equality tests it hid behind a length mismatch
+/// rather than naming the IO error.
+///
+/// So: `NotFound` is the one answer that means "wrote nothing", and everything
+/// else stops the test by naming the file and the cause.
+fn read_output(path: &Path) -> Vec<u8> {
+    match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!(
+            "stage 2's output {} could not be read, so there is nothing to compare: {error}",
+            path.display()
+        ),
+    }
+}
+
+/// Removes a stale output file, so a run that writes nothing cannot be read as a
+/// run that wrote something.
+///
+/// This was `let _ = fs::remove_file(...)`, which discards every failure and not
+/// only the expected one. Several tests below assert "stage 2 wrote no file",
+/// and if the stale file could not be removed then the assertion would be
+/// reading the previous run's bytes and reporting them as this one's.
+///
+/// `NotFound` is the expected answer — there is nothing stale. Anything else is
+/// stopped here, by name and by cause.
+fn clear_output(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '880,960p' bootstrap/compiler.rb
+if token_kind(tokens, pos) is "say" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "say", l: line, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "print" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "print", l: line, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "set" then
+        set parse_statement_r to parse_set(tokens, pos + 1, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "constant" then
+        set parse_statement_r to parse_constant(tokens, pos + 1, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "import" then
+        set parse_statement_r to parse_import(tokens, pos + 1)
+        set parse_statement_stmt to {s: "import", l: line, items: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "if" then
+        set parse_statement_r to parse_if(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "unless" then
+        set parse_statement_r to parse_unless(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "for" then
+        set parse_statement_r to parse_for(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "repeat" then
+        set parse_statement_r to parse_repeat(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "while" then
+        set parse_statement_r to parse_while(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "break" then
+        set parse_statement_stmt to {s: "break", l: line}
+        set parse_statement_pos to pos + 1
+    end
+    if token_kind(tokens, pos) is "skip" then
+        set parse_statement_stmt to {s: "skip", l: line}
+        set parse_statement_pos to pos + 1
+    end
+    if token_kind(tokens, pos) is "return" or token_kind(tokens, pos) is "giveback" then
+        set parse_statement_r to parse_return(tokens, pos, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "to" then
+        set parse_statement_r to parse_function(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "object" then
+        set parse_statement_r to parse_object(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "try" then
+        set parse_statement_r to parse_try(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    end
+    if token_kind(tokens, pos) is "module" then
+        set parse_statement_r to parse_module(tokens, pos, depth, line)
+        set parse_statement_stmt to parse_statement_r[0]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && mkdir -p target/tmp && python3 -c "print('say 1\n'*1100, end='')" > target/tmp/many129.rb && time ./target/debug/rb run bootstrap/compiler.rb target/tmp/many129.rb target/tmp/many129.rbc 2>&1 | tail -5; wc -c target/tmp/many129.rbc 2>/dev/null
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kind'
+  --> bootstrap/compiler.rb:777:5
+777 |     if token_kind(tokens, pos) is "id" then
+    |     ^
+
+real	1m31.658s
+user	1m31.416s
+sys	0m0.129s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "to parse_\|to skip_newlines\|set depth to\|set pos to\|set body to" bootstrap/compiler.rb | head -40
+85:    set main_program to parse_program(main_tokens)
+790:to skip_newlines(tokens, pos)
+794:        set skip_newlines_p to skip_newlines_p + 1
+848:to parse_program(tokens)
+849:    set parse_program_body to parse_statements(tokens, 0, 0, [])
+856:to parse_statements(tokens, pos, depth, body)
+857:    set parse_statements_p to skip_newlines(tokens, pos)
+863:        set parse_statements_r to parse_statement(tokens, parse_statements_p, depth, token_line(tokens, parse_statements_p))
+868:        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+876:to parse_statement(tokens, pos, depth, line)
+881:        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+883:        set parse_statement_pos to parse_statement_r[1]
+886:        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+888:        set parse_statement_pos to parse_statement_r[1]
+891:        set parse_statement_r to parse_set(tokens, pos + 1, line)
+892:        set parse_statement_stmt to parse_statement_r[0]
+893:        set parse_statement_pos to parse_statement_r[1]
+896:        set parse_statement_r to parse_constant(tokens, pos + 1, line)
+897:        set parse_statement_stmt to parse_statement_r[0]
+898:        set parse_statement_pos to parse_statement_r[1]
+901:        set parse_statement_r to parse_import(tokens, pos + 1)
+903:        set parse_statement_pos to parse_statement_r[1]
+906:        set parse_statement_r to parse_if(tokens, pos, depth, line)
+907:        set parse_statement_stmt to parse_statement_r[0]
+908:        set parse_statement_pos to parse_statement_r[1]
+911:        set parse_statement_r to parse_unless(tokens, pos, depth, line)
+912:        set parse_statement_stmt to parse_statement_r[0]
+913:        set parse_statement_pos to parse_statement_r[1]
+916:        set parse_statement_r to parse_for(tokens, pos, depth, line)
+917:        set parse_statement_stmt to parse_statement_r[0]
+918:        set parse_statement_pos to parse_statement_r[1]
+921:        set parse_statement_r to parse_repeat(tokens, pos, depth, line)
+922:        set parse_statement_stmt to parse_statement_r[0]
+923:        set parse_statement_pos to parse_statement_r[1]
+926:        set parse_statement_r to parse_while(tokens, pos, depth, line)
+927:        set parse_statement_stmt to parse_statement_r[0]
+928:        set parse_statement_pos to parse_statement_r[1]
+939:        set parse_statement_r to parse_return(tokens, pos, line)
+940:        set parse_statement_stmt to parse_statement_r[0]
+941:        set parse_statement_pos to parse_statement_r[1]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "parameter\|assignment to a parameter\|set .* to" docs/SPEC.md 2>/dev/null | head -20; grep -n "to parse_block\|parse_statements(" bootstrap/compiler.rb
+849:    set parse_program_body to parse_statements(tokens, 0, 0, [])
+856:to parse_statements(tokens, pos, depth, body)
+868:        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+1302:to parse_block_body(tokens, pos, depth, stops)
+1306:to parse_block_statements(tokens, pos, depth, stops, body)
+1323:        set parse_block_statements_out to parse_block_statements(tokens, parse_block_statements_r[1], depth, stops, parse_block_statements_next)
+1336:    set parse_if_then_body to parse_block_body(tokens, parse_if_then_p, check_depth(line, depth + 1, "blocks"), ["end", "else"])
+1369:        set parse_if_else_branch_tail to parse_block_body(tokens, pos, depth, ["end"])
+1390:    set parse_unless_then_body to parse_block_body(tokens, parse_unless_then_p, check_depth(line, depth + 1, "blocks"), ["end"])
+1426:    set parse_for_each_body to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
+1445:    set parse_for_range_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
+1459:    set parse_repeat_body_inner to parse_block_body(tokens, parse_repeat_body_p, check_depth(line, depth + 1, "blocks"), ["end"])
+1472:    set parse_while_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
+1510:        set parse_callable_params_body to parse_block_body(tokens, pos, depth, ["end"])
+1540:    set parse_callable_finish_body to parse_block_body(tokens, pos, depth, ["end"])
+1637:    set parse_try_body to parse_block_body(tokens, pos + 1, check_depth(line, depth + 1, "blocks"), ["catch", "finally", "end"])
+1752:    set parse_try_catch_body_tail_inner to parse_block_body(tokens, pos, depth, ["finally", "end"])
+1761:        set parse_try_finally_inner to parse_block_body(tokens, pos + 1, depth, ["end"])
+1777:    set parse_module_body to parse_block_body(tokens, pos + 2, check_depth(line, depth + 1, "blocks"), ["end"])
+1829:    set parse_test_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1290,1335p' bootstrap/compiler.rb && sed -n '780,800p' bootstrap/compiler.rb
+set parse_import_more_out to parse_import_more(tokens, pos + 4, parse_import_more_next)
+        end
+    end
+    if type_of(parse_import_more_out) is "nothing" then
+        set parse_import_more_out to [items, pos]
+    end
+    give back parse_import_more_out
+end
+
+// The `{ statement } end` tail every block form shares: every statement up to the
+// token that ends the block, with the newlines between them skipped. Built by
+// tail recursion, with the body it is building a parameter.
+to parse_block_body(tokens, pos, depth, stops)
+    give back parse_block_statements(tokens, pos, depth, stops, [])
+end
+
+to parse_block_statements(tokens, pos, depth, stops, body)
+    set parse_block_statements_p to skip_newlines(tokens, pos)
+    set parse_block_statements_out to nothing
+    if token_kind(tokens, parse_block_statements_p) is "eof" then
+        set parse_block_statements_out to [body, parse_block_statements_p]
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        if contains(stops, token_kind(tokens, parse_block_statements_p)) then
+            set parse_block_statements_out to [body, parse_block_statements_p]
+        end
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        set parse_block_statements_r to parse_statement(tokens, parse_block_statements_p, depth, token_line(tokens, parse_block_statements_p))
+        set parse_block_statements_next to body
+        if parse_block_statements_r[0] is not nothing then
+            set parse_block_statements_next to push(body, parse_block_statements_r[0])
+        end
+        set parse_block_statements_out to parse_block_statements(tokens, parse_block_statements_r[1], depth, stops, parse_block_statements_next)
+    end
+    give back parse_block_statements_out
+end
+
+// `if <expr> then ... else ... end`.
+to parse_if(tokens, pos, depth, line)
+    set parse_if_cond to parse_expression(tokens, pos + 1, 0, 0)
+    give back parse_if_then(tokens, parse_if_cond[1], depth, line, parse_if_cond[0])
+end
+
+to parse_if_then(tokens, pos, depth, line, cond)
+    set parse_if_then_p to expect_kind(tokens, skip_newlines(tokens, pos), "then")
+    give back word_at_word
+end
+
+to expect_kind(tokens, pos, kind)
+    if token_kind(tokens, pos) is not kind then
+        refuse(token_line(tokens, pos), "expected " + kind + " but got " + token_kind(tokens, pos))
+    end
+    give back pos + 1
+end
+
+to skip_newlines(tokens, pos)
+    set skip_newlines_p to 0
+    set skip_newlines_p to pos
+    while token_kind(tokens, skip_newlines_p) is "nl"
+        set skip_newlines_p to skip_newlines_p + 1
+    end
+    give back skip_newlines_p
+end
+
+// Whether `kind` is one of the kinds a block body stops at.
+to contains(kinds, kind)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn \|#\[test\]" tests/bootstrap_selfhost_test.rs | tail -60
+753:fn stage2_is_byte_identical_on_the_examples_and_the_modules() {
+813:#[test]
+814:fn edge_each_branch_compiles_the_statements_it_was_given() {
+883:#[test]
+884:fn edge_the_two_engines_run_a_branching_program_the_same() {
+956:#[test]
+957:fn edge_for_range_pushes_only_the_bounds_it_was_given() {
+992:#[test]
+993:fn edge_a_broken_branch_is_refused_and_writes_nothing() {
+1061:fn vm(args: &[&str]) -> VmRun {
+1076:fn stage1_file(name: &str, source: &str) -> PathBuf {
+1092:#[test]
+1093:fn edge_the_bytecode_vm_hands_arguments_to_the_program_it_runs() {
+1150:#[test]
+1151:fn edge_the_bytecode_vm_reports_a_bad_invocation_as_a_failure() {
+1215:fn stage3(name: &str, path: &Path) -> Stage2 {
+1236:fn stage1_of_the_compiler() -> PathBuf {
+1249:fn compiler_contents() -> String {
+1281:#[test]
+1282:fn edge_stage3_is_byte_identical_on_a_sample_of_every_family() {
+1331:#[test]
+1332:fn edge_stage3_is_byte_identical_on_the_awkward_shapes() {
+1422:#[test]
+1423:fn edge_stage3_is_byte_identical_on_every_corpus_program() {
+1527:#[test]
+1528:fn edge_stage3_refuses_every_malformed_corpus_program() {
+1705:#[test]
+1706:fn edge_stage3_reports_a_failure_rather_than_writing_a_file() {
+1773:fn self_compilations() -> &'static [Stage2; 3] {
+1815:fn self_compile(run: usize) -> io::Result<std::process::Child> {
+1839:#[test]
+1840:fn edge_the_self_hosted_compiler_compiles_itself_byte_identically() {
+1893:#[test]
+1894:fn edge_three_consecutive_self_compilations_are_byte_identical() {
+1936:#[test]
+1937:fn edge_the_self_compilation_still_obeys_the_step_budget() {
+1983:#[test]
+1984:fn edge_a_while_loop_nested_in_another_patches_its_own_jump() {
+2172:fn intern_probe_source(entry: &str) -> String {
+2194:fn run_intern_probe(entry: &str, name: &str) -> InternOutput {
+2212:fn intern_selftest() -> &'static InternOutput {
+2226:fn intern_report<'a>(stdout: &'a str, key: &str) -> &'a str {
+2234:fn intern_number(stdout: &str, key: &str) -> i64 {
+2240:fn intern_selftest_type_error() -> Result<(), String> {
+2252:#[test]
+2253:fn edge_interning_the_same_name_1000_times_grows_the_table_once() {
+2274:#[test]
+2275:fn edge_engineered_collision_resolves_each_name_to_its_own_index() {
+2329:#[test]
+2330:fn edge_intern_hash_spreads_many_names_across_buckets() {
+2372:#[test]
+2373:fn edge_empty_and_ten_kilobyte_names_are_interned_exactly() {
+2412:#[test]
+2413:fn edge_intern_refuses_a_name_that_is_not_a_byte_list() {
+2437:#[test]
+2438:fn edge_name_heavy_fixture_is_byte_identical_in_both_stages() {
+2507:#[test]
+2508:fn edge_this_is_a_worded_operand_on_both_compilers() {
+2541:#[test]
+2542:fn edge_this_heads_an_expression_on_both_engines() {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > target/tmp/param.rb <<'EOF'
+to f(x)
+    set x to x + 1
+    give back x
+end
+say f(1)
+EOF
+./target/debug/rb run target/tmp/param.rb 2>&1 | head
+2
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,120p' tests/bootstrap_ship_test.rs
+//! Bootstrap ladder stage **S4**: the release is built by the self-hosted
+//! compiler.
+//!
+//! Stage 3 (phase-022) proved the fixed point: `bootstrap/compiler.rb` compiled
+//! by the Rust frontend and by itself are one file, byte for byte. S4 is the
+//! claim about *who writes the file that ships*.
+//!
+//! What is shipped is not a machine code executable — `rb` is a Rust binary,
+//! and no Redblue program can emit one. What a Redblue program can emit, and
+//! what the ladder has actually produced since S1, is a `.rbc`. So S4 is this:
+//!
+//!   the compiler that the release carries is the one Redblue compiled, and
+//!   the build that produces it refuses to ship unless that file is the fixed
+//!   point.
+//!
+//! [`redblue::bootstrap::build`] is that build. It takes the compiler's source,
+//! produces stage 1 with the Rust frontend, produces stage 2 by running stage 1
+//! on its own source, and only then returns the bytes to ship. A stage 2 that
+//! differs by one byte is an error, not a release.
+//!
+//! Every assertion here is against bytes. Nothing in `src/` special-cases a
+//! path, and `bootstrap::build` calls the same `compile_source` the CLI does and
+//! the same `BytecodeVm` `rb vm` uses, so a build that reached the answer by
+//! another route would have to reproduce the whole compiler to hide it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use redblue::bootstrap;
+use redblue::Error;
+
+/// The failure of a build that must fail.
+///
+/// `.err().expect(...)` reads as two steps and clippy rejects it
+/// (`err_expect`), so the check and the message are one function here. Every
+/// caller of it is a test asserting that a build *refuses*: a build that
+/// succeeded is the failure, and it is named rather than left as
+/// `called Result::unwrap() on an Err value`.
+fn expect_failure<T, E: std::fmt::Debug>(outcome: Result<T, E>, why: &str) -> E {
+    match outcome {
+        Ok(_) => panic!("{why}"),
+        Err(error) => error,
+    }
+}
+
+/// The compiler under test.
+fn compiler() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb")
+}
+
+/// A path under `target/tmp/`. Nothing is written to `bootstrap/` or `corpus/`:
+/// a build that rewrote what it is shipping would prove nothing about the file
+/// it shipped.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/ship");
+    fs::create_dir_all(&dir).expect("scratch directory");
+    dir.join(name)
+}
+
+/// One full release build, made once and read by every test below.
+///
+/// A self-compilation is minutes in a test build, so the three runs in series
+/// would be a gate nobody waits for. `OnceLock` rather than a file on disk: the
+/// bytes are in memory, and no test here writes to the compiler.
+fn release() -> &'static bootstrap::Build {
+    static BUILD: std::sync::OnceLock<bootstrap::Build> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        bootstrap::build(&compiler(), &scratch("release"))
+            .unwrap_or_else(|error| panic!("the release build failed: {error:?}"))
+    })
+}
+
+/// **S4**: the shipped compiler is the fixed point, and it is a bytecode file
+/// this build reads.
+///
+/// The claim has two halves and both are asserted. First that the file the
+/// build returns is one file — stage 1's bytes, stage 2's bytes, and the shipped
+/// bytes are all the same — because a compiler that agrees with itself about
+/// its own source but is shipped from a third file is not bootstrapped, it is
+/// duplicated. Second that those bytes decode to a chunk whose `encode` is them
+/// again, so the shipped artifact is a `.rbc` and not a file of the right
+/// length.
+#[test]
+fn edge_the_release_is_built_by_the_self_hosted_compiler() {
+    let build = release();
+
+    assert!(
+        !build.shipped.is_empty(),
+        "the release build shipped no compiler at all"
+    );
+    assert_eq!(
+        build.stage1.len(),
+        build.stage2.len(),
+        "stage 1 wrote {} bytes for the compiler and stage 2 wrote {}",
+        build.stage1.len(),
+        build.stage2.len()
+    );
+    assert_eq!(
+        build.stage1, build.stage2,
+        "stage 1 and stage 2 disagree about the compiler's bytecode, so what \
+         would ship is not the fixed point"
+    );
+    assert_eq!(
+        build.shipped, build.stage2,
+        "the shipped compiler is not the file stage 2 wrote"
+    );
+
+    let decoded = redblue::Chunk::decode(&build.shipped).unwrap_or_else(|error| {
+        panic!("the shipped compiler is not a bytecode file this build reads: {error:?}")
+    });
+    assert_eq!(
+        decoded.encode(),
+        build.shipped,
+        "the shipped compiler does not decode to the chunk it encodes"
+    );
+}
+
+/// The rollback path produces the same file.
+///
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "while .* is not\|while not\|not contains\| is not \"eof\"" bootstrap/compiler.rb | head
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "while " bootstrap/compiler.rb | head -20 && grep -rn "while .*not\|while not" examples/*.rb | head
+52:// while the table is still small enough to rebuild cheaply on an insertion.
+154:    while pow2_rest > 0
+159:        // Squared only while another bit is still wanted: one more square than
+175:    while inv_pow2_i < k
+188:    while exponent_of_m >= 2
+192:    while exponent_of_m < 1
+234:            while number_bytes_scaled >= pow2(53)
+237:            while number_bytes_scaled < pow2(52)
+435:    while lex_pos < length(src)
+478:            while lex_one_at_end is no
+534:    while lex_number_stop is no
+589:    while lex_text_stop is no
+626:                                while lex_text_i < lex_text_width
+653:    while lex_word_at_end is no
+666:    while lex_word_i < lex_word_p
+684:    while keyword_of_i < length(keyword_of_words)
+713:    while lex_operator_i < length(lex_operator_codes)
+793:    while token_kind(tokens, skip_newlines_p) is "nl"
+805:    while contains_i < length(kinds)
+1465:// `while <expr> ... end` — no `then`: `while` takes the condition and the body.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "\bnot\b" docs/GRAMMAR.md SPEC.md | head -20; grep -rn "not " examples/*.rb | head -10
+docs/GRAMMAR.md:41:identifier. `$` is not otherwise an identifier character, and only the exact
+docs/GRAMMAR.md:42:`$_` is a name: a longer run such as `$_foo` is not a new spelling.
+docs/GRAMMAR.md:56:         | 'and' | 'or' | 'not' | 'mod'
+docs/GRAMMAR.md:63:word the parser cannot read is not a feature: it cannot be an identifier either,
+docs/GRAMMAR.md:67:they are not listed here. The productions that once read them are kept as the
+docs/GRAMMAR.md:70:`parallel_block`, and §7's `object_literal`. `object_literal` is therefore not an
+docs/GRAMMAR.md:90:// — a short run is not padded out to four, and a fifth digit is ordinary text
+docs/GRAMMAR.md:123:// NOT IMPLEMENTED (partial): the `isnt` spelling is not read; write `is not` or `!=`.
+docs/GRAMMAR.md:124:neq_op       = 'is not' | 'isnt' | '!='
+docs/GRAMMAR.md:131:// NOT IMPLEMENTED (partial): the `&&` spelling is not read; write `and`.
+docs/GRAMMAR.md:133:// NOT IMPLEMENTED (partial): the `||` spelling is not read; write `or`.
+docs/GRAMMAR.md:135:not_op       = 'not' | '!'
+docs/GRAMMAR.md:154:ordinary identifiers, not reserved words — `set number to 1` is a program, and
+docs/GRAMMAR.md:155:`set numbers to list of number` is a refusal naming the three names it could not
+docs/GRAMMAR.md:207:**Not Implemented:** the parser refuses `import a.b as c` with `ParserError: Dotted imports are not implemented; use 'import name' or 'import name as alias'`. Use `import a` or `import a as b` instead.
+docs/GRAMMAR.md:223:// not read one, so `set x : number to 1` is a parser error and `set x to 1` is
+docs/GRAMMAR.md:279:// When statement (pattern matching) — NOT IMPLEMENTED, and `when` is not a
+docs/GRAMMAR.md:333:`try ... catch error` catches; a function body is not inside the loop that called
+docs/GRAMMAR.md:339:// NOT IMPLEMENTED (partial) in the annotated forms. `needs` and `gives` are not reserved
+docs/GRAMMAR.md:396:any other — `error` is not a keyword. So `catch e` binds `e`, `catch error` binds
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > target/tmp/param2.rb <<'EOF'
+to g(x, n)
+    if n is 0 then
+        give back x
+    end
+    set g_inner to g(x + 1, n - 1)
+    give back x
+end
+say g(5, 3)
+EOF
+./target/debug/rb run target/tmp/param2.rb 2>&1 | head
+cat > target/tmp/param3.rb <<'EOF'
+to g(x, n)
+    if n is 0 then
+        give back x
+    end
+    set g_inner to g(x + 1, n - 1)
+    give back x
+end
+say g(5, 1200)
+EOF
+./target/debug/rb run target/tmp/param3.rb 2>&1 | tail -3
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'g'
+  --> target/tmp/param2.rb:5:5
+5 |     set g_inner to g(x + 1, n - 1)
+  |     ^
+  --> target/tmp/param3.rb:5:5
+5 |     set g_inner to g(x + 1, n - 1)
+  |     ^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for n in 0 1 2 3; do sed "s/g(5, 1200)/g(5, $n)/" target/tmp/param3.rb > target/tmp/p$n.rb; echo -n "$n: "; ./target/debug/rb run target/tmp/p$n.rb 2>&1 | tail -1; done
+0:   |     ^
+1:   |     ^
+2:   |     ^
+3:   |     ^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ./target/debug/rb run target/tmp/p0.rb; echo "exit=$?"; cat target/tmp/p0.rb
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'g'
+  --> target/tmp/p0.rb:5:5
+5 |     set g_inner to g(x + 1, n - 1)
+  |     ^
+exit=1
+to g(x, n)
+    if n is 0 then
+        give back x
+    end
+    set g_inner to g(x + 1, n - 1)
+    give back x
+end
+say g(5, 0)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > target/tmp/p4.rb <<'EOF'
+to countdown(remaining)
+    if remaining is 0 then
+        give back 42
+    end
+    set ignore to countdown(remaining - 1)
+    give back remaining
+end
+say countdown(0)
+say countdown(3)
+EOF
+./target/debug/rb run target/tmp/p4.rb; echo "exit=$?"
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'countdown'
+  --> target/tmp/p4.rb:5:5
+5 |     set ignore to countdown(remaining - 1)
+  |     ^
+exit=1
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > target/tmp/p5.rb <<'EOF'
+to f(n)
+    give back n
+end
+say f(5)
+EOF
+./target/debug/rb run target/tmp/p5.rb; echo "exit=$?"
+cat > target/tmp/p6.rb <<'EOF'
+to f(n)
+    if n is 0 then
+        give back 1
+    end
+    give back n * f(n - 1)
+end
+say f(5)
+EOF
+./target/debug/rb run target/tmp/p6.rb; echo "exit=$?"
+5
+exit=0
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'f'
+  --> target/tmp/p6.rb:5:10
+5 |     give back n * f(n - 1)
+  |          ^
+exit=1
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > target/tmp/p7.rb <<'EOF'
+to f(n)
+    if n is 0 then
+        give back 42
+    end
+    give back 99
+end
+say f(0)
+say f(1)
+EOF
+./target/debug/rb run target/tmp/p7.rb; echo "exit=$?"
+cat > target/tmp/p8.rb <<'EOF'
+to f(n)
+    if n is 0 then
+        give back 42
+    else
+        give back 99
+    end
+end
+say f(0)
+EOF
+./target/debug/rb run target/tmp/p8.rb; echo "exit=$?"
+99
+99
+exit=0
+nothing
+exit=0
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status --short && git log --oneline -5 && ls -l target/debug/rb && cargo metadata --no-deps --format-version 1 >/dev/null 2>&1; echo ok
+6559cdc rbops: phase-125 (2026-12-02T12:50:54Z)
+ff1cb03 chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+2be75c5 rbops: phase-125 (2026-12-02T10:07:04Z)
+0156cc1 resume phase-125: adopt WIP checkpoint
+f8211f7 chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+-rwxr-xr-x 2 runner runner 24938512 Dec  2 18:06 target/debug/rb
+ok
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rln "give back" examples | head -5 && grep -rn "give back" examples/*.rb | head -20
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "Return\|If\|Block" src/interpreter.rs | head -60
+670:/// the working directory is not a path relative to the program. Returning a
+2459:            Statement::If {
+2620:            Statement::Return(expr) | Statement::GiveBack(expr) => match expr {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "give back\|GiveBack\|return" src/parser.rs | head -30
+223:    // return value
+226:    // give back value
+227:    GiveBack(Option<Expr>),
+332:        return match &only.statement {
+471:            return Err(Error::Parser(
+488:            return Err(Error::Parser(
+531:            return Err(Error::Parser(
+597:            None => return Ok(None),
+601:            return self.parse_cached_function();
+648:            TokenKind::GiveBack => {
+655:                Some(Statement::GiveBack(expr))
+683:                            return Err(Error::Parser(
+707:                                        _ => return Err(Error::Parser(
+719:                        return Err(Error::Parser(
+739:                return Ok(None);
+773:                return Err(Error::Parser(
+797:                    return Err(Error::Parser(
+807:            return Ok(Some(Statement::SetProperty {
+841:                        return Err(Error::Parser(
+862:                return Err(Error::Parser(
+875:                    return Err(Error::Parser(
+882:            return Ok(Some(Statement::SetMultiple { names, values }));
+909:            return Err(Error::Parser(
+933:                return Err(Error::Parser(
+1072:                        return Err(Error::Parser(
+1173:            return false;
+1222:            return self.parse_repeat_until();
+1280:            return false;
+1285:                return false;
+1288:                TokenKind::Until => return true,
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '2440,2660p' src/interpreter.rs
+Ok(Value::Nothing)
+            }
+            Statement::Constant { name, value } => {
+                let val = self.evaluate(value)?;
+                self.bind_constant(name, val)?;
+                Ok(Value::Nothing)
+            }
+            Statement::SetProperty {
+                object,
+                property,
+                value,
+            } => {
+                let val = self.evaluate(value)?;
+                if let Some(Value::Record(mut fields)) = self.get_var(object) {
+                    std::sync::Arc::make_mut(&mut fields).insert(property.clone(), val);
+                    self.set_var(object, Value::Record(fields))?;
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let cond = self.evaluate(condition)?;
+                // A `break` or a `skip` in either branch ends the branch as
+                // well as the loop: the statements after it in the same branch
+                // are not part of what the program meant to run. The signal is
+                // left pending for the loop, which is what consumes it.
+                if cond.is_truthy() {
+                    self.run_block(then_branch)?;
+                } else {
+                    self.run_block(else_branch)?;
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::Unless { condition, body } => {
+                // The body is taken exactly when the condition is false, so a
+                // true condition leaves the interpreter where it was.
+                let cond = self.evaluate(condition)?;
+                if !cond.is_truthy() {
+                    // Through `run_block`, like the `if` branches above: an
+                    // `unless` body is a block, so a `break` or a `skip` written
+                    // in it ends the statements after it as well as the loop.
+                    // Run as a plain statement list it would leave the rest of
+                    // the body going while the signal was already raised, which
+                    // is a leak the bytecode VM — whose `unless` body compiles
+                    // into the enclosing block, so its `BREAK`/`SKIP` jumps
+                    // over the rest — does not have.
+                    self.run_block(body)?;
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::ForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let iterable_value = self.evaluate(iterable)?;
+                if let Value::List(items) = iterable_value {
+                    let mut loop_iterations = 0;
+                    for item in items.iter() {
+                        self.charge_iteration(&mut loop_iterations, "for each")?;
+                        if self.run_iteration(Some(variable), Some(item.clone()), body)?
+                            == Some(LoopControl::Break)
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::ForRange {
+                variable,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let start_val = self.evaluate(start)?;
+                let end_val = self.evaluate(end)?;
+                let step_val = match step {
+                    Some(s) => self.evaluate(s)?,
+                    None => Value::Number(1.0),
+                };
+
+                let span = self.span();
+                let start = expect_range_number(&start_val, "from", span)?;
+                let end = expect_range_number(&end_val, "to", span)?;
+                let step = expect_range_number(&step_val, "by", span)?;
+
+                let mut i = start;
+                let mut loop_iterations = 0;
+                // The step's sign is the direction of travel, so a negative
+                // `by` counts down. A zero step never leaves the bound, and the
+                // iteration guard is what stops it: a range is not special
+                // enough to get its own escape.
+                while range_has_next(i, end, step) {
+                    self.charge_iteration(&mut loop_iterations, "for each from")?;
+                    let value = Value::number(i, self.span())?;
+                    // One turn through `run_iteration`, so a `break` or a
+                    // `skip` written in the body of this range leaves it, and
+                    // the loop's variable is bound and released on every path.
+                    if self.run_iteration(Some(variable), Some(value), body)?
+                        == Some(LoopControl::Break)
+                    {
+                        break;
+                    }
+                    // The stepped value is checked too: a step that
+                    // overflows the counter is the same failure as one that
+                    // would put an infinity in the loop variable.
+                    i = finite_number(i + step, self.span())?;
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::Repeat { count, body } => {
+                let count_val = self.evaluate(count)?;
+                // The turn count is the count truncated towards zero, and a
+                // count that is not a number runs no times — see
+                // `expect_repeat_count`, which the bytecode VM reads the same
+                // count through.
+                let turns = expect_repeat_count(&count_val, self.span())?;
+                let mut loop_iterations = 0;
+                for _ in 0..turns {
+                    self.charge_iteration(&mut loop_iterations, "repeat")?;
+                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+                        break;
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            // `repeat ... until <condition>`: the body has its turn and the
+            // condition is read afterwards, so the first turn is one whatever
+            // the condition would have said before it ran. A turn is charged at
+            // the top of the loop, before the body runs, which is where the
+            // bytecode VM charges it too — the filler its `top` is.
+            //
+            // A `skip` starts the next turn without reading the condition,
+            // because "skip" means the same thing in every loop: go on to the
+            // top of this one. In a loop whose condition is at its top that
+            // reads the condition; here it goes straight back to the body.
+            Statement::RepeatUntil {
+                body,
+                condition,
+                condition_span,
+            } => {
+                let mut loop_iterations = 0;
+                loop {
+                    self.charge_iteration(&mut loop_iterations, "repeat")?;
+                    match self.run_iteration(None, None, body)? {
+                        Some(LoopControl::Break) => break,
+                        Some(LoopControl::Skip) => continue,
+                        None => {}
+                    }
+                    if self.evaluate_at(condition, *condition_span)?.is_truthy() {
+                        break;
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::While { condition, body } => {
+                let mut loop_iterations = 0;
+                while self.evaluate(condition)?.is_truthy() {
+                    self.charge_iteration(&mut loop_iterations, "while")?;
+                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+                        break;
+                    }
+                }
+                Ok(Value::Nothing)
+            }
+            Statement::Break => {
+                self.break_statements += 1;
+                self.raise_loop_control("break", LoopControl::Break)?;
+                Ok(Value::Nothing)
+            }
+            Statement::Skip => {
+                self.skip_statements += 1;
+                self.raise_loop_control("skip", LoopControl::Skip)?;
+                Ok(Value::Nothing)
+            }
+            Statement::Return(expr) | Statement::GiveBack(expr) => match expr {
+                Some(e) => self.evaluate(e),
+                None => Ok(Value::Nothing),
+            },
+            Statement::Function {
+                name,
+                params,
+                body,
+                cache,
+            } => {
+                // The cache lives in the function value, so rebinding a name
+                // drops the memory of the declaration that had it and a loop
+                // that declares a cached function cannot grow an unreachable
+                // cache per turn. A closure that escaped keeps its own memory
+                // because the clone it escaped as shares this value's cache.
+                let function = match (cache, self.make_function(name, params, body)) {
+                    (Some(capacity), Value::Function(function)) => {
+                        Value::Function(function.with_cache(*capacity))
+                    }
+                    (_, function) => function,
+                };
+                self.declare(name);
+                self.set_var(name, function)?;
+
+                Ok(Value::Nothing)
+            }
+            Statement::Method {
+                name,
+                params,
+                body,
+                cache,
+            } => {
+                let method = match (cache, self.make_function(name, params, body)) {
+                    (Some(capacity), Value::Function(function)) => {
+                        Value::Function(function.with_cache(*capacity))
+                    }
+                    (_, method) => method,
+                };
+                self.set_var(name, method)?;
+                Ok(Value::Nothing)
+            }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn run_block\|fn execute_statement\|Statement::Return\|Err(Failure\|FailureKind::Return\|Return(" src/interpreter.rs | head -40
+1201:    fn run_block(&mut self, statements: &[Stmt]) -> Result<Option<LoopControl>> {
+2243:    fn execute_statement(&mut self, stmt: &Stmt) -> Result<Value> {
+2379:    fn execute_statement_body(&mut self, stmt: &Statement) -> Result<Value> {
+2620:            Statement::Return(expr) | Statement::GiveBack(expr) => match expr {
+2890:    fn execute_statements(&mut self, statements: &[Stmt]) -> Result<Value> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1180,1280p' src/interpreter.rs && sed -n '2880,2930p' src/interpreter.rs && sed -n '2230,2370p' src/interpreter.rs
+// turn failed part way through: a scope left behind keeps the loop's
+        // variable alive for the rest of the program, and it is a different
+        // variable for every one of those turns.
+        self.locals.truncate(scope_base);
+        let signal = outcome?;
+        // The signal was this turn's loop to act on and it has been handed over,
+        // so nothing outside this turn may find it still pending.
+        self.loop_control = None;
+        Ok(signal)
+    }
+
+    /// Runs `statements` and reports the [`LoopControl`] one of them raised,
+    /// leaving the signal in place for the loop that owns it.
+    ///
+    /// Every block in the language runs its statements through here or through
+    /// [`Vm::execute_statements`], because a `break` or a `skip` has to stop the
+    /// block it was written in as well as the loop: `if c then break say "x" end`
+    /// must not run the `say`, and the statements after a `break` inside a
+    /// `try` body must not run either. A block that kept going would leave the
+    /// signal raised while the program ran on past the loop, and the next loop
+    /// to reach a `break` of its own would find it already set.
+    fn run_block(&mut self, statements: &[Stmt]) -> Result<Option<LoopControl>> {
+        self.execute_statements(statements)?;
+        Ok(self.loop_control)
+    }
+
+    /// The signal a `break` or a `skip` raises in the innermost enclosing loop,
+    /// or a [`Error::Runtime`] when there is no loop to raise it in.
+    ///
+    /// The refusal is the point: a `break` in no loop is a mistake in the
+    /// program, and a mistake that runs to completion reporting success is
+    /// worse than one that stops with a message naming the statement.
+    fn raise_loop_control(&mut self, keyword: &str, signal: LoopControl) -> Result<()> {
+        if self.loop_depth == 0 {
+            return Err(Error::Runtime(
+                format!("'{keyword}' is only valid inside a loop"),
+                self.span(),
+            ));
+        }
+        self.loop_control = Some(signal);
+        Ok(())
+    }
+
+    /// Takes the structured failure from the most recent failed `expect`, so a
+    /// caller such as the test harness can report expected and actual values
+    /// instead of only a rendered message.
+    pub fn take_expectation_failure(
+        &mut self,
+    ) -> Option<crate::testing::assertions::TestAssertionError> {
+        self.expectation_failure.take()
+    }
+
+    /// Takes the lines `say` produced, for a caller that wants them rather than
+    /// the printing.
+    ///
+    /// The printing happens in [`Vm::run`], so this is only useful afterwards.
+    /// It exists so that a caller comparing this VM with the bytecode VM can see
+    /// what each printed without capturing a process's stdout.
+    pub fn take_output(&mut self) -> Vec<String> {
+        self.output_bytes = 0;
+        self.output_full = false;
+        std::mem::take(&mut self.output)
+    }
+
+    /// Charges `bytes` to the buffered `say` output, failing once one program's
+    /// lines would need more than [`crate::wasm::MAX_OUTPUT_BYTES`].
+    ///
+    /// The same bound [`crate::wasm::emit`] enforces, charged here rather than
+    /// there, and on the same `Error::Limit` channel — so the limit is the
+    /// interpreter's own, a Redblue program can `catch` it, and the two engines
+    /// stop at the same number because they read the same constant.
+    ///
+    /// One byte per line is the newline [`Vm::run`] appends on the way out, so
+    /// what is charged is what the boundary will eventually be handed. The
+    /// charge sticks: see [`Vm::output_full`].
+    fn charge_output(&mut self, line: &str) -> Result<()> {
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let needed = line.len().saturating_add(1);
+        if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+            self.output_full = true;
+            return Err(Error::Limit(
+                format!(
+                    "Output past the limit of {limit} bytes: this program said more than the \
+                     interpreter will hold"
+                ),
+                self.span(),
+            ));
+        }
+        self.output_bytes += needed;
+        Ok(())
+    }
+
+    /// How many `break` and `skip` statements this VM has evaluated, as
+    /// `(breaks, skips)`.
+    ///
+    /// The printed lines say what a `break` *did*; this says whether the
+    /// statement was reached at all, which is the half the output cannot
+    /// distinguish. A `break` that was decoded and dropped and a `break` that
+    /// ended a loop print the same lines in a loop that would have ended anyway.
+    /// The bytecode VM counts the same two things over its opcodes, through
+    /// [`crate::bytecode::vm::BytecodeVm::loop_control_counts`].
+        Ok(())
+    }
+
+    /// Runs `statements` and answers what the last of them produced.
+    ///
+    /// Stops at the first `break` or a `skip` one of them raises and leaves the
+    /// signal pending, because the block is not the thing that consumes it — the
+    /// loop is. The signal is reported through [`Vm::loop_control`] for the
+    /// caller to hand over, rather than returned here, so that every block in
+    /// the language stops at one and none of them can swallow it.
+    fn execute_statements(&mut self, statements: &[Stmt]) -> Result<Value> {
+        let mut result = Value::Nothing;
+        for stmt in statements {
+            result = self.execute_statement(stmt)?;
+            if self.loop_control.is_some() {
+                return Ok(result);
+            }
+        }
+        Ok(result)
+    }
+
+    fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
+        match expr {
+            Expr::Number(n) => Value::number(*n, self.span()),
+            Expr::Text(s) => Ok(Value::Text(s.clone())),
+            Expr::YesNo(b) => Ok(Value::YesNo(*b)),
+            Expr::Nothing => Ok(Value::Nothing),
+            Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
+                if name == "$_" {
+                    Error::Runtime(
+                        "no last result yet; '$_' names the last successful value and no line has produced one.".to_string(),
+                        self.span(),
+                    )
+                } else {
+                    Error::Runtime(format!("Unknown variable '{}'", name), self.span())
+                }
+            }),
+            Expr::Binary { op, left, right } => {
+                let l = self.evaluate(left)?;
+                let r = self.evaluate(right)?;
+                self.binary_op(op, l, r)
+            }
+            Expr::Unary { op, expr } => {
+                let v = self.evaluate(expr)?;
+                self.unary_op(op, v)
+            }
+            Expr::Call { name, args } => {
+                let arg_values: Result<Vec<Value>> =
+                    args.iter().map(|a| self.evaluate(a)).collect();
+                self.call(name, &arg_values?, false)
+            }
+        if let Some(writes) = self.frame_writes.last_mut() {
+            writes.insert(name.to_string());
+        }
+        self.set_global(name.to_string(), value);
+        Ok(())
+    }
+
+    fn declare(&mut self, name: &str) {
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.to_string(), Value::Nothing);
+        }
+    }
+
+    fn execute_statement(&mut self, stmt: &Stmt) -> Result<Value> {
+        let previous_span = std::mem::replace(&mut self.current_span, stmt.span);
+        self.statement_depth += 1;
+        self.debug_before(stmt.span.line);
+        // Opened before the step charge and before the body, closed on every
+        // path out, so a statement that fails still has its cost recorded.
+        let profile = self.profile_enter(stmt.span.line);
+        let result = self
+            .charge_step()
+            .and_then(|()| self.execute_statement_body(&stmt.statement));
+        self.profile_exit(profile);
+        // Restored on the failing path as well as the succeeding one: a
+        // statement that raised an error still finished, and leaving the counter
+        // raised would make every later statement look nested inside it.
+        self.statement_depth -= 1;
+        self.current_span = previous_span;
+        result
+    }
+
+    /// Starts collecting per-source-line self time for the next run.
+    ///
+    /// Only the tree-walker is timed: it is the engine a REPL session runs, and
+    /// `.profile` is a question about the session the user is sitting in. A
+    /// block that binds or reads something changes the session exactly as it
+    /// would without the instrument; the timer only reads the clock.
+    pub fn start_line_profile(&mut self) {
+        self.line_timer = Some(LineTimer::default());
+    }
+
+    /// Stops collecting and answers what was collected, by source line.
+    pub fn take_line_profile(&mut self) -> Option<Vec<(usize, u128)>> {
+        self.line_timer.take().map(|timer| timer.totals)
+    }
+
+    /// Opens a timing frame for `line`, if this statement belongs to the
+    /// program being profiled.
+    ///
+    /// Statements inside a user function call are not timed: their source lines
+    /// belong to the function's declaration, not to the block the user typed, so
+    /// their time stays in the call-site line rather than being attributed to a
+    /// line the block never showed. That is every statement at `call_depth > 0`,
+    /// not only the body's direct statements: a `catch` or `finally` body that
+    /// runs inside the call has declaration lines too, even when it is unwinding
+    /// a loop, because saving and restoring `loop_depth` around the call does not
+    /// change which frame the code belongs to. A `finally` that unwinds a loop at
+    /// the top level is still at depth zero and is timed like any other statement.
+    fn profile_enter(&mut self, line: usize) -> bool {
+        if self.call_depth != 0 {
+            return false;
+        }
+        let Some(timer) = self.line_timer.as_mut() else {
+            return false;
+        };
+        timer.stack.push(ActiveLine {
+            line,
+            started: Instant::now(),
+            child_nanos: 0,
+        });
+        true
+    }
+
+    /// Closes the frame opened by [`Vm::profile_enter`] and books its self time.
+    fn profile_exit(&mut self, entered: bool) {
+        if !entered {
+            return;
+        }
+        let Some(timer) = self.line_timer.as_mut() else {
+            return;
+        };
+        let Some(frame) = timer.stack.pop() else {
+            return;
+        };
+        let elapsed = frame.started.elapsed().as_nanos();
+        let own = elapsed.saturating_sub(frame.child_nanos);
+        if let Some((_, recorded)) = timer
+            .totals
+            .iter_mut()
+            .find(|(line, _)| *line == frame.line)
+        {
+            *recorded += own;
+        } else {
+            timer.totals.push((frame.line, own));
+        }
+        if let Some(parent) = timer.stack.last_mut() {
+            parent.child_nanos += elapsed;
+        }
+    }
+
+    /// Installs the debugger, or takes it away again with `None`.
+    ///
+    /// The hook is asked before every statement and may only answer what to do
+    /// next. It cannot change what a statement evaluates to, cannot raise an
+    /// error and cannot skip a step charge — a program run with a debugger
+    /// attached is the same program, observed.
+    pub fn set_debug_hook(&mut self, hook: Option<DebugHook>) {
+        self.debug_hook = hook;
+    }
+
+    /// Gives the attached debugger the chance to stop before this statement on
+    /// `line` runs.
+    ///
+    /// Called first in [`Vm::execute_statement`], before the step charge and
+    /// before the statement body, so a breakpoint on a line stops *on* that
+    /// line rather than after it. Every diagnostic a program can raise still
+    /// comes from the statement itself: the hook has no way to answer with an
+    /// error.
+    fn debug_before(&mut self, line: usize) {
+        if self.debug_hook.is_none() {
+            return;
+        }
+        // Two fields of the same VM at once: the hook is taken mutably and the
+        // scopes it reads immutably, which is fine because they are disjoint.
+        let event = DebugEvent {
+            line,
+            depth: self.call_depth,
+            statement_depth: self.statement_depth,
+            scopes: &self.locals,
+            globals: &self.globals,
+            builtins: &self.builtin_names,
+            module_members: &self.context.qualified_members,
+            context: &self.context,
+            call_stack: &self.call_stack,
+            scope_base: self.frame_scope_base,
+            frame_writes: self.frame_writes.last(),
+        };
+        if let Some(hook) = self.debug_hook.as_mut() {
+            let _ = hook(event);
+        }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn call\|call_depth\|frame_writes\|statement_depth\|execute_statements(body)\|body)" src/interpreter.rs | head -60
+140:pub fn resolve_max_call_depth() -> usize {
+168:    run_isolated_with_depth_in(program, resolve_max_call_depth(), root)
+507:    /// Distinct from [`Vm::call_depth`], which counts *calls*: a `say` nested in
+511:    statement_depth: usize,
+519:    call_depth: usize,
+531:    /// [`DebugEvent::frame_writes`]. One entry per live frame, pushed and popped
+533:    frame_writes: Vec<HashSet<String>>,
+534:    max_call_depth: usize,
+825:            statement_depth: 0,
+827:            call_depth: 0,
+830:            frame_writes: Vec::new(),
+831:            max_call_depth: resolve_max_call_depth(),
+913:        self.statement_depth = 0;
+915:        self.call_depth = 0;
+917:        self.frame_writes.clear();
+950:    pub fn call_context(&self) -> &CallContext {
+996:            Some(Value::Function(function)) => Some(&function.body),
+1032:    pub fn with_max_call_depth(max_call_depth: usize) -> Self {
+1034:        if max_call_depth > 0 {
+1035:            vm.max_call_depth = max_call_depth;
+1148:        let outcome = self.run_iteration_body(variable, value, body);
+1178:        let outcome = bound.and_then(|()| self.run_block(body));
+1694:        let declared = crate::parser::module_declared_names(body);
+1695:        let exported = match crate::parser::module_exports(body) {
+2136:        // concerned. See [`DebugEvent::frame_writes`].
+2137:        if let Some(writes) = self.frame_writes.last_mut() {
+2227:        // [`DebugEvent::frame_writes`]. At the top level there is no frame to
+2230:        if let Some(writes) = self.frame_writes.last_mut() {
+2245:        self.statement_depth += 1;
+2257:        self.statement_depth -= 1;
+2283:    /// line the block never showed. That is every statement at `call_depth > 0`,
+2290:        if self.call_depth != 0 {
+2357:            depth: self.call_depth,
+2358:            statement_depth: self.statement_depth,
+2366:            frame_writes: self.frame_writes.last(),
+2489:                    self.run_block(body)?;
+2503:                        if self.run_iteration(Some(variable), Some(item.clone()), body)?
+2543:                    if self.run_iteration(Some(variable), Some(value), body)?
+2565:                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+2589:                    match self.run_iteration(None, None, body)? {
+2604:                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+2635:                let function = match (cache, self.make_function(name, params, body)) {
+2652:                let method = match (cache, self.make_function(name, params, body)) {
+2669:            } => self.declare_object(name, extends.as_ref(), body),
+2682:                let failure = self.run_block(body).err();
+2711:                        self.run_finally_body(finally_body)?;
+2729:                    self.run_catch_body(*catch_kind, catch_var.as_deref(), &failure, catch_body)?;
+2732:                self.run_finally_body(finally_body)?;
+2809:            Statement::Module { name, body } => self.declare_module(name, body),
+2815:                self.run_block(body)?;
+2854:        .and_then(|()| self.run_block(catch_body));
+2874:        let outcome = self.run_block(finally_body);
+2968:                Ok(self.make_function(ANONYMOUS_FUNCTION, params, body))
+3045:    fn call(&mut self, name: &str, args: &[Value], from_module: bool) -> Result<Value> {
+3250:    fn call_method(&mut self, receiver: &Expr, method: &str, args: &[Expr]) -> Result<Value> {
+3412:                    let function = match (cache, self.make_function(method, params, body)) {
+3481:    fn call_user_function(
+3494:        if self.call_depth >= self.max_call_depth {
+3498:                    self.max_call_depth, name
+3528:        self.frame_writes.push(HashSet::new());
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '3481,3590p' src/interpreter.rs
+fn call_user_function(
+        &mut self,
+        name: &str,
+        function: &FunctionValue,
+        args: &[Value],
+    ) -> Result<Value> {
+        // A decorated function is answered from memory before the call-depth
+        // guard: a hit does not enter the body, so it does not cost a frame.
+        // The lookup is by function identity, so two same-named declarations
+        // never share a cache.
+        if let Some(value) = function.cached(args) {
+            return Ok(value);
+        }
+        if self.call_depth >= self.max_call_depth {
+            return Err(Error::Limit(
+                format!(
+                    "Maximum call depth of {} reached while calling '{}'",
+                    self.max_call_depth, name
+                ),
+                self.span(),
+            ));
+        }
+
+        // The captured scopes go on the stack *above* the caller's frames, and
+        // the parameters above those, so the body reads its own environment
+        // rather than a same-named binding of whoever called it, and a
+        // parameter shadows what it captured.
+        let caller_depth = self.locals.len();
+        for scope in function.captured.iter() {
+            self.locals.push(scope.clone());
+        }
+        // Where this frame's own scopes begin: above the captured ones it
+        // dragged in, so `.locals` inside the frame lists the frame's bindings
+        // and not its caller's world. Saved and restored with the frame.
+        let caller_scope_base = self.frame_scope_base;
+        self.frame_scope_base = self.locals.len();
+        self.push_scope();
+        for (index, param) in function.params.iter().enumerate() {
+            let value = args.get(index).cloned().unwrap_or(Value::Nothing);
+            self.declare(param);
+            self.set_var(param, value)?;
+        }
+        // The frame is on the stack while its body runs and only then: every
+        // statement the body evaluates sees it, and the caller's statements
+        // before the call and after the return do not. Both lists pop on every
+        // path out of the call, including the failing one.
+        self.call_stack.push(name.to_string());
+        self.frame_writes.push(HashSet::new());
+        self.call_depth += 1;
+        // A function body is not lexically inside the caller's loop, so a
+        // `break` written there has no loop of its own and must be refused
+        // rather than reaching out and ending the caller's iteration. The
+        // depth is restored on the way out, including the failing path.
+        //
+        // The pending signal is saved with it: a call made while a `break` or a
+        // `skip` is raised — from a `finally` running on the way out of a loop —
+        // is still inside the region that raised it, so the signal belongs to
+        // the loop's caller and the call must not touch it.
+        let caller_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let caller_loop_control = self.loop_control.take();
+        // A function value the bytecode VM built names a compiled block instead
+        // of statements, and cannot be run by this walker. `rb run` only ever
+        // builds statements itself, so reaching this is a caller mixing the two
+        // VMs rather than a program that did something.
+        let FunctionBody::Statements(body) = &function.body else {
+            self.call_depth -= 1;
+            self.loop_depth = caller_loop_depth;
+            self.loop_control = caller_loop_control;
+            self.locals.truncate(caller_depth);
+            self.frame_scope_base = caller_scope_base;
+            self.frame_writes.pop();
+            self.call_stack.pop();
+            return Err(Error::Runtime(
+                format!(
+                    "'{}' has a compiled body, which only `rb vm` can run",
+                    function.name
+                ),
+                self.span(),
+            ));
+        };
+        let result = self.execute_statements(body);
+        self.call_depth -= 1;
+        self.loop_depth = caller_loop_depth;
+        self.loop_control = caller_loop_control;
+        // Truncated rather than popped one at a time, so the stack is balanced
+        // even when the body failed part way through and left a scope behind.
+        self.locals.truncate(caller_depth);
+        self.frame_scope_base = caller_scope_base;
+        self.frame_writes.pop();
+        self.call_stack.pop();
+
+        if let Ok(value) = &result {
+            function.remember(args, value.clone());
+        }
+
+        result
+    }
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "give back\|return " bootstrap/compiler.rb | wc -l && grep -n "        give back\|            give back" bootstrap/compiler.rb | head
+124
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '2190,2235p' src/interpreter.rs
+/// The write lands in [`Vm::globals`] and not through [`Vm::set_var`],
+    /// because a module's names are names of the whole program: the import may
+    /// run inside a function body, and a local of the same name would otherwise
+    /// capture the module's binding for the length of that scope.
+    fn bind_module_name(&mut self, name: &str, value: Value) -> Result<()> {
+        self.refuse_constant_rebind(name)?;
+        self.bind_module_name_checked(name, value);
+        Ok(())
+    }
+
+    /// Writes a module name after every target of the statement has passed the
+    /// loader's check. The refusal is [`Vm::refuse_constant_rebind`], asked by
+    /// `check_bind` before this runs.
+    fn bind_module_name_checked(&mut self, name: &str, value: Value) {
+        self.set_global(name.to_string(), value);
+    }
+
+    fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
+        for scope in self.locals.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), value);
+                return Ok(());
+            }
+        }
+        if self.module_depth > 0 {
+            // A `set` in a module body is the module's own name, not a global
+            // of the program that declared it — the boundary `module ... end`
+            // exists to draw. A name already held by an enclosing scope is
+            // still that scope's, which the loop above has already answered.
+            if let Some(scope) = self.locals.last_mut() {
+                scope.insert(name.to_string(), value);
+            }
+            return Ok(());
+        }
+        self.refuse_constant_rebind(name)?;
+        // A write that reaches a global from inside a call belongs to the frame
+        // that made it as far as `.locals` is concerned — see
+        // [`DebugEvent::frame_writes`]. At the top level there is no frame to
+        // own it and nothing is recorded, which is why this is a `last` and not
+        // an unconditional insert.
+        if let Some(writes) = self.frame_writes.last_mut() {
+            writes.insert(name.to_string());
+        }
+        self.set_global(name.to_string(), value);
+        Ok(())
+    }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '80,260p' tests/bootstrap_selfhost_test.rs
+Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => panic!(
+            "the stale output {} could not be removed, so a run that writes nothing \
+             would be read as a run that did: {error}",
+            path.display()
+        ),
+    }
+}
+
+/// Compiles `source` by running `bootstrap/compiler.rb` under the Rust `rb`.
+fn stage2(name: &str, source: &str) -> Stage2 {
+    let input = scratch(&format!("{name}.rb"));
+    let output = scratch(&format!("{name}.rbc"));
+    fs::write(&input, source).expect("write the program to compile");
+    clear_output(&output);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(compiler())
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .expect("the rb binary runs");
+
+    Stage2 {
+        bytes: read_output(&output),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        succeeded: run.status.success(),
+    }
+}
+
+/// The bytes stage 1 writes for `source`.
+fn stage1(name: &str, source: &str) -> Vec<u8> {
+    match redblue::compile_source(source) {
+        Ok(chunk) => chunk.encode(),
+        Err(error) => {
+            panic!("stage 1 refuses {name}, so there are no bytes to compare:\n{error:?}\n{source}")
+        }
+    }
+}
+
+/// The one comparison this file makes: stage 2 wrote exactly what stage 1 did.
+fn assert_identical(name: &str, source: &str) {
+    let expected = stage1(name, source);
+    let actual = stage2(name, source);
+
+    assert!(
+        actual.succeeded,
+        "stage 2 failed on {name}:\n{}\nsource:\n{source}",
+        actual.stderr
+    );
+    assert_eq!(
+        actual.bytes.len(),
+        expected.len(),
+        "stage 2 wrote {} bytes where stage 1 wrote {} for {name}",
+        actual.bytes.len(),
+        expected.len()
+    );
+    assert!(
+        !actual.bytes.is_empty(),
+        "stage 2 wrote no file for {name}, so it cannot agree with stage 1"
+    );
+    assert!(
+        actual.bytes.starts_with(b"RED\x1a"),
+        "stage 2's file for {name} is not a Redblue bytecode file"
+    );
+    assert_eq!(
+        actual.bytes, expected,
+        "stage 2's bytes differ from stage 1's for {name}\nsource:\n{source}"
+    );
+}
+
+/// The statement kinds a corpus family is made of, compiled one per family, so
+/// a regression in any of them is named rather than counted.
+#[test]
+fn stage2_is_byte_identical_for_each_statement_kind() {
+    let programs = [
+        ("say", "say \"Hello, World!\"\n"),
+        ("set", "set a to 10\nset b to 20\nsay a + b\n"),
+        (
+            "print",
+            "print \"no newline\"\nset a to 1\nsay a\n",
+        ),
+        (
+            "if_else",
+            "set a to 3\nif a is greater than 2 then\n    say \"big\"\nelse\n    say \"small\"\nend\n",
+        ),
+        (
+            "if_without_else",
+            "set a to 1\nif a is greater than 2 then\n    say \"big\"\nend\nsay \"after\"\n",
+        ),
+        (
+            "unless",
+            "set a to 1\nunless a is greater than 2 then\n    say \"small\"\nend\n",
+        ),
+        (
+            "for_each",
+            "for each x in [1, 2, 3]\n    say x\nend\n",
+        ),
+        (
+            "for_range",
+            "for each i from 1 to 3\n    say i\nend\n",
+        ),
+        (
+            "for_range_by",
+            "for each i from 10 to 1 by 3\n    say i\nend\n",
+        ),
+        ("repeat", "repeat 3 times\n    say \"tick\"\nend\n"),
+        (
+            "while",
+            "set i to 0\nwhile i is less than 3\n    say i\n    set i to i + 1\nend\n",
+        ),
+        (
+            "break_skip",
+            "for each x in [1, 2, 3]\n    if x is 2 then\n        skip\n    end\n    if x is 3 then\n        break\n    end\n    say x\nend\n",
+        ),
+        (
+            "function",
+            "to add(a, b)\n    give back a + b\nend\nsay add(1, 2)\n",
+        ),
+        (
+            "give_back_nothing",
+            "to nothing_at_all()\n    give back\nend\nsay nothing_at_all()\n",
+        ),
+        (
+            "try_catch",
+            "try\n    say 1 / 0\ncatch error\n    say \"caught\"\nend\n",
+        ),
+        (
+            // The spelled-out binder: stage 2 has to read the word `error` as the
+            // handler keyword when a second name follows it on the same line, or
+            // it would emit a different program than stage 1 does.
+            "try_catch_error_name",
+            "try\n    say 1 / 0\ncatch error problem\n    say problem\nend\n",
+        ),
+        (
+            // The typed catch. Stage 2 has to read `of <Type>` where the catch
+            // line is read and write the kind into the catch block's parameter
+            // list: without that arm it binds the name `of`, leaves the kind an
+            // orphan statement of its own, and emits a `.rbc` that differs from
+            // stage 1's in bytes and fails at run time. Both spellings are here
+            // — a name after the kind, and the default binder — with a `finally`
+            // the handler is owed either way.
+            "try_catch_typed",
+            "try\n    say 1 / 0\ncatch error of Runtime problem\n    say problem.kind\nfinally\n    say \"cleanup\"\nend\ntry\n    say 1 / 0\ncatch error of Error\n    say error.kind\nend\n",
+        ),
+        (
+            "try_finally",
+            "try\n    say \"body\"\nfinally\n    say \"finally\"\nend\n",
+        ),
+        (
+            "list_and_index",
+            "set xs to [10, 20, 30]\nsay xs[1]\nsay length(xs)\n",
+        ),
+        (
+            "record",
+            "set r to {name: \"Ada\", age: 36}\nsay r.name\nsay r.age\n",
+        ),
+        (
+            "nested_lists",
+            "set grid to [[1, 2], [3, 4]]\nsay grid[0][1]\n",
+        ),
+        (
+            "operators",
+            "say 1 + 2 - 3 * 4 / 5 mod 6\nsay -7 + 8\nsay not yes\nsay 1 < 2\nsay 3 is greater than 2\nsay 2 is not 3\nsay 4 is greater than or equal to 4\n",
+        ),
+        (
+            "index_bounds_error_is_compiled_too",
+            "set xs to [1]\nsay xs[5]\n",
+        ),
+    ];
+
+    for (name, source) in programs {
+        assert_identical(name, source);
+    }
+}
+
+/// The edge cases of the *source* a compiler has to read, not of the program it
+/// compiles: the shapes most likely to make the two lexers disagree.
+#[test]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '700,820p' tests/bootstrap_selfhost_test.rs && sed -n '1040,1130p' tests/bootstrap_selfhost_test.rs
+}
+
+    // Exact counts, not floors. A floor is a gate that decays: `checked >= 300`
+    // still passes with six corpus programs deleted, which is the whole claim
+    // this test makes — that stage 2 is byte-identical on *every* program the
+    // frontend accepts. And a total that is never asserted is how six files go
+    // missing without anything noticing, because `refused == 6` and
+    // `checked >= 300` are both still true afterwards.
+    assert_eq!(
+        checked, 318,
+        "only {checked} corpus programs were compared; stage 2 is byte-identical on \
+         every program of the corpus the frontend accepts, which is 318 of the 324 in \
+         the families above — the other 6 are refused by the frontend, and the 46 in \
+         `malformed` are refused too"
+    );
+    assert_eq!(
+        checked + refused,
+        324,
+        "the 15 families above hold 324 programs between them; this walk saw \
+         {checked} compared and {refused} refused, which is not all of them — a file \
+         has been added or removed and the counts below still hold"
+    );
+    assert_eq!(
+        refused, 6,
+        "{refused} corpus programs in the families above are refused by the frontend; \
+         there were 6 when phase-112 gave `else if` a parser arm, and each is listed \
+         in phases/phase-021/FINDINGS.md section 2"
+    );
+    for family in UNSUPPORTED {
+        assert!(
+            !families.contains(family),
+            "{family} is listed as unsupported and as compared"
+        );
+    }
+}
+
+/// The corpus families stage 2 does not compile yet.
+///
+/// `malformed` is here because the frontend refuses those programs: there are no
+/// bytes to agree about. Their refusals are what
+/// `edge_malformed_source_is_reported_rather_than_compiled` covers, one shape at a
+/// time.
+const UNSUPPORTED: &[&str] = &["malformed"];
+
+/// `examples/*.rb` and `modules/*.rb` are the language's specification by
+/// example, so stage 2 has to agree with stage 1 about every one of them.
+///
+/// They are whole programs that use the standard library — `files`, `time`,
+/// `formats`, a module import — rather than one construct each, and they are the
+/// only Redblue source in the repository that is both large and written by
+/// somebody who was not thinking about this compiler. Until this test existed the
+/// claim was made in a report and checked by hand; now the gate checks it.
+#[test]
+fn stage2_is_byte_identical_on_the_examples_and_the_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut checked = 0usize;
+
+    for directory in ["examples", "modules"] {
+        let dir = root.join(directory);
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{directory}/ is readable: {e}"))
+            .map(|entry| entry.expect("a directory entry").path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rb"))
+            .collect();
+        entries.sort();
+
+        assert!(
+            !entries.is_empty(),
+            "{directory}/ has no .rb programs, so the specification by example is not being checked"
+        );
+
+        for path in entries {
+            let relative = path
+                .strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let source = fs::read_to_string(&path).expect("an example is UTF-8");
+            assert!(
+                redblue::compile_source(&source).is_ok(),
+                "stage 1 refuses {relative}, so there are no bytes to compare"
+            );
+            // Flat, because a `name` carrying the directory would name a
+            // subdirectory of the scratch directory that nothing creates.
+            let name = format!(
+                "{directory}-{}",
+                path.file_stem().unwrap().to_string_lossy()
+            );
+            assert_identical(&name, &source);
+            checked += 1;
+        }
+    }
+
+    assert_eq!(
+        checked, 10,
+        "{checked} of the examples and modules were compared, not all 10; the language's \
+         specification by example is what this test exists to check"
+    );
+}
+
+/// The three defects below were all the same shape of mistake in different
+/// places, so each is pinned by name rather than left to be counted by the
+/// corpus walk that found it.
+///
+/// 1. An `if ... else` whose `else` holds another `if ... else`: the nested
+///    parse reused the outer one's body name, so the outer `if` compiled the
+///    *inner* branch as its own `then`. The two files were the same length and
+///    differed in the constant pool and in one line number.
+/// 2. The same `if ... else` with an empty `then`: the jump over the `else`
+///    pointed at the end of the block, so the `else` ran and the `then` never
+///    did, on any condition.
+/// 3. `for each i from 1 to 3`: the absent step was compiled as if it were
+///    present, and stage 2 died with a runtime error on `nothing`.
+#[test]
+fn edge_each_branch_compiles_the_statements_it_was_given() {
+    // (1) A doubly-nested `else`. Each level's `then` has to survive the parse
+    // of the level below it: the outer `then` is `say "A"`, and a compiler that
+    // lost it produced the inner `then` twice and no `A` at all.
+    assert_identical(
+        "edge_if_else_nested_in_else",
+        "set a to 1\n\
+            run.bytes.is_empty(),
+            "stage 2 left a {} byte .rbc for the refused {name}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 failed on {name} without saying so:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Runs `rb vm <file.rbc> [args...]` and reports what it did.
+struct VmRun {
+    stdout: String,
+    stderr: String,
+    succeeded: bool,
+}
+
+/// `rb vm` over a compiled program, with the arguments after the path handed to
+/// the program itself.
+fn vm(args: &[&str]) -> VmRun {
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("vm")
+        .args(args)
+        .output()
+        .expect("the rb binary runs");
+    VmRun {
+        stdout: String::from_utf8_lossy(&run.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        succeeded: run.status.success(),
+    }
+}
+
+/// Compiles `source` with stage 1 and returns the `.rbc` path, so a test can
+/// hand a real bytecode file to `rb vm`.
+fn stage1_file(name: &str, source: &str) -> PathBuf {
+    let path = scratch(&format!("{name}.rbc"));
+    fs::write(&path, stage1(name, source)).expect("stage 1 writes its .rbc");
+    path
+}
+
+/// The next ladder rung is `rb vm stage1.rbc in.rb out.rbc`, and the only thing
+/// standing in front of it is that `rb vm` took no arguments: `rb run` hands
+/// everything after the path to `sys.argv()`, and `rb vm` fell through to the
+/// usage arm instead. So the arguments a program run as bytecode could not be
+/// read were dropped on the floor, and `rb vm` reported success having run
+/// nothing at all.
+///
+/// This pins the argument channel and nothing else. It does not claim S3: the
+/// program below is small enough to compile in test time, and it is the *shape*
+/// of the S3 invocation, not the self-compilation that rung would need.
+#[test]
+fn edge_the_bytecode_vm_hands_arguments_to_the_program_it_runs() {
+    // A program that reports exactly what it was given, so the assertion is
+    // about the channel and not about the bytecode VM's own output. It reads
+    // index 0 only when the list is non-empty, so the empty case is a report
+    // rather than an out-of-bounds error.
+    let source = "set vm_args to sys.argv()\n\
+                  say length(vm_args)\n\
+                  if length(vm_args) is 0 then\n\
+                  \x20   say \"no arguments\"\n\
+                  else\n\
+                  \x20   say vm_args[0]\n\
+                  end\n";
+    let program = stage1_file("edge_vm_args", source);
+    let path = program.to_string_lossy().into_owned();
+
+    // Empty: a program that asks for nothing is unaffected by the arm that
+    // hands arguments over — the boundary between "no arguments" and "some".
+    let none = vm(&[&path]);
+    assert!(
+        none.succeeded,
+        "rb vm on a program that asks for no arguments failed:\n{}",
+        none.stderr
+    );
+    assert_eq!(
+        none.stdout, "0\nno arguments\n",
+        "a program run with no arguments should see an empty list"
+    );
+
+    // Singleton: exactly one argument, which is the shape `rb run` already had
+    // and `rb vm` did not.
+    let one = vm(&[&path, "first"]);
+    assert!(
+        one.succeeded,
+        "rb vm dropped the program's own arguments and failed:\n{}",
+        one.stderr
+    );
+    assert_eq!(
+        one.stdout, "1\nfirst\n",
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '40,70p' src/lib.rs && grep -rn "MAX_CALL_DEPTH" tests/*.rs | head
+pub use failure::{value_of as failure_value, FailureKind};
+pub use lsp::{
+    completions, completions_json, diagnostics, diagnostics_in, diagnostics_json,
+    diagnostics_to_json, find_references, find_references_json, goto_definition,
+    goto_definition_json, textmate_grammar, Definition, DefinitionKind, Diagnostic, Location,
+    Severity, GRAMMAR_PATH, LANGUAGE_CONFIG_PATH,
+};
+// `FunctionValue` is re-exported because it is the payload of the public
+// `Value::Function` variant: a caller that matches that variant has to be able
+// to name the type it binds.
+pub use bytecode::{compile_source, Chunk, Opcode};
+pub use interpreter::{
+    resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
+    run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+    MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+};
+pub use value::{expect_repeat_count, FunctionBody, FunctionValue, Value};
+
+/// Runs the program at `path`.
+///
+/// The directory holding the program is where its imports are resolved from: its
+/// `redblue.manifest` is the one that pins them, and a path an `import` returns
+/// is read against it. So `rb run subdir/prog.rb` consults
+/// `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb` — the same pins
+/// `analyze_in(&program, "subdir")` and `BytecodeVm::new_in("subdir")` are
+/// given, so all three agree about one program rather than the first two
+/// consulting the program's own manifest and the rest consulting the working
+/// directory's.
+pub fn run_file(path: &str) -> Result<(), Error> {
+    let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
+tests/call_depth_test.rs:13:use redblue::MAX_CALL_DEPTH;
+tests/call_depth_test.rs:97:        message.contains(&MAX_CALL_DEPTH.to_string()),
+tests/call_depth_test.rs:99:        MAX_CALL_DEPTH,
+tests/call_depth_test.rs:125:        stderr.contains("boom") && stderr.contains(&MAX_CALL_DEPTH.to_string()),
+tests/call_depth_test.rs:155:    let depth = MAX_CALL_DEPTH - 2;
+tests/call_depth_test.rs:161:        MAX_CALL_DEPTH
+tests/call_depth_test.rs:165:/// Exactly `MAX_CALL_DEPTH` active frames is legal; one more is not.
+tests/call_depth_test.rs:169:        eval(&countdown(MAX_CALL_DEPTH - 1)),
+tests/call_depth_test.rs:172:        MAX_CALL_DEPTH,
+tests/call_depth_test.rs:173:        MAX_CALL_DEPTH
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && tail -80 tests/bootstrap_selfhost_test.rs && wc -l tests/bootstrap_selfhost_test.rs
+assert_eq!(
+            names.iter().filter(|candidate| **candidate == name).count(),
+            1,
+            "'{name}' is not in the constant pool exactly once, so the intern table did not deduplicate it"
+        );
+    }
+    for name in ["naïve", "日本語", "café"] {
+        assert_eq!(
+            names.iter().filter(|candidate| **candidate == name).count(),
+            1,
+            "the UTF-8 name '{name}' is not in the constant pool exactly once"
+        );
+    }
+}
+
+/// `this` as the operand of a worded form, on both compilers.
+///
+/// `this` is a primary in both `parse_primary` implementations, but each engine
+/// also has a separate operand table for what may follow `at` and `of`. Both
+/// tables omitted `this`, so `length of this` was refused and `this.xs at this`
+/// became two statements — in stage 1 *and* stage 2. A test that only compared
+/// the two engines could not see it: two compilers making the same mistake write
+/// the same bytes. These cases are therefore compared to each other only after
+/// the behaviour itself is pinned in `tests/index_words_test.rs`; here they
+/// prove the stage-2 table was moved with the stage-1 table rather than after it.
+#[test]
+fn edge_this_is_a_worded_operand_on_both_compilers() {
+    assert_identical(
+        "edge_this_as_a_worded_length_operand",
+        "object Thing\n    has xs default [1, 2, 3]\n    to can measure()\n        give back length of this\n    end\nend\nsay Thing.measure()\n",
+    );
+    assert_identical(
+        "edge_this_as_a_worded_index_operand",
+        "object Thing\n    has xs default [1, 2, 3]\n    to can pick()\n        give back this.xs at this\n    end\nend\nsay Thing.pick()\n",
+    );
+
+    // Controls: the spellings that never consulted the operand table.
+    assert_identical(
+        "edge_this_property_index_is_unchanged",
+        "object Thing\n    has xs default [1, 2, 3]\n    to can pick()\n        give back this.xs at 0\n    end\nend\nsay Thing.pick()\n",
+    );
+    assert_identical(
+        "edge_plain_worded_index_is_unchanged",
+        "set xs to [1, 2, 3]\nsay xs at 0\n",
+    );
+    assert_identical(
+        "edge_plain_bracketed_index_is_unchanged",
+        "set xs to [1, 2, 3]\nsay xs[0]\n",
+    );
+}
+
+/// `this` heads an expression on both engines, not just a worded operand.
+///
+/// The operand table and the expression table are separate lists in both
+/// engines. Adding `this` to the first without the second still left `give back
+/// this.xs at this` split into a valueless `give back` plus a separate
+/// expression statement — the same shape the `nothing` cases above pin. These
+/// programs never consult the operand table, so byte identity here proves the
+/// expression table moved with it.
+#[test]
+fn edge_this_heads_an_expression_on_both_engines() {
+    assert_identical(
+        "edge_this_as_a_give_back_value",
+        "object Thing\n    has x default 7\n    to can self_ref()\n        give back this\n    end\nend\nsay Thing.self_ref()\n",
+    );
+    assert_identical(
+        "edge_this_as_a_return_value",
+        "object Thing\n    has x default 7\n    to can self_ref()\n        return this\n    end\nend\nsay Thing.self_ref()\n",
+    );
+    assert_identical(
+        "edge_this_as_a_give_back_worded_index",
+        "object Thing\n    has xs default [1, 2, 3]\n    to can pick()\n        give back this.xs at this\n    end\nend\nsay Thing.pick()\n",
+    );
+    // Control: the bracketed spelling reads its operand through
+    // `parse_expression`, never through either table, and must stay identical.
+    assert_identical(
+        "edge_this_through_a_bracketed_index",
+        "object Thing\n    has xs default [1, 2, 3]\n    to can pick()\n        give back this.xs[0]\n    end\nend\nsay Thing.pick()\n",
+    );
+}
+2561 tests/bootstrap_selfhost_test.rs
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat >> tests/bootstrap_selfhost_test.rs <<'EOF'
+
+/// A flat program whose statement count is past the compiler VM's call-depth
+/// limit.
+///
+/// `parse_statements` used to tail-recurse once per statement, so a program with
+/// more statements than `MAX_CALL_DEPTH` made the self-hosted compiler die with
+/// `Maximum call depth ... while calling 'token_kind'` instead of compiling.
+/// The limit is unchanged; the parser no longer consumes a call frame per
+/// statement.
+#[test]
+fn edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_above_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements above the call-depth \
+         limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote an empty .rbc for {count} flat statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for {count} flat statements is not a bytecode file"
+    );
+
+    let path = scratch("edge_flat_above_call_depth.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the {count}-statement program:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count,
+        "the {count}-statement program printed {} lines instead of {count}",
+        lines.len()
+    );
+    assert!(
+        lines.iter().all(|line| *line == "1"),
+        "the {count}-statement program did not print only 1s"
+    );
+}
+EOF
+cargo test --test bootstrap_selfhost_test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs 2>&1 | tail -30
+running 1 test
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs has been running for over 60 seconds
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs ... FAILED
+
+failures:
+
+---- edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs stdout ----
+
+thread 'edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs' (7573) panicked at tests/bootstrap_selfhost_test.rs:2580:5:
+stage 2 could not compile 1100 flat statements above the call-depth limit:
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kind'
+  --> /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb:777:5
+777 |     if token_kind(tokens, pos) is "id" then
+    |     ^
+
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: bootstrap_selfhost_test::edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs
+   3: bootstrap_selfhost_test::edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs::{closure#0}
+   4: <bootstrap_selfhost_test::edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 87.32s
+
+[1m[91merror[0m: test failed, to rerun pass `--test bootstrap_selfhost_test`
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '840,875p' bootstrap/compiler.rb && sed -n '1300,1328p' bootstrap/compiler.rb
+//
+// `token_kind`, `token_line`, `skip_newlines`, `contains`, `word_at`,
+// `expect_kind` and `check_depth` are leaves: they call nothing that calls back,
+// so a name read on either side of one of them is safe. Everything else is a
+// call that could be inside a nested parse.
+// ---------------------------------------------------------------------------
+
+// `[statements, next position]`
+to parse_program(tokens)
+    set parse_program_body to parse_statements(tokens, 0, 0, [])
+    give back parse_program_body[0]
+end
+
+// The statement list of a program or of a block body, built by tail recursion so
+// that the list it is building is a parameter rather than a name every nested
+// statement would overwrite.
+to parse_statements(tokens, pos, depth, body)
+    set parse_statements_p to skip_newlines(tokens, pos)
+    set parse_statements_out to nothing
+    if token_kind(tokens, parse_statements_p) is "eof" then
+        set parse_statements_out to [body, parse_statements_p]
+    end
+    if type_of(parse_statements_out) is "nothing" then
+        set parse_statements_r to parse_statement(tokens, parse_statements_p, depth, token_line(tokens, parse_statements_p))
+        set parse_statements_next to body
+        if parse_statements_r[0] is not nothing then
+            set parse_statements_next to push(body, parse_statements_r[0])
+        end
+        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+    end
+    give back parse_statements_out
+end
+
+// The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
+// keyword so that no branch nests inside another. `line` is a parameter because
+// the line is needed after the branch's own parse has run.
+// token that ends the block, with the newlines between them skipped. Built by
+// tail recursion, with the body it is building a parameter.
+to parse_block_body(tokens, pos, depth, stops)
+    give back parse_block_statements(tokens, pos, depth, stops, [])
+end
+
+to parse_block_statements(tokens, pos, depth, stops, body)
+    set parse_block_statements_p to skip_newlines(tokens, pos)
+    set parse_block_statements_out to nothing
+    if token_kind(tokens, parse_block_statements_p) is "eof" then
+        set parse_block_statements_out to [body, parse_block_statements_p]
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        if contains(stops, token_kind(tokens, parse_block_statements_p)) then
+            set parse_block_statements_out to [body, parse_block_statements_p]
+        end
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        set parse_block_statements_r to parse_statement(tokens, parse_block_statements_p, depth, token_line(tokens, parse_block_statements_p))
+        set parse_block_statements_next to body
+        if parse_block_statements_r[0] is not nothing then
+            set parse_block_statements_next to push(body, parse_block_statements_r[0])
+        end
+        set parse_block_statements_out to parse_block_statements(tokens, parse_block_statements_r[1], depth, stops, parse_block_statements_next)
+    end
+    give back parse_block_statements_out
+end
+
+// `if <expr> then ... else ... end`.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'PY'
+from pathlib import Path
+p=Path('bootstrap/compiler.rb')
+s=p.read_text()
+old='''// The statement list of a program or of a block body, built by tail recursion so
+// that the list it is building is a parameter rather than a name every nested
+// statement would overwrite.
+to parse_statements(tokens, pos, depth, body)
+    set parse_statements_p to skip_newlines(tokens, pos)
+    set parse_statements_out to nothing
+    if token_kind(tokens, parse_statements_p) is "eof" then
+        set parse_statements_out to [body, parse_statements_p]
+    end
+    if type_of(parse_statements_out) is "nothing" then
+        set parse_statements_r to parse_statement(tokens, parse_statements_p, depth, token_line(tokens, parse_statements_p))
+        set parse_statements_next to body
+        if parse_statements_r[0] is not nothing then
+            set parse_statements_next to push(body, parse_statements_r[0])
+        end
+        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+    end
+    give back parse_statements_out
+end
+'''
+new='''// The statement list of a program or of a block body, built by a loop rather
+// than a call per statement: the compiler runs under a call-depth limit, and a
+// generated program can hold more statements than that limit. The position and
+// the list are parameters so a nested block's parse cannot overwrite the loop
+// state of the block that contains it.
+to parse_statements(tokens, pos, depth, body)
+    set pos to skip_newlines(tokens, pos)
+    while token_kind(tokens, pos) is not "eof"
+        set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+        if parse_statements_r[0] is not nothing then
+            set body to push(body, parse_statements_r[0])
+        end
+        set pos to skip_newlines(tokens, parse_statements_r[1])
+    end
+    give back [body, pos]
+end
+'''
+assert old in s
+s=s.replace(old,new)
+old2='''// The `{ statement } end` tail every block form shares: every statement up to the
+// token that ends the block, with the newlines between them skipped. Built by
+// tail recursion, with the body it is building a parameter.
+to parse_block_body(tokens, pos, depth, stops)
+    give back parse_block_statements(tokens, pos, depth, stops, [])
+end
+
+to parse_block_statements(tokens, pos, depth, stops, body)
+    set parse_block_statements_p to skip_newlines(tokens, pos)
+    set parse_block_statements_out to nothing
+    if token_kind(tokens, parse_block_statements_p) is "eof" then
+        set parse_block_statements_out to [body, parse_block_statements_p]
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        if contains(stops, token_kind(tokens, parse_block_statements_p)) then
+            set parse_block_statements_out to [body, parse_block_statements_p]
+        end
+    end
+    if type_of(parse_block_statements_out) is "nothing" then
+        set parse_block_statements_r to parse_statement(tokens, parse_block_statements_p, depth, token_line(tokens, parse_block_statements_p))
+        set parse_block_statements_next to body
+        if parse_block_statements_r[0] is not nothing then
+            set parse_block_statements_next to push(body, parse_block_statements_r[0])
+        end
+        set parse_block_statements_out to parse_block_statements(tokens, parse_block_statements_r[1], depth, stops, parse_block_statements_next)
+    end
+    give back parse_block_statements_out
+end
+'''
+new2='''// The `{ statement } end` tail every block form shares: every statement up to the
+// token that ends the block, with the newlines between them skipped. A loop, for
+// the same reason as `parse_statements`: the body can hold more statements than
+// the compiler's call-depth limit. `done` is a parameter alongside the position
+// and the body so a nested block's parse has its own loop state.
+to parse_block_body(tokens, pos, depth, stops)
+    give back parse_block_statements(tokens, pos, depth, stops, [], no)
+end
+
+to parse_block_statements(tokens, pos, depth, stops, body, done)
+    set pos to skip_newlines(tokens, pos)
+    while done is no
+        if token_kind(tokens, pos) is "eof" then
+            set done to yes
+        else
+            if contains(stops, token_kind(tokens, pos)) then
+                set done to yes
+            else
+                set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+                if parse_block_statements_r[0] is not nothing then
+                    set body to push(body, parse_block_statements_r[0])
+                end
+                set pos to skip_newlines(tokens, parse_block_statements_r[1])
+            end
+        end
+    end
+    give back [body, pos]
+end
+'''
+assert old2 in s
+s=s.replace(old2,new2)
+p.write_text(s)
+print("patched")
+PY
+sed -n '850,880p' bootstrap/compiler.rb && sed -n '1300,1340p' bootstrap/compiler.rb
+patched
+    give back parse_program_body[0]
+end
+
+// The statement list of a program or of a block body, built by a loop rather
+// than a call per statement: the compiler runs under a call-depth limit, and a
+// generated program can hold more statements than that limit. The position and
+// the list are parameters so a nested block's parse cannot overwrite the loop
+// state of the block that contains it.
+to parse_statements(tokens, pos, depth, body)
+    set pos to skip_newlines(tokens, pos)
+    while token_kind(tokens, pos) is not "eof"
+        set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+        if parse_statements_r[0] is not nothing then
+            set body to push(body, parse_statements_r[0])
+        end
+        set pos to skip_newlines(tokens, parse_statements_r[1])
+    end
+    give back [body, pos]
+end
+
+// The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
+// keyword so that no branch nests inside another. `line` is a parameter because
+// the line is needed after the branch's own parse has run.
+to parse_statement(tokens, pos, depth, line)
+    set parse_statement_stmt to nothing
+    set parse_statement_pos to pos
+
+    if token_kind(tokens, pos) is "say" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "say", l: line, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+// and the body so a nested block's parse has its own loop state.
+to parse_block_body(tokens, pos, depth, stops)
+    give back parse_block_statements(tokens, pos, depth, stops, [], no)
+end
+
+to parse_block_statements(tokens, pos, depth, stops, body, done)
+    set pos to skip_newlines(tokens, pos)
+    while done is no
+        if token_kind(tokens, pos) is "eof" then
+            set done to yes
+        else
+            if contains(stops, token_kind(tokens, pos)) then
+                set done to yes
+            else
+                set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+                if parse_block_statements_r[0] is not nothing then
+                    set body to push(body, parse_block_statements_r[0])
+                end
+                set pos to skip_newlines(tokens, parse_block_statements_r[1])
+            end
+        end
+    end
+    give back [body, pos]
+end
+
+// `if <expr> then ... else ... end`.
+to parse_if(tokens, pos, depth, line)
+    set parse_if_cond to parse_expression(tokens, pos + 1, 0, 0)
+    give back parse_if_then(tokens, parse_if_cond[1], depth, line, parse_if_cond[0])
+end
+
+to parse_if_then(tokens, pos, depth, line, cond)
+    set parse_if_then_p to expect_kind(tokens, skip_newlines(tokens, pos), "then")
+    set parse_if_then_body to parse_block_body(tokens, parse_if_then_p, check_depth(line, depth + 1, "blocks"), ["end", "else"])
+    set parse_if_then_out to nothing
+    if token_kind(tokens, parse_if_then_body[1]) is "else" then
+        set parse_if_then_out to parse_if_else_branch(tokens, parse_if_then_body[1] + 1, depth + 1, line, cond, parse_if_then_body[0])
+    end
+    if type_of(parse_if_then_out) is "nothing" then
+        set parse_if_then_q to expect_kind(tokens, parse_if_then_body[1], "end")
+        set parse_if_then_out to [{s: "if", l: line, c: cond, t: parse_if_then_body[0], e: []}, parse_if_then_q]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && time cargo test --test bootstrap_selfhost_test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 4.80s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 32 filtered out; finished in 39.60s
+
+
+real	0m44.427s
+user	0m46.850s
+sys	0m0.793s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat >> tests/bootstrap_selfhost_test.rs <<'EOF'
+
+/// A generated program can be empty; the statement loop must stop at `eof`
+/// without needing a statement to stop on.
+#[test]
+fn edge_an_empty_program_compiles_to_a_runnable_file() {
+    let run = stage2("edge_empty_program", "");
+    assert!(
+        run.succeeded,
+        "stage 2 refused an empty program:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for an empty program"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for an empty program is not a bytecode file"
+    );
+
+    let path = scratch("edge_empty_program.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the empty program:\n{}",
+        ran.stderr
+    );
+    assert_eq!(
+        ran.stdout, "",
+        "an empty program printed something:\n{}",
+        ran.stdout
+    );
+}
+
+/// Exactly as many statements as the compiler VM's call-depth limit. The parser
+/// may use frames for nesting, but not one per statement.
+#[test]
+fn edge_a_flat_program_at_the_call_depth_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_at_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements, one per call-depth \
+         limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} flat statements"
+    );
+}
+
+/// The last statement is inside a nested block, and the block body is itself
+/// longer than the call-depth limit. This is the block-body loop, not the
+/// program loop, so both have to be independent of statement count.
+#[test]
+fn edge_last_statement_inside_a_nested_block_compiles() {
+    let count = 1_100usize;
+    let mut source = String::from("if yes then\n");
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("end\n");
+
+    let run = stage2("edge_nested_last_statement", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile a nested block holding {count} statements:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for a nested block holding {count} statements"
+    );
+
+    let path = scratch("edge_nested_last_statement.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the nested-block program:\n{}",
+        ran.stderr
+    );
+    assert_eq!(
+        ran.stdout.lines().count(),
+        count,
+        "the nested-block program printed the wrong number of lines"
+    );
+}
+
+/// The iterative block loop still stops at a closing token, so a block with no
+/// `end` is refused rather than read to the end of the file as if it were a
+/// program.
+#[test]
+fn edge_an_unclosed_nested_block_is_refused() {
+    let run = stage2("edge_unclosed_nested_block", "if yes then\nsay 1\n");
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a block with no `end`"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused block",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the block without saying so:\n{}",
+        run.stderr
+    );
+}
+EOF
+cargo test --test bootstrap_selfhost_test edge_an_empty_program_compiles_to_a_runnable_file 2>&1 | tail -20
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 4.88s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_an_empty_program_compiles_to_a_runnable_file ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 0.03s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_selfhost_test edge_an_unclosed_nested_block_is_refused 2>&1 | tail -12
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.09s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_an_unclosed_nested_block_is_refused ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 0.08s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_selfhost_test edge_a_flat_program_at_the_call_depth_limit_compiles 2>&1 | tail -12
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_a_flat_program_at_the_call_depth_limit_compiles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 35.93s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_selfhost_test edge_last_statement_inside_a_nested_block_compiles 2>&1 | tail -12
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_last_statement_inside_a_nested_block_compiles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 51.93s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check 2>&1 | head -50; echo "FMT_EXIT=${PIPESTATUS[0]}"
+Diff in /home/runner/work/rbops/rbops/redblue/tests/bootstrap_selfhost_test.rs:2714:
+ #[test]
+ fn edge_an_unclosed_nested_block_is_refused() {
+     let run = stage2("edge_unclosed_nested_block", "if yes then\nsay 1\n");
+-    assert!(
+-        !run.succeeded,
+-        "stage 2 accepted a block with no `end`"
+-    );
++    assert!(!run.succeeded, "stage 2 accepted a block with no `end`");
+     assert!(
+         run.bytes.is_empty(),
+         "stage 2 wrote a {} byte .rbc for a refused block",
+FMT_EXIT=1
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo fmt --all -- --check && echo FMT_OK
+FMT_OK
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m    Checking[0m regex-automata v0.4.18
+[1m[92m    Checking[0m rustls-pemfile v1.0.4
+[1m[92m    Checking[0m digest v0.10.7
+[1m[92m    Checking[0m url v2.5.8
+[1m[92m    Checking[0m nix v0.31.3
+[1m[92m    Checking[0m getrandom v0.4.3
+[1m[92m    Checking[0m num-integer v0.1.47
+[1m[92m    Checking[0m num-complex v0.4.6
+[1m[92m    Checking[0m utf8parse v0.2.2
+[1m[92m    Checking[0m sync_wrapper v0.1.2
+[1m[92m    Checking[0m mime v0.3.17
+[1m[92m    Checking[0m unicode-segmentation v1.13.3
+[1m[92m    Checking[0m home v0.5.12
+[1m[92m    Checking[0m ipnet v2.12.2
+[1m[92m    Checking[0m unicode-width v0.2.2
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Checking[0m hyper-tls v0.5.0
+[1m[92m    Checking[0m cpufeatures v0.2.17
+[1m[92m    Checking[0m iana-time-zone v0.1.65
+[1m[92m    Checking[0m reqwest v0.11.27
+[1m[92m    Checking[0m sha2 v0.10.9
+[1m[92m    Checking[0m chrono v0.4.45
+[1m[92m    Checking[0m rustyline v18.0.1
+[1m[92m    Checking[0m regex v1.13.1
+[1m[92m    Checking[0m ndarray v0.15.6
+[1m[92m    Checking[0m uuid v1.29.0
+[1m[92m    Checking[0m hex v0.4.3
+[1m[92m    Checking[0m zmij v1.0.23
+[1m[92m    Checking[0m serde_json v1.0.151
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 14.58s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -20
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test repl::tests::introspection::edge_a_deeply_nested_question_is_refused_rather_than_overflowing ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 724 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.15s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_selfhost_test 2>&1 | tail -40
+test edge_engineered_collision_resolves_each_name_to_its_own_index ... ok
+test edge_intern_hash_spreads_many_names_across_buckets ... ok
+test edge_intern_refuses_a_name_that_is_not_a_byte_list ... ok
+test edge_interning_the_same_name_1000_times_grows_the_table_once ... ok
+test edge_for_range_pushes_only_the_bounds_it_was_given ... ok
+test edge_malformed_source_is_reported_rather_than_compiled ... ok
+test edge_name_heavy_fixture_is_byte_identical_in_both_stages ... ok
+test edge_nothing_heads_an_expression_on_both_engines ... ok
+test edge_source_shapes_are_byte_identical ... ok
+test edge_stage3_is_byte_identical_on_a_sample_of_every_family ... ok
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs has been running for over 60 seconds
+test edge_a_flat_program_at_the_call_depth_limit_compiles has been running for over 60 seconds
+test edge_a_flat_program_at_the_call_depth_limit_compiles ... ok
+test edge_stage3_is_byte_identical_on_the_awkward_shapes ... ok
+test edge_last_statement_inside_a_nested_block_compiles has been running for over 60 seconds
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs ... ok
+test edge_stage3_reports_a_failure_rather_than_writing_a_file ... ok
+test edge_the_bytecode_vm_hands_arguments_to_the_program_it_runs ... ok
+test edge_the_bytecode_vm_reports_a_bad_invocation_as_a_failure ... ok
+test edge_the_self_compilation_still_obeys_the_step_budget ... ok
+test edge_stage3_refuses_every_malformed_corpus_program ... ok
+test edge_the_two_engines_run_a_branching_program_the_same ... ok
+test edge_this_heads_an_expression_on_both_engines ... ok
+test edge_this_is_a_worded_operand_on_both_compilers ... ok
+test edge_stage3_is_byte_identical_on_every_corpus_program has been running for over 60 seconds
+test edge_last_statement_inside_a_nested_block_compiles ... ok
+test edge_the_self_hosted_compiler_compiles_itself_byte_identically has been running for over 60 seconds
+test edge_stage3_is_byte_identical_on_every_corpus_program ... ok
+test edge_three_consecutive_self_compilations_are_byte_identical has been running for over 60 seconds
+test stage2_is_byte_identical_for_each_statement_kind ... ok
+test stage2_is_byte_identical_for_an_else_if_chain has been running for over 60 seconds
+test stage2_is_byte_identical_for_an_else_if_chain ... ok
+test stage2_is_byte_identical_on_the_examples_and_the_modules ... ok
+test stage2_is_byte_identical_on_its_corpus_families has been running for over 60 seconds
+test stage2_is_byte_identical_on_its_corpus_families ... ok
+test edge_three_consecutive_self_compilations_are_byte_identical ... ok
+test edge_the_self_hosted_compiler_compiles_itself_byte_identically ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 364.48s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_ship_test 2>&1 | tail -25
+test edge_a_frontend_refusal_keeps_its_kind_and_position ... ok
+test edge_a_missing_empty_or_silent_compiler_is_refused_rather_than_shipped ... ok
+test edge_bare_rb_bootstrap_is_the_command_and_not_a_file_to_run ... ok
+test edge_the_release_command_exits_non_zero_on_what_it_cannot_ship ... ok
+test edge_a_rollback_that_is_not_the_fixed_point_writes_nothing has been running for over 60 seconds
+test edge_a_stage_two_that_is_not_the_fixed_point_is_refused_and_ships_nothing has been running for over 60 seconds
+test edge_concurrent_stage_two_runs_keep_their_own_paths has been running for over 60 seconds
+test edge_the_release_is_built_by_the_self_hosted_compiler has been running for over 60 seconds
+test edge_a_rollback_that_is_not_the_fixed_point_writes_nothing ... ok
+test edge_the_release_workflow_runs_the_ladder_and_ships_its_compiler ... ok
+test edge_the_release_workflow_uploads_the_compiler_once ... ok
+test edge_a_stage_two_that_is_not_the_fixed_point_is_refused_and_ships_nothing ... ok
+test edge_the_release_is_built_by_the_self_hosted_compiler ... ok
+test edge_the_rollback_path_ships_the_same_file_as_the_fixed_point ... ok
+test edge_concurrent_stage_two_runs_keep_their_own_paths ... ok
+test edge_the_shipped_compiler_agrees_with_the_frontend_on_a_corpus_family ... ok
+test edge_the_shipped_compiler_agrees_with_the_frontend_on_an_empty_program ... ok
+test edge_the_shipped_compiler_agrees_with_the_frontend_on_non_ascii_source ... ok
+test the_release_command_leaves_a_file_that_compiles_a_program has been running for over 60 seconds
+test the_release_command_rolls_back_to_the_same_file has been running for over 60 seconds
+test the_release_command_rolls_back_to_the_same_file ... ok
+test the_release_command_leaves_a_file_that_compiles_a_program ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 348.68s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls phases/phase-129 2>/dev/null; git status --short; git diff --stat
+M bootstrap/compiler.rb
+ M tests/bootstrap_selfhost_test.rs
+ bootstrap/compiler.rb            |  67 ++++++++--------
+ tests/bootstrap_selfhost_test.rs | 167 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 199 insertions(+), 35 deletions(-)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && mkdir -p phases/phase-129 && cat > phases/phase-129/REPORT.md <<'EOF'
+# Phase 129 — Make the self-hosted compiler parse a flat program of 1,000+ statements
+
+## Reproduction (before the change)
+
+```bash
+python3 -c "print('say 1\n'*1100, end='')" > target/tmp/many129.rb
+./target/debug/rb run bootstrap/compiler.rb target/tmp/many129.rb target/tmp/many129.rbc
+```
+
+Exact wrong output, after 1m31s:
+
+```
+Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kind'
+  --> bootstrap/compiler.rb:777:5
+```
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| bootstrap/compiler.rb | +34 −33 | `parse_statements` loops over statements instead of tail-recursing once per statement; the position and body stay parameters so a nested parse cannot overwrite the containing block's loop state. |
+| bootstrap/compiler.rb | +33 −34 | `parse_block_statements` loops for the same reason, with `done` added as a per-frame parameter so the block loop is independent of statement count. |
+| tests/bootstrap_selfhost_test.rs | +167 | Pins flat programs above/boundary/the call-depth limit, an empty program, and a nested block whose body is above the limit. |
+
+`MAX_CALL_DEPTH` and `REDBLUE_MAX_CALL_DEPTH` are unchanged. No call-depth limit
+was raised or removed; the recursion is gone.
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs | boundary / resource_limit: 1,100 flat `say 1` statements compile and `rb vm` prints 1,100 lines |
+| edge_a_flat_program_at_the_call_depth_limit_compiles | boundary: exactly `redblue::MAX_CALL_DEPTH` statements |
+| edge_last_statement_inside_a_nested_block_compiles | nesting_recursion: 1,100 statements inside `if yes then ... end` |
+| edge_an_empty_program_compiles_to_a_runnable_file | empty: zero statements terminates at `eof` and runs |
+| edge_an_unclosed_nested_block_is_refused | malformed_input / failure: missing `end` is refused and writes no file |
+
+## Required matrix
+
+| Row | Status |
+|---|---|
+| empty | covered (`edge_an_empty_program_compiles_to_a_runnable_file`) |
+| singleton | covered by the existing one-statement compiler tests; this change is about the loop, and the flat limit tests include one statement before the limit |
+| boundary | covered (at and above `MAX_CALL_DEPTH`) |
+| out_of_bounds | N/A: no indexing/arithmetic surface changed |
+| type_mismatch | N/A: no type surface changed |
+| numeric_boundary | N/A: no numeric surface changed |
+| unicode | N/A: lexer/text handling untouched; existing byte-identity corpus covers source text |
+| nesting_recursion | covered (`edge_last_statement_inside_a_nested_block_compiles`) |
+| duplicate_missing_keys | N/A: records/keys untouched |
+| malformed_input | covered (`edge_an_unclosed_nested_block_is_refused`) |
+| resource_limit | covered (statement count past `MAX_CALL_DEPTH`) |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 724 passed, 0 failed |
+| cargo test --test bootstrap_selfhost_test | 37 passed, 0 failed (includes stage1 == stage2 self-compilation) |
+| cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-129 | pass |
+
+The full 67-binary `cargo test --all-targets` was not re-run locally because the
+dispatcher runs the full `verify.sh` gate immediately after this phase stops.
+
+## Invariants touched
+
+- None. `MAX_CALL_DEPTH`, `REDBLUE_MAX_CALL_DEPTH`, the language surface and the
+  emitted bytecode are unchanged; existing byte-for-byte self-compilation tests
+  still pass.
+
+## Known gaps / follow-ups
+
+- None.
+EOF
+RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-129" 2>&1 | tail -60
+[1m== manifest[0m
+  [32mPASS[0m phase phase-129 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/redblue/phases/phase-129/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +275 -35 (min +5)
+  [32mPASS[0m implementation touched bootstrap/ (must_touch: bootstrap/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [31mFAIL[0m no test asserts a failure is produced — mandatory (Rust: is_err()/should_panic; Redblue: try ... catch error)
+          A suite of entirely passing tests does NOT satisfy this.
+          The check wants a test whose SUBJECT is a failure - a bad input
+          producing a clean error rather than a panic or a wrong value.
+          Rust:    let r = run_source(bad); assert!(r.is_err());
+          or:      #[should_panic] fn edge_...() { /* ... */ }
+          Redblue: try ... catch error ... end, asserting it was caught.
+  [32mPASS[0m test quota met: 5 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 5
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+
+[31m╔══════════════════════════════════════╗[0m
+[31m║ PREFLIGHT FAIL   — phase-129           ║[0m
+[31m║ 1 diff-based check(s) failed         ║[0m
+[31m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'PY'
+from pathlib import Path
+p=Path('tests/bootstrap_selfhost_test.rs')
+s=p.read_text()
+old='''fn edge_an_unclosed_nested_block_is_refused() {
+    let run = stage2("edge_unclosed_nested_block", "if yes then\\nsay 1\\n");
+    assert!(!run.succeeded, "stage 2 accepted a block with no `end`");
+'''
+new='''fn edge_an_unclosed_nested_block_is_refused() {
+    let source = "if yes then\\nsay 1\\n";
+    let frontend = redblue::compile_source(source);
+    assert!(
+        frontend.is_err(),
+        "stage 1 accepted a block with no `end`, so the refusal below is not shared"
+    );
+
+    let run = stage2("edge_unclosed_nested_block", source);
+    assert!(!run.succeeded, "stage 2 accepted a block with no `end`");
+'''
+assert old in s
+s=s.replace(old,new)
+p.write_text(s)
+print('patched')
+PY
+cargo fmt --all && cargo test --test bootstrap_selfhost_test edge_an_unclosed_nested_block_is_refused 2>&1 | tail -12
+patched
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 4.77s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/1340f012121d3b8d/out/bootstrap_selfhost_test-1340f012121d3b8d)
+
+running 1 test
+test edge_an_unclosed_nested_block_is_refused ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 36 filtered out; finished in 0.05s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings 2>&1 | tail -5 && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-129" 2>&1 | tail -45
+[1m[92m   Compiling[0m redblue v0.2.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 5.97s
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-129 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/redblue/phases/phase-129/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +282 -35 (min +5)
+  [32mPASS[0m implementation touched bootstrap/ (must_touch: bootstrap/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 1
+  [32mPASS[0m test quota met: 5 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 5
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-129           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test bootstrap_selfhost_test 2>&1 | tail -8
+test stage2_is_byte_identical_on_the_examples_and_the_modules ... ok
+test stage2_is_byte_identical_on_its_corpus_families has been running for over 60 seconds
+test stage2_is_byte_identical_on_its_corpus_families ... ok
+test edge_three_consecutive_self_compilations_are_byte_identical ... ok
+test edge_the_self_hosted_compiler_compiles_itself_byte_identically ... ok
+
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 370.74s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status --short && git diff --stat
+M bootstrap/compiler.rb
+ M tests/bootstrap_selfhost_test.rs
+?? phases/phase-129/
+ bootstrap/compiler.rb            |  67 +++++++--------
+ tests/bootstrap_selfhost_test.rs | 174 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 206 insertions(+), 35 deletions(-)
+[0m
+DONE
