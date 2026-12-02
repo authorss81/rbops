@@ -500,7 +500,8 @@ $msg"
       kill -0 "$ag_pid" 2>/dev/null || break
       sleep 0.1
     done
-    local last_activity last_bytes last_tree cur_bytes cur_tree now_ts idle_for
+    local last_activity last_bytes last_tree cur_bytes cur_tree now_ts idle_for eff_idle
+    local first_byte_idle="${RBOPS_FIRST_BYTE_IDLE:-600}"
     last_activity="$(date +%s)"
     last_bytes="$(wc -c < "$logfile" 2>/dev/null || echo 0)"
     last_tree="$tree_before"
@@ -516,10 +517,14 @@ $msg"
         last_tree="$cur_tree"
         last_activity="$now_ts"
       elif [ "$idle_cap" -gt 0 ] 2>/dev/null; then
+        eff_idle="$idle_cap"
+        if [ "$cur_bytes" -eq "$pre" ] && [ "$cur_tree" = "$tree_before" ] && [ "$first_byte_idle" -gt 0 ] 2>/dev/null && [ "$first_byte_idle" -lt "$eff_idle" ]; then
+          eff_idle="$first_byte_idle"
+        fi
         idle_for=$(( now_ts - last_activity ))
-        if [ "$idle_for" -ge "$idle_cap" ]; then
+        if [ "$idle_for" -ge "$eff_idle" ]; then
           stalled=1
-          log "model $m stalled (0 bytes output and no tree changes for ${idle_for}s >= ${idle_cap}s) — terminating"
+          log "model $m stalled (0 bytes output and no tree changes for ${idle_for}s >= ${eff_idle}s) — terminating"
           kill -TERM "$ag_pid" 2>/dev/null || true
           sleep 2
           kill -KILL "$ag_pid" 2>/dev/null || true
@@ -552,11 +557,14 @@ $msg"
     [ "$tree_before" = "$tree_after" ] && wrote_something=0
     #
     # The tree only judges a model that RAN. A model that never got to try -
-    # a rate limit, a revoked free tier, a dead model id - also leaves the tree
-    # untouched, and calling that "no work" would turn a dead chain into a
-    # blocked phase instead of a deferred one. So the rule needs the model to
-    # have run AND said plenty: exit 0 with real output.
-    if [ "$role" = "build" ] && [ "$wrote_something" -eq 0 ] \
+    # a rate limit, a revoked free tier, a dead model id, or an API stream
+    # that hung before emitting anything (`stalled=1` with `growth < 200`) -
+    # also leaves the tree untouched; calling that "no work" turns a hung
+    # API endpoint into a blocked phase after two models instead of trying
+    # the remaining models in the chain or deferring cleanly.
+    if [ "$stalled" -eq 1 ] && [ "$wrote_something" -eq 0 ] && [ "$growth" -lt 200 ]; then
+      log "model $m stalled before producing any output (${growth} bytes) — treating as unusable model"
+    elif [ "$role" = "build" ] && [ "$wrote_something" -eq 0 ] \
        && [ "$code" -eq 0 ] && [ "$growth" -ge "${RBOPS_MIN_OUTPUT:-500}" ]; then
       no_work=1
       log "model $m ran and changed nothing - the tree is exactly as it found it - so it did NO WORK"
