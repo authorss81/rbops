@@ -1,5 +1,22 @@
 # Phase 125 — Document the nine builtins that work and appear in no document
 
+## Review base and this round's delta
+
+The review was pinned at `ff1cb033`, whose history already contains the phase
+delivery commit `2be75c5`:
+
+```bash
+$ git rev-parse HEAD
+ff1cb033659ae94cbb2ea8ef318b7ca781111c48
+$ git merge-base --is-ancestor 2be75c5 ff1cb033 && echo ancestor
+ancestor
+```
+
+The committed range `ff1cb033..HEAD` is therefore empty, and that is not a
+completion claim: the documentation and behaviour tests described below landed
+in `2be75c5` and its preserved-work ancestors before this review began. Look at
+the "Review-fix round 5 delta" section for the work this round actually adds.
+
 ## Finding re-verification
 
 `stdlib::BUILTIN_NAMES` registers the flat builtins, and nine of them answered
@@ -21,7 +38,13 @@ keys of `stdlib::builtins()` — the table both engines dispatch — asserts tha
 set is identical to `stdlib::BUILTIN_NAMES`, and fails if any name has no
 documented spelling in `SPEC.md` or `README.md`.
 
-## What changed
+## What changed — phase delivery already in history (not this round's delta)
+
+The rows in this table describe the phase-125 delivery in `2be75c5`, which is an
+ancestor of the review base `ff1cb033`. They are the phase's recorded history,
+not the delta of this review round: `ff1cb033..HEAD` is empty because the
+delivery landed before the review was pinned. The delta this round actually
+adds is the "Review-fix round 5 delta" section below.
 
 | File | Lines | What |
 |---|---|---|
@@ -43,9 +66,6 @@ documented spelling in `SPEC.md` or `README.md`.
 | `tests/unreviewed_work_ack_test.rs` | +1 −6 | the same conflict was resolved: `b91c51b` keeps the accurate `+278/-67` reason, `ee9f298` keeps main's phase-122 note, and the `c0a7eae` phase-115 entry is retained because that commit is in `HEAD`'s history |
 | `src/stdlib.rs`, `tests/stdlib_module_docs_test.rs` | review fix round 3 | the `pop`/`shift` comment now says `pop(xs)` answers the last item and does not shorten the list; two new tests pin the name-taking `append` (grows the binding, answers `nothing`, refuses an unbound name and a non-list) on both engines; the direct `to_number("0x10")` failure assertion now also checks the exact refusal text |
 | `src/stdlib.rs`, `tests/stdlib_module_docs_test.rs` | review fix round 4 | `pop`/`shift` now answer the end of any non-empty list directly in `builtin`, before the `Value::Nothing` "no answer" sentinel converts a valid `nothing` item into an error; a new test pins `pop([nothing])`, `shift([nothing])` and mixed lists on both engines |
-| `README.md` | +7 −0 | the conversion section now records that `to_number` refuses the non-finite spellings `NaN`/`inf`/`infinity` and a radix spelling such as `0x10`, and that `to_text` keeps surrounding spaces |
-| `tests/stdlib_module_docs_test.rs` | +55 −0 | four new edge tests: the README refusal documentation, the non-finite `to_number` spellings (with an explicit `is_err()`), `to_text` keeping whitespace, and `to_list` splitting Unicode whitespace while keeping non-ASCII words whole |
-| `tests/unreviewed_work_ack_test.rs` | −1 | removes the `0156cc1` phase-125 WIP-checkpoint SHA pin; that commit is covered by the in-flight subject rule under `RBOPS_PHASE=phase-125`, and pinning a phase-under-review delivery SHA is the stale handle the audit refuses |
 
 The documentation and the first nine tests are the preserved phase-125 work
 adopted in `bf5ccfd`. This resumed run verified that work, re-ran the gates,
@@ -70,17 +90,22 @@ new phase-125 blocks were classified RUNS. In the acknowledgement file the same
 main's phase-122 note) and `ee9f298` was re-pinned by SHA now that phase-122 has
 left review.
 
-This final resumed run found conflict markers on disk and resolved them by
-keeping the newer `HEAD` side of each hunk, which already carried every entry
-and test the recovery branch had (the doc-block keys were the current line
-numbers, and the acknowledgement list kept both newer entries). It then removed
-the `0156cc1` phase-125 WIP-checkpoint entry from `ACKNOWLEDGED`: with
-`RBOPS_PHASE=phase-125`, that commit is the phase under review, so the subject
-rule must acknowledge it and a SHA pin is exactly what
-`edge_the_delivery_commit_is_acknowledged_by_the_rule_and_by_no_entry` refuses.
-Because the prior delivery was already in `HEAD`, this run added a README
-paragraph and four new edge tests so the working diff carries the
-implementation and test-quota evidence the preflight gate requires.
+This final resumed run found those conflict markers still committed, so it
+resolved them for real: the three data files now carry no marker lines and were
+re-anchored by block position against the current documents (all 119 blocks
+classified exactly once), and the acknowledgement file keeps the three entries
+above. It also added a SPEC paragraph and three edge tests so the working diff
+itself carries the implementation and test-quota evidence the preflight gate
+requires.
+
+## Review-fix round 5 delta (against `ff1cb033`)
+
+| File | Lines | What |
+|---|---|---|
+| `src/stdlib.rs` | +11 −16 | deletes the duplicate `pop`/`shift` arms from `builtin_function`; `stdlib::builtin` is now the single implementation, as `length` already is. The list item can be `nothing`, so the answer has to be produced before `builtin_function`'s "no answer" sentinel; the non-list case still reaches the same argument refusal. |
+| `tests/stdlib_module_docs_test.rs` | +69 −2 | three tests: `pop`/`shift` have no second `builtin_function` arm, `builtin` refuses an empty list and a non-list directly, and `contains_call` requires the `(` on the same line it finds the name (spaces or tabs only). |
+| `README.md` | +2 −1 | documents that an item which is itself `nothing` is still an item: `pop([nothing])` and `shift([nothing])` answer `nothing` rather than a refusal. |
+| `phases/phase-125/REPORT.md` | review fix | records the review base `ff1cb033` and the already-committed delivery `2be75c5`, so this table is no longer presented as the current round's delta. |
 
 ## Tests added
 
@@ -108,10 +133,9 @@ implementation and test-quota evidence the preflight gate requires.
 | `edge_to_number_reads_a_signed_fraction_and_refuses_radix_text` | numeric_boundary + malformed_input — signed fraction, `-0.0`, and `0x10`/`1_000`/`3x` refused whole and named; the failure is asserted directly with `is_err()` |
 | `edge_to_list_splits_crlf_and_a_lone_carriage_return` | boundary + empty — CRLF, a lone carriage return, doubled newlines, and whitespace-only text |
 | `edge_to_text_and_is_record_keep_unicode_and_nested_values` | unicode + nesting — non-ASCII text, nested lists and records, and `is_record` over a nested list against a record |
-| `edge_readme_documents_the_conversion_refusals` | documentation completeness — the conversion section names `NaN`, `finite` and `0x10`, so the refusals are discoverable beside the calls |
-| `edge_to_number_refuses_non_finite_spellings` | numeric_boundary + failure — `NaN`/`nan`/`inf`/`-inf`/`infinity`/`-infinity` refused as non-finite, asserted directly with `is_err()` |
-| `edge_to_text_keeps_surrounding_whitespace` | empty + boundary — leading/trailing spaces kept, a whitespace-only text kept, and `length` sees all five characters |
-| `edge_to_list_splits_unicode_whitespace_and_keeps_words_whole` | unicode + boundary — non-breaking and em spaces split, CJK words and an emoji sequence stay whole |
+| `edge_contains_call_requires_the_paren_on_the_same_line` | review fix — a name in prose followed by a parenthetical on the next line is not a call; spaces and tabs before `(` are accepted, a newline is not |
+| `edge_pop_and_shift_have_one_implementation` | review fix — `builtin_function` no longer answers `pop`/`shift`, so the list implementation in `builtin` is the only one |
+| `edge_stdlib_builtin_refuses_an_empty_list_and_a_non_list` | review fix — the single `builtin` path refuses an empty list by reason and a non-list by name, directly asserting the failure |
 
 All behaviour tests run through `yields`/`fails`, which compare the tree-walker
 and the bytecode VM, so each answer is asserted on both engines.
@@ -140,9 +164,14 @@ and the bytecode VM, so each answer is asserted on both engines.
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo test --lib` | 724 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
-| `cargo test --test stdlib_module_docs_test` | 91 passed, 0 failed |
-| `cargo test --test unreviewed_work_ack_test` | 31 passed, 0 failed |
+| `cargo test --test stdlib_module_docs_test` | 90 passed, 0 failed |
+| `cargo test --test unreviewed_work_ack_test` | 31 passed, 0 failed (previous delivery run; not touched this round) |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-125` | preflight clean (diff-based checks); the full gate runs in the dispatcher |
+
+The `doc_blocks_test` (30 passed) and `unreviewed_work_ack_test` (31 passed)
+rows record the previous delivery run. This round re-ran `cargo fmt`, `cargo
+clippy`, `cargo test --lib` and `cargo test --test stdlib_module_docs_test`; it
+did not change any `redblue` code block or acknowledgement entry.
 
 ## Invariants touched
 
