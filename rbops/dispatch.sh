@@ -1066,14 +1066,21 @@ TPL
       # success), a warning not to trust it, and no substitute — which is how
       # phase-082 spent three attempts and ~4.5 hours rediscovering that the gate
       # wanted an edge_* test.
-      if [ -s "$LOG_DIR/$phase.gateout" ] && grep -q '^ *FAIL' "$LOG_DIR/$phase.gateout" 2>/dev/null; then
-        printf '\n### WHAT THE GATE ACTUALLY SAID — this is the real failure\n\n'
-        printf 'The lines below are the gate output from the attempt you are resuming.\n'
-        printf 'They are the authoritative failure reason. Fix what they name. Do not\n'
-        printf 're-derive it, and do not assume the previous REPORT.md describes the\n'
-        printf 'problem — it did not.\n\n```\n'
-        grep -E '^ *(FAIL|WARN)' "$LOG_DIR/$phase.gateout" | head -25 | sed 's/^/  /'
-        printf '```\n'
+      if [ -s "$LOG_DIR/$phase.gateout" ]; then
+        local clean_gate
+        clean_gate="$(sed 's/\x1b\[[0-9;]*m//g' "$LOG_DIR/$phase.gateout" 2>/dev/null \
+          | grep -vE '^(<<<<<<<|=======|>>>>>>>)' || true)"
+        if printf '%s\n' "$clean_gate" | grep -qE '^ *(FAIL|VERIFY FAIL)'; then
+          printf '\n### WHAT THE GATE ACTUALLY SAID — this is the real failure\n\n'
+          printf 'The lines below are the gate output from the attempt you are resuming.\n'
+          printf 'They are the authoritative failure reason. Fix what they name. Do not\n'
+          printf 're-derive it, and do not assume the previous REPORT.md describes the\n'
+          printf 'problem — it did not.\n\n```\n'
+          printf '%s\n' "$clean_gate" \
+            | grep -E '^ *(FAIL|WARN)|^test .* FAILED$|panicked at|assertion|left:|right:|remedy:|error(\[.*\])?:|VERIFY FAIL' \
+            | head -45 | sed 's/^/  /'
+          printf '```\n'
+        fi
       fi
       # A human-ordered retry carries a RETRY-NOTE.md. Phase-037 proved why it
       # must be IN the context rather than beside it: the note said the manifest
@@ -1686,7 +1693,12 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
     # --- re-gate after fixes. Mandatory. -----------------------------------
     normalize_tree
     log "re-running verify gate after review fixes"
-    if RBOPS_PROJECT_DIR="$PROJECT_DIR" RBOPS_PHASES="$PHASES" RBOPS_BASE_REF="$base" "$VERIFY" "$phase"; then
+    set -o pipefail
+    RBOPS_PROJECT_DIR="$PROJECT_DIR" RBOPS_PHASES="$PHASES" RBOPS_BASE_REF="$base" \
+      "$VERIFY" "$phase" 2>&1 | tee "$LOG_DIR/$phase.gateout"
+    local vrc=${PIPESTATUS[0]}
+    set +o pipefail
+    if [ "$vrc" -eq 0 ]; then
       gate_green=1
       log "gate still green after fixes"
     else

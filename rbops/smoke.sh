@@ -2916,6 +2916,34 @@ else
   no "the committed section of the request is empty"
 fi
 
+# =========================================================== 35. ANSI-colored gateout is extracted into retry context
+head_ "35. retry sees ANSI-colored gateout failures and failing test names"
+build_fixture >/dev/null; use_stubs
+forge_compliant_recovery
+cat > "$PIPE/phases/phase-001/REPORT.md" <<'EOR'
+# Phase 1
+## What changed
+- edit
+## Tests added
+- test
+## Gates
+- pass
+## Known gaps / follow-ups
+- none
+EOR
+mkdir -p "$PIPE/logs"
+printf '   \033[31mFAIL\033[0m cargo test\ntest smoke_specific_failing_case ... FAILED\nthread panicked at tests/foo.rs:42:5:\n   \033[31m║ VERIFY FAIL — phase-001 ║\033[0m\n' \
+  > "$PIPE/logs/phase-001.gateout"
+touch "$PIPE/phases/phase-001/.recovered"
+out="$(D run phase-001 2>&1)"
+if grep -q "WHAT THE GATE ACTUALLY SAID" "$PIPE/logs/phase-001.ctx" 2>/dev/null \
+   && grep -q "smoke_specific_failing_case" "$PIPE/logs/phase-001.ctx" 2>/dev/null \
+   && grep -q "tests/foo.rs:42:5" "$PIPE/logs/phase-001.ctx" 2>/dev/null; then
+  ok "ANSI-colored gateout failures and panic details reach the resumed agent"
+else
+  no "ANSI-colored gateout failures were dropped from retry context"
+fi
+
 # =========================================================== verdict
 printf '\n%s%s%s\n' "$DIM" "────────────────────────────────────────" "$OFF"
 if [ "$FAIL" -eq 0 ]; then
