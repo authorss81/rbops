@@ -1331,7 +1331,7 @@ cmd_review() {
   # fully-fixed, gate-green tree because no round 5 existed to confirm round
   # 4's fix. A verification-only round closes that gap without reopening the
   # loop — nothing after it can fix, so it can only approve or block.
-  local max_fix="${RBOPS_MAX_REVIEW_ROUNDS:-3}" verify_round
+  local max_fix="${RBOPS_MAX_REVIEW_ROUNDS:-3}" verify_round gate_green=1
   verify_round=$((max_fix + 1))
   while [ "$round" -lt "$verify_round" ]; do
     round=$((round+1))
@@ -1419,8 +1419,8 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
         --dir "$PROJECT_DIR" --agent reviewer --title "rbops-review-${phase}-${round}"
 
     local rc_round=$?
-    if [ "$rc_round" = "75" ]; then
-      log "review round $round: model chain unusable — deferring, no attempt consumed"
+    if [ "$rc_round" = "75" ] || [ "$rc_round" = "76" ]; then
+      log "review round $round: model chain unusable (exit $rc_round) — deferring, no attempt consumed"
       defer_phase "$phase" "model chain unusable in review round $round"
       local rc=$?
       stop_checkpoint_loop
@@ -1615,13 +1615,20 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
     } > "$fctx"
     run_agent "$IMPL_MODELS" "$LOG_DIR/$phase.fix.$round.log" "$fctx" \
         --dir "$PROJECT_DIR" --agent build --title "rbops-fix-${phase}-${round}"
-    if [ "$?" = "75" ]; then
+    local rc_fix=$?
+    if [ "$rc_fix" = "75" ]; then
       log "fix round $round: model chain unusable — deferring"
       rm -f "$cited" "$before" "$after"
       defer_phase "$phase" "model chain unusable in fix round $round"
       local rc=$?
       stop_checkpoint_loop
       return "$rc"
+    elif [ "$rc_fix" = "76" ]; then
+      log "fix round $round: models failed to attempt fixes (exit 76) — blocking phase"
+      rm -f "$cited" "$before" "$after"
+      touch "$(marker "$phase" .blocked)"
+      stop_checkpoint_loop
+      return 3
     fi
 
     while read -r f; do
@@ -1679,8 +1686,10 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
     normalize_tree
     log "re-running verify gate after review fixes"
     if RBOPS_PROJECT_DIR="$PROJECT_DIR" RBOPS_PHASES="$PHASES" RBOPS_BASE_REF="$base" "$VERIFY" "$phase"; then
+      gate_green=1
       log "gate still green after fixes"
     else
+      gate_green=0
       log "gate red after fixes — review loop continues"
     fi
   done
@@ -1690,6 +1699,23 @@ if grep -qE '\[(BLOCKER|CRITICAL)\]|\*\*?(BLOCKER|CRITICAL)\*\*?|(^|[^A-Za-z])(B
     log "$phase BLOCKED - blocking findings survive $round review round(s)"
     stop_checkpoint_loop
     return 3
+  fi
+
+  if [ "${gate_green:-1}" -ne 1 ]; then
+    log "$phase gate is STILL RED after review fixes — refusing to mark .done or ship to main"
+    rm -f "$(marker "$phase" .done)"
+    touch "$(marker "$phase" .failed)"
+    bump "$phase" .attempts
+    local ga; ga="$(read_n "$phase" .attempts)"
+    if [ "$ga" -ge "$MAX_ATTEMPTS" ]; then
+      touch "$(marker "$phase" .blocked)"
+      log "$phase BLOCKED — gate stayed red after review fixes (attempt $ga/$MAX_ATTEMPTS)"
+      stop_checkpoint_loop
+      return 3
+    fi
+    log "$phase GATE FAILED after review fixes (attempt $ga/$MAX_ATTEMPTS)"
+    stop_checkpoint_loop
+    return 1
   fi
 
   # `.done` is the ONLY completion signal cmd_select reads, so the moment it is

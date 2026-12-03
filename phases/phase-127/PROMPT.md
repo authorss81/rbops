@@ -59,7 +59,7 @@ Make `give back <expr>` and `return <expr>` unwind to the function's caller from
 - [ ] no statement after a `give back` or `return` in the same function body runs: a body of `give back 1` (or `return 1`) followed by `say "unreachable"` prints nothing on both engines
 - [ ] both `give back` and `return` inside `if`, `unless`, `for each`, `for ... from`, `while`, `repeat`, `try`, `catch` and `finally` each unwind to the caller identically; one test per construct, on both engines
 - [ ] `give back` and `return` with no expression still return `nothing` from a nested block, and `break`/`skip` keep their current loop-control behaviour (tests/loop_control_test.rs stays green)
-- [ ] SPEC.md section Return Values gains the `then` its example is missing and states the output the corrected example produces, asserted by a test or by the corpus
+- [ ] SPEC.md section Return Values gains the `then` its example is missing and states the output the corrected example produces, asserted by a test or by the corpus; if `SPEC.md` line count changes, re-anchor shifted `SPEC.md:*` lines in `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, and `tests/doc_blocks_known_fail.txt` and verify `cargo test --test doc_blocks_test`
 - [ ] the bootstrap fixed point still holds: `rb bootstrap` produces stage1.rbc == stage2.rbc == compiler.rbc, and tests/bootstrap_selfhost_test.rs and tests/bootstrap_ship_test.rs pass
 - [ ] edge_* cases cover a `give back` in both branches of one `if`, a `give back` inside a `finally`, and a recursive function whose base case is two blocks deep
 - [ ] cargo test reports 0 failures and cargo clippy --all-targets -- -D warnings is clean

@@ -1,0 +1,3 @@
+1. Pre-existing `main` test failure `tests/stdlib_gap_survey_test.rs:286` (`SURVEY.md` `src/stdlib.rs:1881` vs `1888`) is ALREADY FIXED on `main` (`d62421e`). Do not edit `SURVEY.md`.
+2. Your inherited `phase-127` branch (`dadb110`) failed `tests/doc_blocks_test.rs` because `phase-127` inserts lines into `SPEC.md` (and `phase-125` already landed +64 lines into `SPEC.md` and `tests/doc_blocks_*.txt` on `main`).
+3. Merge cleanly with `main`'s `SPEC.md` and `tests/doc_blocks_*.txt`, re-anchor any `SPEC.md:<line>` keys in `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, and `tests/doc_blocks_known_fail.txt` that shifted from `phase-127`'s `SPEC.md` edit, and verify `cargo test --test doc_blocks_test` passes before running `verify.sh`.
