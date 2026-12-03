@@ -35,7 +35,7 @@ whole closure-capture suite is green.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib --test closure_capture_test --test bytecode_vm_test --test loop_control_test --test for_range_test --test loop_instruction_test --test bytecode_test | 995 passed, 0 failed |
+| cargo test --lib --test closure_capture_test --test bytecode_vm_test --test loop_control_test --test for_range_test --test loop_instruction_test --test bytecode_test | 1004 passed, 0 failed |
 | cargo test --test differential_test | 85 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-128 | pass |
 
@@ -52,7 +52,7 @@ whole closure-capture suite is green.
 | nesting_recursion | covered — existing closure nesting tests plus loop scopes nested by frame |
 | duplicate_missing_keys | N/A — records are untouched |
 | malformed_input | N/A — compiler input handling is untouched |
-| resource_limit | covered — the per-turn scope is allocated once per loop and cleared/reused each turn, so a turn allocates no new map; iteration and step budgets unchanged |
+| resource_limit | covered — the per-turn scope is reused on the common path; at most one map per turn is allocated on the `skip` path, where the prior turn's scope has been dropped; iteration and step budgets unchanged |
 
 ## Invariants touched
 - The loop statement's variable is per-turn on both engines: `for each` and

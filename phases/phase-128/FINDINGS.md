@@ -37,4 +37,6 @@ same per-turn treatment the loop variable already has.
 
 This is out of scope for phase-128, whose finding is specifically the loop
 variable bound by the loop statement. It is recorded as `F-128-01` in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`. The broader body-local late binding
+itself is tracked separately as `F-128-02`, so the partial resolution of
+`F-034-03` is not mistaken for a full fix.
