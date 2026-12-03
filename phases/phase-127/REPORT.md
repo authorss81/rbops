@@ -43,6 +43,7 @@ escape machinery would not have fixed the reproduction.
 | `corpus/nesting-0014.expected` | 1 output | Nested return answers `10` instead of a depth error. |
 | `SPEC.md` | +5 | Documents that `give back`/`return` leave the function from a branch, loop, `try`, `catch` or `finally`, gives the `max` answer examples, and names `give back`/`return` alongside `break`/`skip` as abrupt exits that drop a `finally`'s active failure. |
 | `NATIVE.md`, `src/bytecode/format.rs` | line pins | Citation line numbers follow the shifted `vm.rs` and `interpreter.rs`; no assertion changed. The final resumed pass corrected the `call_function` pin from `vm.rs:3915` to `vm.rs:3917` in both files, which was the one remaining `cargo test --lib` failure. |
+| `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, `tests/doc_blocks_known_fail.txt` | +54 −54 | Re-anchored every `SPEC.md:<line>` key below the five-line Return Values paragraph that this phase inserts. The block set itself is unchanged; only the keys moved by five, so the documentation suite classifies each block exactly once again. |
 
 The top-level behaviour is deliberately unchanged: a `return` with no enclosing
 call frame still answers the value of the last statement, matching the previous
@@ -104,32 +105,35 @@ the phase's `must_touch: [src/]` change in the working diff.
 | `cargo test --test differential_test` | 85 passed, 0 failed |
 | `cargo test --test call_depth_test` | 11 passed, 0 failed |
 | `cargo test --test closure_capture_test` | 26 passed, 0 failed |
+| `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test` | 32 passed, 0 failed |
 | `cargo test --test bootstrap_ship_test` | 16 passed, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | pass (exit 0; printed `PREFLIGHT NOTHING TO JUDGE` because the preserved work was already committed) |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | pass (exit 0; `PREFLIGHT CLEAN`) |
 
 The counts above are the ones observed by this resumed pass, which ran `cargo fmt
 --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test
 --lib`, `cargo test --test return_unwind_test`, `cargo test --test
 bytecode_vm_test`, `cargo test --test loop_control_test`, `cargo test --test
-formatter_test`, `cargo test --test differential_test` (85 passed, 0 failed),
-`cargo test --test call_depth_test` (11 passed, 0 failed), `cargo test --test
-closure_capture_test` (26 passed, 0 failed), `cargo test --test
-bootstrap_selfhost_test` (32 passed, 0 failed, 657.12s), `cargo test --test
-bootstrap_ship_test` (16 passed, 0 failed, 806.88s), and the preflight. The full
+formatter_test`, `cargo test --test differential_test`, `cargo test --test
+call_depth_test`, `cargo test --test closure_capture_test`, `cargo test --test
+doc_blocks_test` (30 passed, 0 failed), `cargo test --test
+bootstrap_selfhost_test` (32 passed, 0 failed, 627.76s), `cargo test --test
+bootstrap_ship_test` (16 passed, 0 failed, 812.09s), and the preflight. The full
 `cargo test --all-targets` suite was not run locally, per the task instruction
 to use targeted suites; the dispatcher's full gate remains the authority.
 
-The final resumed pass found the only outstanding defect: `corpus/functions-0009.rb`
-had been rewritten to `give back count_down(n - 1)` with a `0` golden, so it no
-longer matched `tests/common/generator.rs` and `the_checked_in_corpus_is_the_one_the_generator_produces`
-failed. Restoring the generator's `give back n + count_down(n - 1)` and the `6`
-golden made the whole `differential_test` suite green (85 passed).
+The inherited branch failed `doc_blocks_test` because this phase inserts five
+lines into `SPEC.md` and every `SPEC.md:<line>` key below the insertion shifted
+by five. Re-anchoring the keys in `tests/doc_blocks_runs.txt`,
+`tests/doc_blocks_fragments.txt` and `tests/doc_blocks_known_fail.txt` made the
+suite green (30 passed) without adding, removing or reclassifying any block.
 
-After the final panic-path hardening in `finish_top_for_return`, the resumed
-pass re-ran `cargo fmt --all -- --check` (pass), `cargo clippy --all-targets --
--D warnings` (pass), `cargo test --test return_unwind_test` (23 passed, 0
-failed) and `cargo test --test bytecode_vm_test` (72 passed, 0 failed).
+The earlier resumed pass found the `corpus/functions-0009.rb` defect: it had been
+rewritten to `give back count_down(n - 1)` with a `0` golden, so it no longer
+matched `tests/common/generator.rs` and
+`the_checked_in_corpus_is_the_one_the_generator_produces` failed. Restoring the
+generator's `give back n + count_down(n - 1)` and the `6` golden made the whole
+`differential_test` suite green (85 passed).
 
 ## Invariants touched
 
