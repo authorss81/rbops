@@ -10,6 +10,8 @@
 | `NATIVE.md` | +3 −4 | Removed the obsolete review note that still called the corrected version-4 opening stale |
 | `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` | +1 −1 | F-109-01 marked resolved by phase-130 |
 
+The finding reproduces on the pre-change tree: `git show origin/main:docs/BYTECODE.md` opens with `**Format version: 4.**` and says `Nothing runs a .rbc yet`, while `src/bytecode/format.rs:81` declares `FORMAT_VERSION = 6` and `rb vm` is implemented. The changed document opens with version 6 and names `rb vm`.
+
 The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.md:22` and `docs/BYTECODE.md:56`) still resolve to the same lines: the edit kept the document's line count unchanged, and `cargo test --lib native_study` passes.
 
 `docs/BOOTSTRAP.md` (line 14) and `README.md` (line 556) already agree that `rb vm` runs `.rbc` and that the format is v6, so neither needed a change. `NATIVE.md` had a review note still asserting the opening said version 4; that obsolete sentence is corrected in the same change.
@@ -36,7 +38,7 @@ The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.m
 | `cargo test --test bytecode_docs_test` | 8 passed, 0 failed |
 | `cargo test --lib` | 724 passed, 0 failed, 0 ignored |
 | `cargo test --lib native_study` | 6 passed, 718 filtered, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | PREFLIGHT CLEAN (diff checks, test quota 3 rust, 2 failure-asserting, 3 edge) |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | PREFLIGHT CLEAN (diff substance +255 −15, must_touch `docs/`, test quota 8 rust, 5 failure-asserting, 6 edge) |
 
 The full `cargo test --all-targets` was not run locally per the dispatcher's budget instruction; the dispatcher runs the full `verify.sh` gate immediately after this phase stops.
 
