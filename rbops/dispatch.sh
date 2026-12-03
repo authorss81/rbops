@@ -1623,12 +1623,6 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
       local rc=$?
       stop_checkpoint_loop
       return "$rc"
-    elif [ "$rc_fix" = "76" ]; then
-      log "fix round $round: models failed to attempt fixes (exit 76) — blocking phase"
-      rm -f "$cited" "$before" "$after"
-      touch "$(marker "$phase" .blocked)"
-      stop_checkpoint_loop
-      return 3
     fi
 
     while read -r f; do
@@ -1663,6 +1657,13 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
       else
         log "fix round $round: $touched cited file(s) actually changed"
       fi
+    fi
+    if [ "$rc_fix" = "76" ]; then
+      log "fix round $round: models failed to finish fixes (exit 76) — blocking phase"
+      rm -f "$cited" "$before" "$after"
+      touch "$(marker "$phase" .blocked)"
+      stop_checkpoint_loop
+      return 3
     fi
     local added_after fix_delta
     added_after="$(in_project git diff --numstat "$base" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
