@@ -1798,6 +1798,11 @@ cmd_audit() {
   fi
   # an audit that invents phases with no evidence is a failed audit
   if [ "$code" -ne 0 ]; then log "audit agent exited $code"; return "$code"; fi
+  if [ -x "$RBOPS_ROOT/rbops/gen-prompts.sh" ] || [ -f "$RBOPS_ROOT/rbops/gen-prompts.sh" ]; then
+    JQ="$JQ" RBOPS_PHASES="$PHASES" bash "$RBOPS_ROOT/rbops/gen-prompts.sh" >/dev/null 2>&1 \
+      && log "regenerated PROMPT.md files from updated phases.json" \
+      || log "WARNING: gen-prompts.sh returned non-zero after audit"
+  fi
   return 0
 }
 
