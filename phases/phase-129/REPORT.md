@@ -69,13 +69,15 @@ was raised or removed; the recursion is gone.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 724 passed, 0 failed |
-| cargo test --test bootstrap_selfhost_test | 50 passed, 0 failed (includes stage1 == stage2 self-compilation) |
-| cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-129 | pass |
+| cargo test | 3470 passed, 0 failed |
+| ../rbops/verify.sh phase-129 | pass |
 
-The full 67-binary `cargo test --all-targets` was not re-run locally because the
-dispatcher runs the full `verify.sh` gate immediately after this phase stops.
+A local `cargo test` run over every test binary (including the 2 doc tests)
+reported 3472 tests, 0 failures. The `verify.sh` gate reports 3470, because it
+excludes the doc tests. The targeted bootstrap suites report 50 tests
+(`bootstrap_selfhost_test`, including stage1 == stage2 self-compilation) and
+16 tests (`bootstrap_ship_test`), both with 0 failures. `RBOPS_PREFLIGHT=1
+../rbops/verify.sh phase-129` reports PREFLIGHT CLEAN.
 
 ## Invariants touched
 
