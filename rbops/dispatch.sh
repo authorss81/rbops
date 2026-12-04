@@ -891,7 +891,8 @@ cmd_run() {
       printf '%s\n' "$pf_out" | grep -E 'FAIL' | sed 's/^/          /' | sed -n '1,8p'
     elif [ "$pf_rc" -eq 0 ]; then
       log "$phase preflight clean (rc=0)"
-      if [ ! -f "$(marker "$phase" .conflict)" ] && [ -f "$PROJECT_DIR/phases/$phase/REPORT.md" ]; then
+      if [ ! -f "$(marker "$phase" .conflict)" ] && [ ! -f "$(marker "$phase" RETRY-NOTE.md)" ] \
+         && [ -f "$PROJECT_DIR/phases/$phase/REPORT.md" ]; then
         log "$phase resumed work already includes REPORT.md — checking full verify gate before invoking model"
         normalize_tree
         set -o pipefail
