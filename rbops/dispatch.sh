@@ -333,9 +333,13 @@ cmd_select() {
   # progress clears the counters (gate pass wipes .deferred/.deferred_attempts).
   local yield_at="${RBOPS_DEFER_YIELD_AT:-3}"
   case "$yield_at" in ''|*[!0-9]*) yield_at=3;; esac
+  local ordered_ids
+  ordered_ids="$( "$JQ" -r '.phases | map(. + { _tier: (if (.priority == "unblock" or .severity == "blocker") then 0 elif .severity == "critical" then 1 else 2 end), _num: ((.id | ltrimstr("phase-")) | tonumber) }) | sort_by([._tier, ._num]) | .[].id' "$PHASES" 2>/dev/null | tr -d '\r' )"
+
   # 1. resume a deferral — unless it has already yielded priority
-  p="$( "$JQ" -r '.phases[].id' "$PHASES" 2>/dev/null | tr -d '\r' | sort -t- -k2 -n \
+  p="$( printf '%s\n' "$ordered_ids" \
        | while read -r id; do
+           [ -n "$id" ] || continue
            is_manual "$id" && continue
            has "$id" .deferred || continue
            [ "$(read_n "$id" .deferred_attempts)" -lt "$yield_at" ] || continue
@@ -343,8 +347,9 @@ cmd_select() {
          done)"
   if [ -n "$p" ]; then log "resuming deferred: $p"; printf '%s\n' "$p"; return; fi
 
-  # 2. first phase in manifest order whose deps are satisfied
-  p="$( "$JQ" -r '.phases[].id' "$PHASES" | tr -d '\r' | sort -t- -k2 -n | while read -r id; do
+  # 2. first ready phase by priority tier (unblock/blocker -> critical -> roadmap)
+  p="$( printf '%s\n' "$ordered_ids" | while read -r id; do
+        [ -n "$id" ] || continue
         has "$id" .done     && continue
         has "$id" .blocked  && continue
         has "$id" .starved  && continue
@@ -364,8 +369,9 @@ cmd_select() {
     # A lower-id phase that is blocked or repeatedly deferred is a hole in the
     # plan; anyone reading "selected: phase-004" must not assume 001 is fine.
     local skipped
-    skipped="$("$JQ" -r '.phases[].id' "$PHASES" | tr -d '\r' | sort -t- -k2 -n \
+    skipped="$( printf '%s\n' "$ordered_ids" \
       | while read -r id; do
+          [ -n "$id" ] || continue
           if [ "$id" = "$p" ]; then break; fi
           has "$id" .blocked  && { echo "$id:blocked"; continue; }
           d="$(read_n "$id" .deferred_attempts)"
@@ -385,7 +391,8 @@ cmd_select() {
   # 3. everything eligible yielded priority — fall back to the first phase that
   # can run at all. The yield only reorders; it never starves. Without this the
   # queue would idle while yielded work exists.
-  p="$( "$JQ" -r '.phases[].id' "$PHASES" | tr -d '\r' | sort -t- -k2 -n | while read -r id; do
+  p="$( printf '%s\n' "$ordered_ids" | while read -r id; do
+        [ -n "$id" ] || continue
         has "$id" .done     && continue
         has "$id" .blocked  && continue
         has "$id" .starved  && continue

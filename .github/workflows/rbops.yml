@@ -39,6 +39,8 @@ on:
       - 'docs/audits/**'
   repository_dispatch:
     types: [rbops_tick]
+  issues:
+    types: [opened, reopened]
 
 permissions:
   contents: read
@@ -58,12 +60,110 @@ concurrency:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # intake: convert open [BLOCKED_BY_CORE] issues from downstream ecosystem
+  # repos into Tier-0 Priority phases BEFORE select runs.
+  # ---------------------------------------------------------------------------
+  intake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+
+      - name: Intake [BLOCKED_BY_CORE] issues into priority-0 phases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          ISSUES_JSON=$(gh issue list -R "${{ github.repository }}" --state open --search "[BLOCKED_BY_CORE] in:title" --limit 25 --json number,title,body 2>/dev/null || echo '[]')
+          python3 - "$ISSUES_JSON" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+
+          issues = json.loads(sys.argv[1]) if sys.argv[1].strip() else []
+          if not issues:
+              raise SystemExit(0)
+
+          pfile = Path("rbops/phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          phases = data.get("phases", [])
+          tracked = {p.get("upstream_issue") for p in phases if p.get("upstream_issue") is not None}
+
+          max_num = max(
+              [int(p["id"].split("-")[1]) for p in phases if re.match(r"^phase-\d{3}$", p.get("id", ""))] + [135]
+          )
+
+          added = []
+          for iss in issues:
+              num = iss.get("number")
+              title = iss.get("title", "").strip()
+              if "[BLOCKED_BY_CORE]" not in title or num in tracked:
+                  continue
+              if max_num >= 999:
+                  print("::warning::Phase ID ceiling 999 reached; skipping intake.")
+                  break
+              max_num += 1
+              pid = f"phase-{max_num:03d}"
+              body = iss.get("body") or ""
+              m_repo = re.search(r"Downstream Ops:\s*`?([^\s`\n]+)`?", body)
+              m_phase = re.search(r"Downstream Phase:\s*`?([^\s`\n]+)`?", body)
+              clean_summary = re.sub(r"^\[BLOCKED_BY_CORE\]\s*", "", title)[:110]
+              phases.append({
+                  "id": pid,
+                  "title": f"Unblock Wave 1: {clean_summary}",
+                  "severity": "blocker",
+                  "priority": "unblock",
+                  "upstream_issue": num,
+                  "downstream_repo": m_repo.group(1) if m_repo else "",
+                  "downstream_phase": m_phase.group(1) if m_phase else "",
+                  "depends_on": [],
+                  "risk": "medium",
+                  "finding": f"authorss81/rbops#{num}: Downstream [BLOCKED_BY_CORE] report in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and issue #{num}. Summary: {clean_summary}\n\nReproduction / Details:\n{body[:1200]}",
+                  "goal": f"Resolve upstream core blocker reported in issue #{num} ({clean_summary}) on both engines (rb run and rb vm) and unblock downstream package/app delivery.",
+                  "accept": [
+                      f"Minimal reproduction snippet from rbops#{num} runs cleanly on both rb run and rb vm",
+                      "Unit and integration tests cover nominal and error edge cases (edge_* and failure-asserting)",
+                      "cargo test reports 0 failures and cargo clippy --all-targets -- -D warnings is clean"
+                  ],
+                  "must_touch": ["src/", "tests/"],
+                  "failure_assert": "required",
+                  "timeout_min": 120
+              })
+              tracked.add(num)
+              added.append(pid)
+
+          if added:
+              data["phases"] = phases
+              pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+              print(f"::notice::Intook {len(added)} priority-0 blocker phase(s): {added}")
+          PY
+
+          if ! git diff --quiet rbops/phases.json; then
+            jq empty rbops/phases.json
+            bash rbops/gen-prompts.sh
+            git config user.name rbops-bot
+            git config user.email rbops-bot@users.noreply.github.com
+            git add rbops/phases.json phases/
+            git commit -m "chore(intake): queue [BLOCKED_BY_CORE] priority-0 phase(s) [skip ci]"
+            for i in 1 2 3 4 5; do
+              git push origin HEAD:main && break
+              git pull --rebase origin main || true
+              sleep 2
+            done
+          fi
+
+  # ---------------------------------------------------------------------------
   # select: checkout + `dispatch.sh select`. The workflow does NOT reimplement
   # phase selection in YAML — that duplication is how the previous version came
   # to believe the queue was drained while 23 phases were pending. One source of
   # truth: rbops/dispatch.sh.
   # ---------------------------------------------------------------------------
   select:
+    needs: [intake]
+    if: always() && needs.intake.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -144,6 +244,7 @@ jobs:
     timeout-minutes: 350
     permissions:
       contents: write          # push phase work. NO `workflows` scope.
+      issues: write            # auto-close resolved [BLOCKED_BY_CORE] issues.
     outputs:
       # Did the pipeline advance? rc 0 means the gate is green and the phase is
       # awaiting review. 42 deferred / 3 blocked / 1 gate-failed are all "no
@@ -743,6 +844,13 @@ jobs:
           if [ ! -d "phases/${PHASE}" ]; then
             echo "::notice::no phase directory for '${PHASE}' — nothing to report"
             exit 0
+          fi
+          if [ -f "phases/${PHASE}/.done" ]; then
+            UP_ISSUE=$(jq -r --arg p "$PHASE" '.phases[]|select(.id==$p)|.upstream_issue // empty' rbops/phases.json 2>/dev/null || true)
+            if [ -n "$UP_ISSUE" ]; then
+              gh issue close "$UP_ISSUE" -R "${{ github.repository }}" \
+                --comment "Resolved on \`redblue\` \`main\` by \`${PHASE}\`. Downstream workers will automatically resume this component." || true
+            fi
           fi
           if [ -f "phases/${PHASE}/.blocked" ]; then
             TITLE="RBOPS blocked: ${PHASE}"
