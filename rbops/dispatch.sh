@@ -334,7 +334,7 @@ cmd_select() {
   local yield_at="${RBOPS_DEFER_YIELD_AT:-3}"
   case "$yield_at" in ''|*[!0-9]*) yield_at=3;; esac
   local ordered_ids
-  ordered_ids="$( "$JQ" -r '.phases | map(. + { _tier: (if (.priority == "unblock" or .severity == "blocker") then 0 elif .severity == "critical" then 1 else 2 end), _num: ((.id | ltrimstr("phase-")) | tonumber) }) | sort_by([._tier, ._num]) | .[].id' "$PHASES" 2>/dev/null | tr -d '\r' )"
+  ordered_ids="$( "$JQ" -r '.phases | map(. + { _tier: (if .priority == "unblock" then 0 else 1 end), _num: ((.id | ltrimstr("phase-")) | tonumber) }) | sort_by([._tier, ._num]) | .[].id' "$PHASES" 2>/dev/null | tr -d '\r' )"
 
   # 1. resume a deferral — unless it has already yielded priority
   p="$( printf '%s\n' "$ordered_ids" \
