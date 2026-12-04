@@ -1,0 +1,3648 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status && git log --oneline -5
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   NATIVE.md
+	new file:   phases/phase-143/REPORT.md
+	modified:   src/bytecode/format.rs
+	new file:   src/debug_cli.rs
+	modified:   src/debugger.rs
+	modified:   src/lib.rs
+	new file:   tests/debug_cli_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+9226bf4 fix(ci,ops): strip BOM from API keys, add instant worker retrigger, escape Windows paths in manifest_test
+04a8b7e rbops: phase-136 (2026-12-04T11:47:58Z)
+0addcf5 docs(agents): document temporary -ActiveOnly key allocation and org-restore redistribution rule [skip ci]
+29b0f25 feat(scripts): add per-target runner caps and -ActiveOnly key allocation [skip ci]
+2502897 chore(scripts): prioritize Desktop\keys.txt as default key file [skip ci]
+[0m
+[0m→ [0mRead src/debug_cli.rs
+[0m→ [0mRead src/interpreter.rs[90m [offset=120, limit=160][0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,140p' src/debugger.rs && echo "=== TEST ===" && sed -n '1,320p' tests/debug_cli_test.rs
+//! The debugger: breakpoints, stepping and frame inspection, observed through a
+//! hook the VM calls before every statement.
+//!
+//! Nothing here is part of the language. There is no `break` statement, no
+//! `step` keyword and no grammar change — the hook is asked, at each statement
+//! boundary, whether to stop, and the VM evaluates exactly what it would have
+//! evaluated with no debugger attached. The only Redblue-visible half is the
+//! REPL's `:break` / `:step` / `:next` / `:continue` / `:frame` commands, which
+//! reach this through [`ReplCommand`](crate::repl::commands::ReplCommand) and
+//! cannot be written from Redblue source at all.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::value::{CapturedScope, Value, THIS_TYPE_NAME};
+
+/// Locks a session, ignoring a poisoned lock.
+///
+/// A hook that panicked while holding the lock has already failed the program
+/// the user was debugging; refusing every later `:frame` because of it would
+/// turn one failure into a session that can no longer be read at all.
+pub fn lock(session: &SharedDebugSession) -> MutexGuard<'_, DebugSession> {
+    session
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the debugger does at the next statement it is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepMode {
+    /// Run until a breakpoint or a step is reached. Not stepping.
+    None,
+    /// Stop at the next statement at or *deeper* than the frame the step was
+    /// asked in, so a call it makes is entered and its statements are shown one
+    /// at a time.
+    Into,
+    /// Stop at the next statement at or *shallower* than the frame the step was
+    /// asked in, so a call it makes is run to its end without stopping inside
+    /// it.
+    Over,
+}
+
+/// What the debugger asks the VM to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugAction {
+    /// Keep going until something else stops it.
+    Run,
+    /// Keep going until the next statement the mode names.
+    Step(StepMode),
+}
+
+/// The hook the VM calls before every statement it is about to evaluate.
+///
+/// A plain boxed closure rather than a trait object with an implementation on
+/// the VM: the debugger is one caller, and the hook is what a host installs to
+/// be *told* what the program is doing rather than what it produced.
+///
+/// `Send` because the [`Vm`](crate::Vm) carrying it is sent to the sized thread
+/// `rb run` executes a program on. A `DebugSession` the hook closes over is
+/// therefore an [`Arc`] rather than an [`std::rc::Rc`]; the REPL runs its program on its
+/// own thread, and only the type has to satisfy the stricter rule.
+pub type DebugHook = Box<dyn FnMut(DebugEvent<'_>) -> DebugAction + Send>;
+
+/// One statement the VM is about to evaluate, as the debugger sees it.
+pub struct DebugEvent<'a> {
+    /// The 1-based source line the statement was written on.
+    pub line: usize,
+    /// How many function calls deep this statement is. Top level is `0`.
+    pub depth: usize,
+    /// How many statements are executing, this one included. Top level is `1`.
+    ///
+    /// What tells a statement nested inside the one that stopped from the same
+    /// statement reached again later: a block written on a single line puts a
+    /// `say` inside an `if` on the same line and the same depth, and a loop
+    /// reaches its body line afresh on every iteration at the same depth.
+    pub statement_depth: usize,
+    /// The live local scopes, outermost first.
+    pub scopes: &'a [CapturedScope],
+    /// The program's globals, which top-level statements bind into rather than
+    /// into `scopes`.
+    pub globals: &'a HashMap<String, Value>,
+    /// The names the VM was born holding. A frame lists what the program wrote,
+    /// not the two hundred builtins it never touched.
+    pub builtins: &'a HashSet<String>,
+    /// The `Module_member` names a module's functions are published under — the
+    /// interior of `MathUtils.circle_area`, which no line of Redblue can write.
+    pub module_members: &'a HashSet<String>,
+    /// What the program has *declared*: the modules it has imported, the
+    /// aliases it named them by, the modules it declared, the members they
+    /// published and the objects it declared.
+    ///
+    /// A dotted call resolves against this and against nothing else, so a
+    /// caller that evaluates an expression for this program — the debug
+    /// sub-REPL's `.watch` — has to be given it as well as the bindings. See
+    /// [`crate::interpreter::CallContext`].
+    pub context: &'a crate::interpreter::CallContext,
+    /// The user functions on the call stack at this statement, outermost first.
+    ///
+    /// What the debug sub-REPL's `.stack` reads: the frame list of the last step
+    /// taken, as names the program itself wrote. Builtin calls are not frames —
+    /// `uppercase(x)` executes no Redblue body and the user is not inside
+    /// anything when it runs.
+    pub call_stack: &'a [String],
+    /// Where in `scopes` the innermost frame's own scopes begin.
+    ///
+    /// The scopes below it are the captured ones a call dragged onto the stack
+    /// for its body to read — the caller's world, not the frame's bindings — so
+    /// `.locals` starts here rather than at index 0. `0` at the top level,
+    /// where every live scope belongs to the program itself.
+    pub scope_base: usize,
+    /// The globals the innermost frame has written since it was entered, or
+    /// `None` at the top level.
+    ///
+    /// A `set` inside a function body lands in the *globals* when no live scope
+    /// holds the name, which is the same place a top-level `set` lands and
+    /// would otherwise make a frame's own locals indistinguishable from the
+    /// program's. Tracking the writes a frame makes is what tells them apart:
+    /// `.locals` inside the frame shows them, and its caller's do not belong to
+    /// it.
+    pub frame_writes: Option<&'a HashSet<String>>,
+}
+
+impl DebugEvent<'_> {
+    /// Whether `name` is one the running program wrote, as opposed to something
+    /// the VM was born holding.
+    fn is_program_name(&self, name: &str) -> bool {
+        name != THIS_TYPE_NAME
+            && !self.builtins.contains(name)
+            && !self.module_members.contains(name)
+    }
+
+    /// The bindings of the frame this statement is running in, sorted by name.
+    ///
+    /// The frame's own scopes — parameters and locals — taken from
+    /// [`DebugEvent::scope_base`] inward, innermost scope first so a name two
+    /// scopes hold resolves the way a read would resolve it. Past the scopes,
+    /// two different frames are two different questions: at the top level every
+    /// program global is visible and is listed, while inside a frame only the
+    /// globals *that frame wrote* are its own — its caller's globals are not
+    /// bindings of it, even though its body can read them.
+=== TEST ===
+//! End-to-end tests for the `rb debug <file>` command.
+//!
+//! Each test runs the real binary with a program and a scripted terminal, then
+//! asserts on what the command printed. The command is only real if a user can
+//! set a breakpoint, stop, inspect and resume without a REPL around it.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SESSION_LIMIT: Duration = Duration::from_secs(20);
+
+static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+struct Outcome {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn scratch_program(source: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/debug-cli");
+    std::fs::create_dir_all(&dir).expect("the scratch directory should be creatable");
+    let unique = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("probe-{}-{}.rb", std::process::id(), unique));
+    std::fs::write(&path, source).expect("the scratch program should be writable");
+    path
+}
+
+fn invoke(args: &[String], input: &str) -> Outcome {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the rb binary should start");
+
+    let mut stdin = child.stdin.take().expect("stdin should be piped");
+    let payload = input.to_string();
+    let writer = thread::spawn(move || {
+        let _ = stdin.write_all(payload.as_bytes());
+        drop(stdin);
+    });
+
+    let mut stdout = child.stdout.take().expect("stdout should be piped");
+    let reader = thread::spawn(move || read_all(&mut stdout));
+    let mut stderr = child.stderr.take().expect("stderr should be piped");
+    let errors = thread::spawn(move || read_all(&mut stderr));
+
+    let deadline = Instant::now() + SESSION_LIMIT;
+    let status = loop {
+        match child.try_wait().expect("child status should be readable") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                writer.join().ok();
+                let _ = reader.join();
+                let _ = errors.join();
+                panic!(
+                    "rb debug did not finish within {:?} for args {:?}",
+                    SESSION_LIMIT, args
+                );
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+
+    writer.join().expect("the writer thread should not panic");
+    Outcome {
+        code: status.code(),
+        stdout: reader.join().expect("the reader thread should not panic"),
+        stderr: errors.join().expect("the error thread should not panic"),
+    }
+}
+
+fn read_all(pipe: &mut impl Read) -> String {
+    let mut buf = Vec::new();
+    let _ = pipe.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn count(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+#[test]
+fn debug_stops_at_a_breakpoint_and_continues() {
+    let path = scratch_program("set x to 1\nset y to x + 1\nsay y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "2".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_eq!(
+        out.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "the breakpoint on line 2 should stop the program:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("x = 1"),
+        "the stopped frame should show the local binding:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('2'),
+        "continuing should run the rest of the program:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn debug_short_break_flag_stops_the_program() {
+    let path = scratch_program("set x to 1\nset y to x + 1\nsay y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "-b".to_string(),
+            "2".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "`-b 2` should arm line 2:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('2'),
+        "continuing should run the rest of the program:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn debug_equals_break_spelling_stops_the_program() {
+    let path = scratch_program("set x to 1\nset y to x + 1\nsay y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break=2".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "`--break=2` should arm line 2:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('2'),
+        "continuing should run the rest of the program:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn debug_next_steps_one_line_at_a_time() {
+    let path = scratch_program("set a to 1\nset b to 2\nsay a + b\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "-b".to_string(),
+            "1".to_string(),
+        ],
+        "n\nn\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert_eq!(
+        count(&out.stdout, "Stopped at line"),
+        3,
+        "next should stop on all three lines:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('3'),
+        "the program should still finish:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn debug_evaluates_an_expression_at_a_pause_point() {
+    let path = scratch_program("set x to 1\nset y to x + 1\nsay y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "2".to_string(),
+        ],
+        "p x + 10\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("= 11"),
+        "`p x + 10` should evaluate against the stopped frame:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_with_zero_breakpoints_runs_to_completion() {
+    let path = scratch_program("say \"finished\"\n");
+    let out = invoke(
+        &["debug".to_string(), path.to_string_lossy().into_owned()],
+        "",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("finished"),
+        "the program should run without a breakpoint:\n{}",
+        out.stdout
+    );
+    assert_eq!(
+        count(&out.stdout, "Stopped at line"),
+        0,
+        "no breakpoint means no stop:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_inspects_a_nested_call_stack() {
+    let path = scratch_program(
+        "to inner(n)\n    say n\n    give back n\nend\n\nto outer()\n    give back inner(5)\nend\n\nsay outer()\n",
+    );
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "2".to_string(),
+        ],
+        "stack\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Call stack"),
+        "`stack` should print the call stack:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("inner") && out.stdout.contains("outer"),
+        "the stack should name the nested frames:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_rejects_an_invalid_breakpoint_cleanly() {
+    let path = scratch_program("say \"never\"\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "0".to_string(),
+        ],
+        "",
+    );
+
+    assert_ne!(
+        out.code,
+        Some(0),
+        "an invalid breakpoint must fail the command"
+    );
+    assert!(
+        out.stderr.to_ascii_lowercase().contains("line"),
+        "the diagnostic should name the line problem:\n{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("panicked"),
+        "an invalid breakpoint must not panic:\n{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn edge_debug_reports_an_unknown_command_without_panicking() {
+    let path = scratch_program("set x to 1\nsay x\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "1".to_string(),
+        ],
+        "bogus\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "run_isolated\|set_debug_hook\|debug_hook" -r src | head -60
+src/debug_cli.rs:82:    vm.set_debug_hook(Some(Box::new(move |event| {
+src/repl/mod.rs:3242:            self.vm.set_debug_hook(None);
+src/repl/mod.rs:3247:        self.vm.set_debug_hook(Some(Box::new(move |event| {
+src/repl/mod.rs:8999:        /// [`crate::interpreter::run_isolated`] spawns for a program. The parser
+src/repl/introspect.rs:504:/// sized one [`crate::interpreter::run_isolated`] spawns — so a recursive walk
+src/repl/debug_repl.rs:150:        vm.set_debug_hook(Some(Box::new(move |event| {
+src/parser.rs:4023:        let (mut vm, run) = crate::interpreter::run_isolated(&program);
+src/wasm.rs:52:    /// run, and `run_isolated` carries it into the interpreter thread it
+src/interpreter.rs:157:pub fn run_isolated(program: &Program) -> (Vm, Result<Value>) {
+src/interpreter.rs:158:    run_isolated_in(program, std::path::Path::new("."))
+src/interpreter.rs:161:/// [`run_isolated`] with the directory the program was found beside, which is
+src/interpreter.rs:164:/// `run_isolated` is this against the working directory, which is what a program
+src/interpreter.rs:168:pub fn run_isolated_in(program: &Program, root: &std::path::Path) -> (Vm, Result<Value>) {
+src/interpreter.rs:169:    run_isolated_with_depth_in(program, resolve_max_call_depth(), root)
+src/interpreter.rs:172:/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+src/interpreter.rs:173:pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
+src/interpreter.rs:174:    run_isolated_with_depth_in(program, depth, std::path::Path::new("."))
+src/interpreter.rs:177:/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+src/interpreter.rs:179:/// Split out for the same reason [`run_isolated_with_depth`] is: a test has to
+src/interpreter.rs:186:pub fn run_isolated_with_depth_in(
+src/interpreter.rs:228:/// What to do when the thread [`run_isolated`] needs cannot be started.
+src/interpreter.rs:514:    /// [`Vm::set_debug_hook`].
+src/interpreter.rs:519:    debug_hook: Option<DebugHook>,
+src/interpreter.rs:836:            debug_hook: None,
+src/interpreter.rs:2349:    pub fn set_debug_hook(&mut self, hook: Option<DebugHook>) {
+src/interpreter.rs:2350:        self.debug_hook = hook;
+src/interpreter.rs:2362:        if self.debug_hook.is_none() {
+src/interpreter.rs:2380:        if let Some(hook) = self.debug_hook.as_mut() {
+src/lib.rs:54:    run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+src/lib.rs:121:    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+src/lib.rs:148:    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+src/testing/harness.rs:279:        let (mut vm, run) = crate::interpreter::run_isolated(program);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '320,700p' tests/debug_cli_test.rs
+assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Unknown debug command"),
+        "an unknown command should be reported:\n{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("panicked"),
+        "an unknown command must not panic:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_reports_a_runtime_failure_inside_the_session() {
+    let path = scratch_program("set items to [1]\nsay items[5]\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "1".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_ne!(
+        out.code,
+        Some(0),
+        "the program's failure should reach the exit code"
+    );
+    assert!(
+        out.stderr.contains("Error"),
+        "the runtime failure should be reported:\n{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("panicked"),
+        "a runtime failure inside a debug session must not panic:\n{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn edge_debug_step_into_enters_a_nested_call() {
+    let path = scratch_program(
+        "to inner(n)\n    say n\n    give back n\nend\n\nto outer()\n    give back inner(5)\nend\n\nsay outer()\n",
+    );
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "10".to_string(),
+        ],
+        "s\ns\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Stopped at line 7"),
+        "the first step should enter outer:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "the second step should enter inner:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_rejects_a_breakpoint_past_the_end() {
+    let path = scratch_program("say \"short\"\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "99".to_string(),
+        ],
+        "",
+    );
+
+    assert_ne!(out.code, Some(0), "a breakpoint past the file must fail");
+    assert!(
+        out.stderr.contains("past the end"),
+        "the diagnostic should say the line is past the end:\n{}",
+        out.stderr
+    );
+    assert!(
+        !out.stderr.contains("panicked"),
+        "a breakpoint past the file must not panic:\n{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn edge_debug_rejects_an_unknown_flag() {
+    let path = scratch_program("say \"x\"\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--bogus".to_string(),
+        ],
+        "",
+    );
+
+    assert_ne!(out.code, Some(0), "an unknown flag must fail the command");
+    assert!(
+        out.stderr.contains("does not take"),
+        "the diagnostic should name the unknown flag:\n{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn edge_debug_empty_program_runs_cleanly() {
+    let path = scratch_program("");
+    let out = invoke(
+        &["debug".to_string(), path.to_string_lossy().into_owned()],
+        "",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.trim().is_empty(),
+        "an empty program should print nothing:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_evaluates_a_type_mismatch_as_an_error() {
+    let path = scratch_program("set x to 1\nsay x\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "2".to_string(),
+        ],
+        "p x[0]\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Error:"),
+        "indexing a number should be a reported error:\n{}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains("panicked"),
+        "a type mismatch in an expression must not panic:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_break_and_delete_round_trip() {
+    let path = scratch_program("set x to 1\nset y to 2\nsay x + y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "1".to_string(),
+        ],
+        "b 2\nc\nd 2\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Breakpoint set on line 2."),
+        "`b 2` should report the breakpoint it set:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "the interactive breakpoint should stop the program:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("Breakpoint removed from line 2."),
+        "`d 2` should report the breakpoint it removed:\n{}",
+        out.stdout
+    );
+    assert_eq!(
+        count(&out.stdout, "Stopped at line"),
+        2,
+        "the removed breakpoint should not stop the program again:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('3'),
+        "the program should still finish:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_quit_resumes_to_the_end() {
+    let path = scratch_program("set x to 1\nsay x\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "1".to_string(),
+        ],
+        "q\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert_eq!(
+        count(&out.stdout, "Stopped at line"),
+        1,
+        "`q` should stop at the breakpoint it was typed at:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('1'),
+        "`q` should resume the program rather than abort it:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_print_evaluation_has_a_step_limit() {
+    let path = scratch_program(
+        "to spin()\n    while yes\n        set x to 1\n    end\nend\n\nsay \"start\"\n",
+    );
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "7".to_string(),
+        ],
+        "p spin()\nc\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Step budget"),
+        "a runaway `p` expression should hit the evaluation step cap:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with("start"),
+        "the debug session should keep going after the capped evaluation:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn edge_debug_duplicate_breakpoint_spellings_keep_the_breakpoint() {
+    let path = scratch_program("set x to 1\nset y to 2\nsay x + y\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "2".to_string(),
+            "-b".to_string(),
+            "2".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "naming the same line twice must leave it armed rather than toggle it off:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('3'),
+        "the program should still finish:\n{}",
+        out.stdout
+    );
+}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "debug_cli\|debug::\|Command::Debug\|debug" src/main.rs | head -40 && echo "===" && grep -rn "run_isolated_with_depth_in\|run_isolated_with_depth\b" src tests | head -40
+===
+src/interpreter.rs:169:    run_isolated_with_depth_in(program, resolve_max_call_depth(), root)
+src/interpreter.rs:172:/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+src/interpreter.rs:173:pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
+src/interpreter.rs:174:    run_isolated_with_depth_in(program, depth, std::path::Path::new("."))
+src/interpreter.rs:177:/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+src/interpreter.rs:179:/// Split out for the same reason [`run_isolated_with_depth`] is: a test has to
+src/interpreter.rs:186:pub fn run_isolated_with_depth_in(
+src/lib.rs:54:    run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+tests/wasm_test.rs:1056:    let (mut vm, result) = redblue::run_isolated_with_depth(&program, 1 << 40);
+tests/wasm_test.rs:1082:    let (_vm, result) = redblue::run_isolated_with_depth(&runnable, redblue::MAX_CALL_DEPTH);
+tests/wasm_test.rs:1919:/// [`redblue::run_isolated_with_depth`] rather than to the whole pipeline.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '2330,2400p' src/interpreter.rs && echo "=== LIB ===" && sed -n '40,65p' src/lib.rs
+.totals
+            .iter_mut()
+            .find(|(line, _)| *line == frame.line)
+        {
+            *recorded += own;
+        } else {
+            timer.totals.push((frame.line, own));
+        }
+        if let Some(parent) = timer.stack.last_mut() {
+            parent.child_nanos += elapsed;
+        }
+    }
+
+    /// Installs the debugger, or takes it away again with `None`.
+    ///
+    /// The hook is asked before every statement and may only answer what to do
+    /// next. It cannot change what a statement evaluates to, cannot raise an
+    /// error and cannot skip a step charge — a program run with a debugger
+    /// attached is the same program, observed.
+    pub fn set_debug_hook(&mut self, hook: Option<DebugHook>) {
+        self.debug_hook = hook;
+    }
+
+    /// Gives the attached debugger the chance to stop before this statement on
+    /// `line` runs.
+    ///
+    /// Called first in [`Vm::execute_statement`], before the step charge and
+    /// before the statement body, so a breakpoint on a line stops *on* that
+    /// line rather than after it. Every diagnostic a program can raise still
+    /// comes from the statement itself: the hook has no way to answer with an
+    /// error.
+    fn debug_before(&mut self, line: usize) {
+        if self.debug_hook.is_none() {
+            return;
+        }
+        // Two fields of the same VM at once: the hook is taken mutably and the
+        // scopes it reads immutably, which is fine because they are disjoint.
+        let event = DebugEvent {
+            line,
+            depth: self.call_depth,
+            statement_depth: self.statement_depth,
+            scopes: &self.locals,
+            globals: &self.globals,
+            builtins: &self.builtin_names,
+            module_members: &self.context.qualified_members,
+            context: &self.context,
+            call_stack: &self.call_stack,
+            scope_base: self.frame_scope_base,
+            frame_writes: self.frame_writes.last(),
+        };
+        if let Some(hook) = self.debug_hook.as_mut() {
+            let _ = hook(event);
+        }
+    }
+
+    /// The source position of the statement being executed. Every runtime
+    /// failure is reported against it.
+    fn span(&self) -> Span {
+        self.current_span
+    }
+
+    fn execute_statement_body(&mut self, stmt: &Statement) -> Result<Value> {
+        match stmt {
+            Statement::Say(expr) => {
+                let value = self.evaluate(expr)?;
+                let line = value.to_string();
+                self.charge_output(&line)?;
+                self.output.push(line);
+                Ok(Value::Nothing)
+            }
+            Statement::Print(expr) => {
+=== LIB ===
+pub use error::{Error, Span};
+pub use failure::{value_of as failure_value, FailureKind};
+pub use lsp::{
+    completions, completions_json, diagnostics, diagnostics_in, diagnostics_json,
+    diagnostics_to_json, find_references, find_references_json, goto_definition,
+    goto_definition_json, textmate_grammar, Definition, DefinitionKind, Diagnostic, Location,
+    Severity, GRAMMAR_PATH, LANGUAGE_CONFIG_PATH,
+};
+// `FunctionValue` is re-exported because it is the payload of the public
+// `Value::Function` variant: a caller that matches that variant has to be able
+// to name the type it binds.
+pub use bytecode::{compile_source, Chunk, Opcode};
+pub use interpreter::{
+    resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
+    run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+    MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+};
+pub use value::{expect_repeat_count, FunctionBody, FunctionValue, Value};
+
+/// Runs the program at `path`.
+///
+/// The directory holding the program is where its imports are resolved from: its
+/// `redblue.manifest` is the one that pins them, and a path an `import` returns
+/// is read against it. So `rb run subdir/prog.rb` consults
+/// `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb` — the same pins
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "debug_cli" src && grep -rn "\"debug\"\|Debug" src/main.rs src/cli* 2>/dev/null | head -30 && ls src
+src/lib.rs:5:pub mod debug_cli;
+src/lib.rs:307:                if let Err(rendered) = debug_cli::run(&path, &breakpoints) {
+analyzer.rs
+bootstrap.rs
+bytecode
+cli.rs
+debug_cli.rs
+debugger.rs
+decimal.rs
+error.rs
+failure.rs
+formats.rs
+formatter.rs
+interpreter.rs
+lexer.rs
+lib.rs
+linter.rs
+logging.rs
+lsp.rs
+main.rs
+manifest.rs
+matrix.rs
+parser.rs
+path.rs
+project.rs
+repl
+runtime.rs
+statistics.rs
+stdlib.rs
+suggest.rs
+testing
+value.rs
+vfs.rs
+wasm.rs
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,80p' src/interpreter.rs && echo "=== wasm capture ===" && grep -n "capture_member\|join_capture" src/wasm.rs
+//! The tree-walking interpreter: what `rb run` executes.
+//!
+//! It is the specification of Redblue's behaviour. The bytecode VM in
+//! [`crate::bytecode::vm`] has to answer the same way, so the operations both
+//! need — arithmetic, indexing, the builtin library — live in
+//! [`crate::runtime`] and are read from here rather than written twice.
+
+use crate::debugger::{DebugEvent, DebugHook};
+use crate::error::{Error, Result, Span};
+use crate::failure::{value_of as failure_value, FailureKind};
+use crate::lexer::Lexer;
+use crate::parser as redblue_parser;
+use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::runtime;
+use crate::stdlib;
+use crate::value::{
+    expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
+    THIS_TYPE_NAME,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+// The HTTP timeouts belong to the builtin library, which is `runtime`'s; they
+// are part of this module's public surface because they were declared here
+// before the move.
+pub use crate::runtime::{NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS};
+
+// The call-depth limit and the stack one call frame is allowed are declared in
+// `build.rs`, which writes them into `$OUT_DIR/stack_budget.rs` for the
+// `include!` below.
+//
+// They live there and not here because they are the same number twice: the
+// interpreter counts calls against `MAX_CALL_DEPTH`, and the linker sizes the
+// WebAssembly shadow stack at `MAX_CALL_DEPTH * STACK_BYTES_PER_CALL` so that
+// counter is physically reachable there. Two copies could drift, and drift
+// between them would make the playground trap on a program the native binary
+// reports a catchable `Limit` for.
+include!(concat!(env!("OUT_DIR"), "/stack_budget.rs"));
+
+/// The environment variable that overrides [`MAX_CALL_DEPTH`].
+pub const MAX_CALL_DEPTH_ENV: &str = "REDBLUE_MAX_CALL_DEPTH";
+
+/// The default number of iterations any single loop may run. A `while` whose
+/// condition never becomes false, or a `repeat` with a huge count, stops with a
+/// `RuntimeError` naming this limit instead of running until the host kills the
+/// process.
+pub const MAX_ITERATIONS: usize = 1_000_000;
+
+/// The environment variable that overrides [`MAX_ITERATIONS`].
+pub const MAX_ITERATIONS_ENV: &str = "REDBLUE_MAX_ITERATIONS";
+
+/// The default number of statements the VM may execute for one program.
+///
+/// [`MAX_ITERATIONS`] bounds one loop; this bounds the program, because
+/// unboundedness can also be written as many short loops rather than one long
+/// one. It is what a test harness lowers to bound a run deterministically.
+///
+/// It was 10 000 000, and that is below what the project needs its own compiler
+/// to be allowed to do. Ladder stage S3 — `bootstrap/compiler.rb` compiled by
+/// itself, run as bytecode — takes **16 062 500** steps on this repository's
+/// `bootstrap/compiler.rb` (measured by bisecting `REDBLUE_MAX_STEPS` until the
+/// run stopped being refused), and `rb vm stage1.rbc bootstrap/compiler.rb
+/// stage2.rbc` is the command the ladder is named for. At 10 000 000 it died
+/// with `Step budget of 10000000 reached before the program finished` after
+/// doing most of the work, which is the worst of both: the guard spent its time
+/// and the program produced nothing.
+///
+/// 32 000 000 is about twice what the self-compilation needs, so the compiler can
+/// grow before the budget is the reason it stops, and it is still a bound: a
+/// program that runs away is stopped in seconds of release-build time rather
+/// than never, and `REDBLUE_MAX_STEPS` still lowers it for anyone who wants a
+/// tighter one. Nothing else about the guard moved — [`MAX_ITERATIONS`] still
+/// caps a single loop at a million iterations, which is what catches the ordinary
+/// runaway loop before this budget does.
+///
+/// `edge_the_self_hosted_compiler_compiles_itself_byte_identically` is what pins
+/// this: it runs the self-compilation with no environment override at all, so
+=== wasm capture ===
+109:    capture_member() && CAPTURING.load(Ordering::Relaxed)
+113:pub(crate) fn capture_member() -> bool {
+117:/// Carries [`capture_member`] into the interpreter thread a run spawns.
+122:pub(crate) fn join_capture(member: bool) {
+954:                capture_member(),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '290,320p' src/lib.rs && grep -n "debug" src/cli.rs | head -40
+if let Err(message) = bootstrap_args(&[]) {
+                        eprintln!("Error: {}", message);
+                        process::exit(1);
+                    }
+                }
+                _ => {
+                    if let Err(rendered) = run_file_with_diagnostic(cmd) {
+                        report(&rendered);
+                    }
+                }
+            }
+        }
+        // `rb debug <file> [--break <line>]...` — matched before the `3` arm,
+        // which would otherwise read `debug` as the file to run and print the
+        // help text for `rb debug foo.rb`.
+        n if n >= 3 && args[1] == "debug" => match debug_args(&args[2..]) {
+            Ok((path, breakpoints)) => {
+                if let Err(rendered) = debug_cli::run(&path, &breakpoints) {
+                    eprintln!("Error: {}", rendered);
+                    process::exit(1);
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        },
+        // `rb bootstrap <out-dir>` — before the `3` arm, which would read the
+        // directory as a file to run. Bare `rb bootstrap` is the `bootstrap`
+        // arm in the `2` match above.
+        3 if args[1] == "bootstrap" => {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "input closed\|EOF\|end of input\|stdin" tests/*.rs src/debug_cli.rs src/repl | head -40
+tests/bootstrap_selfhost_test.rs:338:/// `end` the chain shares and the outer `if` failed at end of input. The three
+tests/debug_cli_test.rs:36:        .stdin(Stdio::piped())
+tests/debug_cli_test.rs:42:    let mut stdin = child.stdin.take().expect("stdin should be piped");
+tests/debug_cli_test.rs:45:        let _ = stdin.write_all(payload.as_bytes());
+tests/debug_cli_test.rs:46:        drop(stdin);
+tests/debugger_test.rs:16:/// asking for input must still finish on EOF rather than spin, so without this
+tests/debugger_test.rs:32:        .stdin(Stdio::piped())
+tests/debugger_test.rs:38:    let mut stdin = child.stdin.take().expect("stdin should be piped");
+tests/debugger_test.rs:41:        let _ = stdin.write_all(payload.as_bytes());
+tests/debugger_test.rs:42:        drop(stdin);
+tests/debugger_test.rs:62:                     instead of terminating on EOF.\ninput:\n{}",
+tests/debugger_test.rs:260:    // is end of input: a debugger that kept asking a closed pipe for answers
+tests/debugger_test.rs:267:        "end of input resumes each iteration, so the breakpoint is reached on \
+tests/debugger_test.rs:278:        "the session should reach EOF and exit rather than spin\n--- actual ---\n{}",
+tests/diagnostics_test.rs:172:    // An unterminated string runs until the end of input, so the offending
+tests/diagnostics_test.rs:193:    // The string runs to end of input, which is one line past the last line the
+tests/doc_blocks_test.rs:286:        .stdin(std::process::Stdio::null())
+tests/doc_blocks_test.rs:327:        .stdin(std::process::Stdio::null())
+tests/doc_blocks_test.rs:547:             The extractor stopped reading at end of input, so every block \
+tests/else_if_test.rs:303:            message.contains("'end'") || message.contains("end of input"),
+tests/lexer_robustness_test.rs:85:        "a string that ran to end of input covers every line it ran over, \
+tests/manifest_test.rs:3303:            .stdin(Stdio::piped())
+tests/manifest_test.rs:3308:        let mut stdin = child.stdin.take().expect("stdin should be piped");
+tests/manifest_test.rs:3309:        stdin
+tests/manifest_test.rs:3312:        drop(stdin);
+tests/parser_hardening_test.rs:329:            assert_eq!(span.line, 3, "the EOF span points past the body");
+tests/repl_printing_test.rs:18:/// asking for input must still finish on EOF rather than spin, so without this
+tests/repl_printing_test.rs:40:        .stdin(Stdio::piped())
+tests/repl_printing_test.rs:46:    let mut stdin = child.stdin.take().expect("stdin should be piped");
+tests/repl_printing_test.rs:49:        let _ = stdin.write_all(payload.as_bytes());
+tests/repl_printing_test.rs:50:        drop(stdin);
+tests/repl_printing_test.rs:70:                     instead of terminating on EOF.\ninput:\n{}",
+tests/repl_test.rs:19:/// EOF printing prompts, so without a bound a regression would be an unkillable
+tests/repl_test.rs:72:/// stdin is closed as soon as `input` is written, so the REPL sees EOF exactly
+tests/repl_test.rs:91:        .stdin(Stdio::piped())
+tests/repl_test.rs:101:    let mut stdin = child.stdin.take().expect("stdin should be piped");
+tests/repl_test.rs:104:        let _ = stdin.write_all(payload.as_bytes());
+tests/repl_test.rs:105:        drop(stdin);
+tests/repl_test.rs:124:                     hangs instead of terminating on EOF.\ninput:\n{}",
+tests/repl_test.rs:402:/// EOF. Discarding the buffer made an unfinished block indistinguishable from a
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "call depth\|MAX_CALL_DEPTH\|depth exceeded\|too deep" src tests | head -50
+src/debugger.rs:267:    /// Where the stop in progress was: the line, the call depth, and how deep in
+src/debugger.rs:273:    /// again. Same call depth and deeper into statements: a nested statement of
+src/manifest.rs:746:/// so a dependency that arrives too deep is refused by the chain it is in
+src/wasm.rs:63:/// with a message, on the same `Error::Limit` channel [`crate::interpreter::MAX_CALL_DEPTH`]
+src/bytecode/vm.rs:20://! [`DEFAULT_MAX_CALL_DEPTH`](crate::interpreter::MAX_CALL_DEPTH) costs heap rather than
+src/bytecode/vm.rs:53:    resolve_max_steps_from, MAX_CALL_DEPTH, MAX_ITERATIONS, MAX_STEPS,
+src/bytecode/vm.rs:3235:    /// pushed for one, and no call depth is given back — a `break` in a function
+src/bytecode/vm.rs:3841:    /// and is bounded by [`crate::MAX_CALL_DEPTH`], so a `map` that nests inside
+src/bytecode/vm.rs:4075:                    "Maximum call depth of {} reached while calling '{}'",
+src/bytecode/vm.rs:4473:            // frames in between are dropped first, and the call depth they charged
+src/bytecode/vm.rs:4587:    /// Drops every frame above `keep`, releasing the call depth they charged.
+src/bytecode/vm.rs:5244:pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
+src/bytecode/vm.rs:5245:/// See [`DEFAULT_MAX_CALL_DEPTH`].
+src/bytecode/vm.rs:5247:/// See [`DEFAULT_MAX_CALL_DEPTH`].
+src/interpreter.rs:36:// interpreter counts calls against `MAX_CALL_DEPTH`, and the linker sizes the
+src/interpreter.rs:37:// WebAssembly shadow stack at `MAX_CALL_DEPTH * STACK_BYTES_PER_CALL` so that
+src/interpreter.rs:43:/// The environment variable that overrides [`MAX_CALL_DEPTH`].
+src/interpreter.rs:44:pub const MAX_CALL_DEPTH_ENV: &str = "REDBLUE_MAX_CALL_DEPTH";
+src/interpreter.rs:137:/// Reads the call-depth limit from [`MAX_CALL_DEPTH_ENV`], falling back to
+src/interpreter.rs:138:/// [`MAX_CALL_DEPTH`] for an absent, non-numeric or zero value — a limit of zero
+src/interpreter.rs:142:    match std::env::var(MAX_CALL_DEPTH_ENV) {
+src/interpreter.rs:145:            _ => MAX_CALL_DEPTH,
+src/interpreter.rs:147:        Err(_) => MAX_CALL_DEPTH,
+src/interpreter.rs:230:/// The thread buys exactly one thing: stack room for the configured call depth.
+src/interpreter.rs:231:/// `MAX_CALL_DEPTH` frames of `STACK_BYTES_PER_CALL` is what the depth counter
+src/interpreter.rs:3308:    /// The call depth is checked first and released again on every exit path,
+src/interpreter.rs:3574:                    "Maximum call depth of {} reached while calling '{}'",
+src/lib.rs:55:    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+tests/formatter_test.rs:1953:        "a file too deep to parse must exit 1, got code {} and stdout {}",
+tests/formatter_test.rs:2029:                "a program too deep to parse must be reported, not mangled: {}",
+tests/might_fail_test.rs:585:        "Maximum call depth",
+tests/method_map_test.rs:231:/// reaching [`crate::MAX_CALL_DEPTH`], which is a crash on a program the
+tests/method_map_test.rs:255:    // [`redblue::MAX_CALL_DEPTH`], and reaching it costs one Rust frame per
+tests/method_map_test.rs:267:        message.contains("Maximum call depth"),
+tests/test_functions.rb:5:// last statement. Call depth is bounded by MAX_CALL_DEPTH (phase-006), so
+tests/differential_test.rs:973:            "Maximum call depth of 1000 reached while calling 'f'"
+tests/bootstrap_selfhost_test.rs:2567:/// more statements than `MAX_CALL_DEPTH` made the self-hosted compiler die with
+tests/bootstrap_selfhost_test.rs:2568:/// `Maximum call depth ... while calling 'token_kind'` instead of compiling.
+tests/bootstrap_selfhost_test.rs:2654:    let count = redblue::MAX_CALL_DEPTH;
+tests/bootstrap_selfhost_test.rs:2678:    let count = redblue::MAX_CALL_DEPTH + 1;
+tests/bootstrap_selfhost_test.rs:2706:    let count = redblue::MAX_CALL_DEPTH + 1;
+tests/bootstrap_selfhost_test.rs:2735:    let count = redblue::MAX_CALL_DEPTH;
+tests/object_model_test.rs:35:/// Runs `source` on a stack sized for the call depth and returns the value of
+tests/object_model_test.rs:439:        message.starts_with("Maximum call depth of"),
+tests/wasm_test.rs:322:/// same limit in both builds. Natively the room for `MAX_CALL_DEPTH` comes from
+tests/wasm_test.rs:358:    let shallow = wasm::run_program(&program(redblue::MAX_CALL_DEPTH - 1))
+tests/wasm_test.rs:363:    let deep = wasm::run_program(&program(redblue::MAX_CALL_DEPTH))
+tests/wasm_test.rs:367:        "recursion past MAX_CALL_DEPTH must be a catchable error"
+tests/wasm_test.rs:1051:/// The limit here is a call depth, not a size: `1 << 40` asks for a stack of
+tests/wasm_test.rs:1082:    let (_vm, result) = redblue::run_isolated_with_depth(&runnable, redblue::MAX_CALL_DEPTH);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '240,290p' tests/debugger_test.rs && echo "=== REPORT grep ===" && grep -n "nesting_recursion\|EOF\|depth\|recursion" phases/phase-143/REPORT.md | head -40
+/// builtins as if the program had written them.
+#[test]
+fn edge_frame_of_a_stop_with_nothing_bound_lists_no_names() {
+    let out = session(":break 1\nrepeat 1 times\n    say \"first\"\nend\nc\n:quit\n");
+
+    assert!(
+        out.contains("Stopped at line 1: repeat 1 times\nline 1 (depth 0)\n(rb-debug)"),
+        "a stop before anything is bound should list no names at all\n--- actual ---\n{}",
+        out
+    );
+    assert!(
+        !out.contains("<builtin"),
+        "the frame must not list the VM's own builtins\n--- actual ---\n{}",
+        out
+    );
+}
+
+#[test]
+fn edge_end_of_input_at_a_stop_resumes_rather_than_hanging() {
+    // The breakpoint is on a loop that runs forever, and the only answer given
+    // is end of input: a debugger that kept asking a closed pipe for answers
+    // would never let this session finish.
+    let out = session(":break 2\nrepeat 3 times\n    say \"tick\"\nend\n");
+
+    assert_eq!(
+        count(&out, "Stopped at line 2"),
+        3,
+        "end of input resumes each iteration, so the breakpoint is reached on \
+         all three without a single answer being typed\n--- actual ---\n{}",
+        out
+    );
+    assert!(
+        out.contains("tick\ntick\ntick\n"),
+        "the program should still run to its end\n--- actual ---\n{}",
+        out
+    );
+    assert!(
+        out.contains("Goodbye!"),
+        "the session should reach EOF and exit rather than spin\n--- actual ---\n{}",
+        out
+    );
+}
+
+/// A line number that is not one is refused, in every way it can be not one.
+#[test]
+fn edge_a_line_number_that_is_not_a_line_is_refused() {
+    let out = session(":break\n:break abc\n:break 0\n:break -1\n:break 1 2\n:break 99999999999999999999999\n:breaks\n:quit\n");
+
+    assert!(
+        out.contains("Usage: :break <line>"),
+        "`:break` with no argument should say what it wants\n--- actual ---\n{}",
+=== REPORT grep ===
+44:| edge_debug_inspects_a_nested_call_stack | nesting_recursion |
+45:| edge_debug_step_into_enters_a_nested_call | nesting_recursion |
+76:| out_of_bounds | covered — breakpoint past EOF and list index `5` on a one-item list |
+80:| nesting_recursion | covered — nested `outer`/`inner` stack inspection and step-into |
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '100,170p' src/lib.rs && sed -n '3550,3590p' src/interpreter.rs
+fn report(rendered: &str) -> ! {
+    eprintln!("Error: {}", rendered);
+    process::exit(1);
+}
+
+pub fn run_source(source: &str) -> Result<(), Error> {
+    run_source_in(source, Path::new("."))
+}
+
+/// The whole pipeline on `source`, resolved from `root`.
+///
+/// [`run_source`] is this against the working directory. `root` is the directory
+/// the program lives in, so a program given as text — a REPL line, a snippet in
+/// a test, a host embedding the interpreter — can still be resolved against the
+/// manifest that belongs to it rather than against wherever the process is.
+pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+    logging::reset();
+    let tokens = Lexer::tokenize(source)?;
+    let ast = parser::parse(tokens)?;
+    analyzer::analyze_in(&ast, root)?;
+
+    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+    result.map(|_| ())
+}
+
+/// The whole pipeline on `source` — lexer, parser, analyzer, then the VM — and
+/// the value of its last statement.
+///
+/// [`run_source`] is the same pipeline and reports only whether it succeeded.
+/// This returns what the program evaluated to, so a caller can assert on a run
+/// that went through the analyzer rather than around it: a test that skips the
+/// analyzer cannot fail on what the analyzer refuses.
+pub fn run_source_value(source: &str) -> Result<Value, Error> {
+    run_source_value_in(source, Path::new("."))
+}
+
+/// [`run_source_value`] against `root` — see [`run_source_in`].
+pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+    // A program starts from the documented defaults. The configuration is
+    // thread-local: this reset reaches the inline wasm path, and the interpreter
+    // resets again on the thread it actually runs the program on, so a native
+    // run cannot inherit an earlier program's threshold, destination or
+    // timestamp mode.
+    logging::reset();
+    let tokens = Lexer::tokenize(source)?;
+    let ast = parser::parse(tokens)?;
+    analyzer::analyze_in(&ast, root)?;
+
+    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+    result
+}
+
+pub fn run_repl() {
+    let mut repl = repl::Repl::new();
+    repl.run();
+}
+
+/// Rejects a run that executed nothing, whichever form of `rb test` asked for
+/// it. A file or project that defines no `test` blocks — or whose only markers
+/// are skips — has verified nothing, so it must not exit 0. A skip increments
+/// `total`, so the count of tests that actually ran is `passed + failed`.
+fn reject_zero_test_run(results: &testing::TestResults, location: &str) -> Result<(), Error> {
+    if results.passed + results.failed == 0 {
+        // A skip still increments `total`, so "nothing was defined" is the
+        // wrong story when the suite did define tests and skipped all of them.
+        if results.total > 0 && results.skipped == results.total {
+            return Err(Error::Io(format!(
+                "No tests were run in '{}' ({} skipped)",
+                location, results.skipped
+            )));
+        }
+        // A body that is not a field or a method declaration runs in the
+        // enclosing scope, in order, and after the type is registered, so a
+        // nested `object` in the body may extend this one.
+        self.run_block(&rest)?;
+
+        Ok(Value::Nothing)
+    }
+
+    fn call_user_function(
+        &mut self,
+        name: &str,
+        function: &FunctionValue,
+        args: &[Value],
+    ) -> Result<Value> {
+        // A decorated function is answered from memory before the call-depth
+        // guard: a hit does not enter the body, so it does not cost a frame.
+        // The lookup is by function identity, so two same-named declarations
+        // never share a cache.
+        if let Some(value) = function.cached(args) {
+            return Ok(value);
+        }
+        if self.call_depth >= self.max_call_depth {
+            return Err(Error::Limit(
+                format!(
+                    "Maximum call depth of {} reached while calling '{}'",
+                    self.max_call_depth, name
+                ),
+                self.span(),
+            ));
+        }
+
+        // The captured scopes go on the stack *above* the caller's frames, and
+        // the parameters above those, so the body reads its own environment
+        // rather than a same-named binding of whoever called it, and a
+        // parameter shadows what it captured.
+        let caller_depth = self.locals.len();
+        for scope in function.captured.iter() {
+            self.locals.push(scope.clone());
+        }
+        // Where this frame's own scopes begin: above the captured ones it
+        // dragged in, so `.locals` inside the frame lists the frame's bindings
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,120p' phases/phase-143/REPORT.md
+# Phase 143 — Implement Interactive CLI Debugger & Stepper (`rb debug`)
+
+## Reproduction (before)
+
+```
+$ rb debug target/tmp_dbg.rb
+Redblue v0.4.3 - A programming language as readable as plain English
+...
+Usage:
+  rb run <file>  Run a Redblue file
+...
+$ echo $?
+1
+```
+
+`rb debug <file>` was not a command: the three-argument form fell into the
+generic usage arm and printed help. The debugger primitives in
+`src/debugger.rs` and `src/repl/debug_repl.rs` were reachable only from the REPL.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/debug_cli.rs | +291 | `rb debug <file>` session: hook, breakpoints, `c`/`n`/`s`, frame/stack/locals, expression evaluation, breakpoint commands |
+| src/lib.rs | +66 −1 | `debug` dispatch and `--break`/`-b` argument parsing; help line |
+| tests/debug_cli_test.rs | +426 | end-to-end CLI tests over the real binary |
+| NATIVE.md | +2 −2 | citation line numbers shifted by the new `src/lib.rs` code |
+| src/bytecode/format.rs | +7 −7 | citation check line numbers moved with the source |
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| debug_stops_at_a_breakpoint_and_continues | singleton / boundary |
+| debug_short_break_flag_stops_the_program | `-b <line>` alias |
+| debug_equals_break_spelling_stops_the_program | `--break=<line>` spelling |
+| edge_debug_duplicate_breakpoint_spellings_keep_the_breakpoint | duplicate pre-run breakpoints stay armed |
+| debug_next_steps_one_line_at_a_time | boundary (first line, then every line) |
+| debug_evaluates_an_expression_at_a_pause_point | singleton binding evaluation |
+| edge_debug_break_and_delete_round_trip | interactive `b`/`d` round-trip |
+| edge_debug_quit_resumes_to_the_end | `q` resumes to the end |
+| edge_debug_print_evaluation_has_a_step_limit | resource_limit / failure |
+| edge_debug_with_zero_breakpoints_runs_to_completion | zero / empty |
+| edge_debug_inspects_a_nested_call_stack | nesting_recursion |
+| edge_debug_step_into_enters_a_nested_call | nesting_recursion |
+| edge_debug_rejects_an_invalid_breakpoint_cleanly | malformed_input / failure |
+| edge_debug_rejects_a_breakpoint_past_the_end | out_of_bounds / failure |
+| edge_debug_rejects_an_unknown_flag | malformed_input / failure |
+| edge_debug_reports_an_unknown_command_without_panicking | malformed_input |
+| edge_debug_reports_a_runtime_failure_inside_the_session | out_of_bounds / failure |
+| edge_debug_evaluates_a_type_mismatch_as_an_error | type_mismatch / failure |
+| edge_debug_empty_program_runs_cleanly | empty |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 734 passed, 0 failed |
+| cargo test --test debug_cli_test | 19 passed, 0 failed |
+| cargo test --test debugger_test | 16 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-143 | PREFLIGHT CLEAN (exit 0) |
+
+The full `cargo test --all-targets` was not run locally, per the phase
+instructions: the dispatcher runs the full `verify.sh` gate immediately after
+this run.
+
+## Test-requirement matrix
+
+| Row | Covered / N/A + why |
+|---|---|
+| empty | covered — `edge_debug_empty_program_runs_cleanly` |
+| singleton | covered — a program with one binding, evaluated at a stop |
+| boundary | covered — breakpoint on the first line, and stepping to the last line |
+| out_of_bounds | covered — breakpoint past EOF and list index `5` on a one-item list |
+| type_mismatch | covered — `p x[0]` where `x` is a number is a reported error |
+| numeric_boundary | N/A — no arithmetic or numeric handling is added; evaluation uses the VM unchanged |
+| unicode | N/A — no new text handling; source and values are printed verbatim by the existing formatter |
+| nesting_recursion | covered — nested `outer`/`inner` stack inspection and step-into |
+| duplicate_missing_keys | N/A — no record key handling is added |
+| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command |
+| resource_limit | covered — `edge_debug_print_evaluation_has_a_step_limit` makes `p` evaluate an unbounded loop and observes the `EVAL_MAX_STEPS` step-budget failure without hanging the session; the program itself still finishes |
+
+## Invariants touched
+
+- None. `rb debug` uses the existing `DebugSession` hook and does not change what
+  the VM executes or the language surface.
+
+## Known gaps / follow-ups
+
+- Breakpoints are set before the run with `--break`/`-b`/`--break=<line>`, or
+  interactively while stopped with `b`; there is no pre-run prompt. A later
+  phase could add one. Pre-run breakpoints are set (not toggled), so naming the
+  same line twice leaves it armed.
+- `quit` resumes the program rather than aborting it, matching the REPL's
+  existing `q`/`detach` answer.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "STACK_BYTES_PER_CALL\|MAX_CALL_DEPTH" build.rs && grep -rn "fn run_file_with_diagnostic\|fn run_file" src/lib.rs src/main.rs src/cli.rs | head
+19:const MAX_CALL_DEPTH: usize = 1000;
+23:/// [`MAX_CALL_DEPTH`] needs about 60 MiB, well past the 16 MiB a main thread
+28:const STACK_BYTES_PER_CALL: usize = 256 * 1024;
+37:         pub const MAX_CALL_DEPTH: usize = {MAX_CALL_DEPTH};\n\
+45:         /// Generated by `build.rs`, which multiplies this by [`MAX_CALL_DEPTH`] to\n\
+47:         pub(crate) const STACK_BYTES_PER_CALL: usize = {STACK_BYTES_PER_CALL};\n"
+67:    // The size is `MAX_CALL_DEPTH * STACK_BYTES_PER_CALL` — the *same product*
+88:        let stack_bytes = MAX_CALL_DEPTH * STACK_BYTES_PER_CALL;
+src/lib.rs:70:pub fn run_file(path: &str) -> Result<(), Error> {
+src/lib.rs:91:fn run_file_with_diagnostic(path: &str) -> std::result::Result<(), String> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "pub fn root_of\|fn root_of" src/lib.rs && sed -n '65,100p' src/lib.rs && grep -n "pub fn new_in" src/interpreter.rs | head
+82:fn root_of(path: &str) -> &Path {
+/// `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb` — the same pins
+/// `analyze_in(&program, "subdir")` and `BytecodeVm::new_in("subdir")` are
+/// given, so all three agree about one program rather than the first two
+/// consulting the program's own manifest and the rest consulting the working
+/// directory's.
+pub fn run_file(path: &str) -> Result<(), Error> {
+    let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
+
+    run_source_in(&source, root_of(path))
+}
+
+/// The directory a program at `path` resolves its dependencies from: the one
+/// holding it.
+///
+/// `Path::parent` answers `""` for a bare `prog.rb`, which is the working
+/// directory written as nothing; `.` is the same answer spelled as a path, and
+/// is what everything downstream compares against.
+fn root_of(path: &str) -> &Path {
+    Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Runs `path` and, when it fails, renders the source line and caret for the
+/// failure next to the message.
+fn run_file_with_diagnostic(path: &str) -> std::result::Result<(), String> {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => return Err(Error::Io(e.to_string()).to_string()),
+    };
+
+    run_source_in(&source, root_of(path)).map_err(|e| e.render(&source, Some(path)))
+}
+
+fn report(rendered: &str) -> ! {
+812:    pub fn new_in(root: &std::path::Path) -> Self {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '110,180p' src/repl/debug_repl.rs && grep -n "struct Vm\|unsafe impl Send\|Rc<\|RefCell" src/interpreter.rs | head -20
+/// statement is first visible at the end, not at any statement stop.
+    scratch: Vm,
+}
+
+/// A debug session: a fork of the parent's VM with a hook attached, the
+/// watches registered against it, and the block the sub-REPL is buffering.
+pub struct DebugRepl {
+    vm: Vm,
+    state: Arc<Mutex<State>>,
+    buffer: Vec<String>,
+    style: Style,
+    /// The sub-REPL's own `_`, kept here so the parent's last result is never
+    /// written to by anything the sub-REPL runs.
+    variables: HashMap<String, Value>,
+    /// The session directory relative file arguments are resolved against.
+    cwd: PathBuf,
+}
+
+impl DebugRepl {
+    /// A sub-REPL over `vm` — a [`Vm::fork`] of the parent's — with the hook
+    /// that observes every statement it runs already attached, and with the
+    /// session directory the parent's file commands already use, so `.debug
+    /// <relative file>` reads the same place `:load` would.
+    pub(super) fn with_dir(mut vm: Vm, style: Style, cwd: PathBuf) -> Self {
+        // The watcher's own VM: bindings are overwritten at every step (see
+        // [`Vm::observe_bindings`]), and it is told it is answering a question
+        // so an effectful builtin — `files.write`, `network.post` — is refused
+        // at the call rather than run for real on behalf of an expression that
+        // was only being watched.
+        let mut scratch = Vm::new_in(vm.root());
+        scratch.ask_questions(true);
+        // The budget is one evaluation's, not a program's: see
+        // [`WATCH_MAX_STEPS`].
+        scratch.set_max_steps(WATCH_MAX_STEPS);
+        let state = Arc::new(Mutex::new(State {
+            watches: Vec::new(),
+            trace: Trace::default(),
+            scratch,
+        }));
+        let hook_state = Arc::clone(&state);
+        vm.set_debug_hook(Some(Box::new(move |event| {
+            // The hook runs inside the program being debugged, so a panic in
+            // it would take that program down with it. A watcher that panics
+            // is one failed watch — reported, not fatal — so the whole of the
+            // observation is caught here and the program carries on.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut state = hook_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                observe(&mut state, &event);
+            }));
+            if let Err(payload) = outcome {
+                let mut state = hook_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.trace.reports.push(format!(
+                    "watch: the watcher panicked: {}",
+                    panic_message(payload)
+                ));
+            }
+            DebugAction::Run
+        })));
+        // The fork arrives carrying the parent's last-value bindings, and the
+        // sub-REPL's own `_` starts empty. Clear both halves of the inherited
+        // pair, not only the alias: a parent `_` left in the fork would answer
+        // the parent's last value through `_` while the freshly-cleared `$_`
+        // says there is none.
+        vm.set_global_binding("_", None);
+        let mut repl = Self {
+            vm,
+            state,
+372:pub struct Vm {
+755:struct VmModuleLoader<'a> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '166,280p' src/interpreter.rs
+/// resolve the manifest *that program* declares rather than the one belonging to
+/// whatever directory the host was in.
+pub fn run_isolated_in(program: &Program, root: &std::path::Path) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in(program, resolve_max_call_depth(), root)
+}
+
+/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in(program, depth, std::path::Path::new("."))
+}
+
+/// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
+///
+/// Split out for the same reason [`run_isolated_with_depth`] is: a test has to
+/// be able to ask for a stack this process cannot reserve — the case
+/// `run_without_a_sized_thread` decides — and the only way to reach it without
+/// mutating the process environment is to hand the number in. It reads a depth,
+/// not bytes: the size asked for is `depth * STACK_BYTES_PER_CALL`, so a depth
+/// past what any thread can carry asks for the impossible and the refusal is the
+/// answer under test.
+pub fn run_isolated_with_depth_in(
+    program: &Program,
+    depth: usize,
+    root: &std::path::Path,
+) -> (Vm, Result<Value>) {
+    let limit = depth.max(1);
+    let threaded = program.clone();
+    let root = root.to_path_buf();
+    let capture_member = crate::wasm::capture_member();
+    let builder = std::thread::Builder::new()
+        .name("redblue-vm".to_string())
+        .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
+
+    let joined = match builder.spawn({
+        let root = root.clone();
+        move || {
+            // The configuration is thread-local, so the reset has to happen on
+            // the thread that runs the program. The caller's reset only reaches
+            // the inline wasm path; this is the one this run actually uses.
+            crate::logging::reset();
+            crate::wasm::join_capture(capture_member);
+            let mut vm = Vm::new_in(&root);
+            let result = vm.run(&threaded);
+            (vm, result)
+        }
+    }) {
+        Ok(handle) => handle.join(),
+        Err(_) => return run_without_a_sized_thread(program, limit, root),
+    };
+
+    match joined {
+        Ok(result) => result,
+        Err(_) => (
+            Vm::new(),
+            Err(Error::Runtime(
+                "The interpreter thread stopped unexpectedly".to_string(),
+                Span::unknown(),
+            )),
+        ),
+    }
+}
+
+/// What to do when the thread [`run_isolated`] needs cannot be started.
+///
+/// The thread buys exactly one thing: stack room for the configured call depth.
+/// `MAX_CALL_DEPTH` frames of `STACK_BYTES_PER_CALL` is what the depth counter
+/// assumes is physically reachable, and a stack that is not that big turns the
+/// catchable `Limit` the counter raises back into a native stack overflow — an
+/// abort, not a failure a host can catch and not a page that can show anything.
+///
+/// So there is no fallback here that runs the program on a stack smaller than
+/// the counter's assumption. There is one place where running inline is not
+/// running unprotected: `wasm32-unknown-unknown` has no threads, `spawn` always
+/// fails there, and `build.rs` links the module's single shadow stack from the
+/// very same `limit * STACK_BYTES_PER_CALL` product. On that target the inline
+/// run is on a stack sized for the whole limit, which is why the two builds can
+/// be trusted to stop at the same depth — and it is scoped to that target
+/// rather than to "the spawn failed", because on any other target a failed
+/// spawn means the stack could not be had and the run has to be refused.
+fn run_without_a_sized_thread(
+    program: &Program,
+    limit: usize,
+    root: std::path::PathBuf,
+) -> (Vm, Result<Value>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = limit;
+        // The inline run is the program's thread, so it resets the configuration
+        // here just as the spawned path does.
+        crate::logging::reset();
+        let mut vm = Vm::new_in(&root);
+        let result = vm.run(program);
+        (vm, result)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (program, root);
+        (
+            Vm::new(),
+            Err(Error::Limit(
+                format!(
+                    "Cannot start the interpreter thread: a stack for {limit} calls could not be \
+                     reserved, and running on a smaller one would stop the process rather than \
+                     the program"
+                ),
+                Span::unknown(),
+            )),
+        )
+    }
+}
+
+/// The language context a program has built: the module files it has loaded,
+/// the aliases it named them by, the modules it declared, the members they
+/// published, and the objects it declared.
+///
+[0m
+[0m← [0mEdit src/interpreter.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
++++ /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
+@@ -187,42 +187,71 @@
+     program: &Program,
+     depth: usize,
+     root: &std::path::Path,
+ ) -> (Vm, Result<Value>) {
++    run_isolated_with_depth_in_hook(program, depth, root, None)
++}
++
++/// [`run_isolated_with_depth_in`] with a debugger hook installed on the VM
++/// before it runs.
++///
++/// The hook has to be installed on the thread that actually executes the
++/// program, because that thread's stack is the one sized for the call-depth
++/// limit. A caller that built a [`Vm`], set a hook and ran it on its own thread
++/// would bypass that sizing — and a program recursing near the limit could then
++/// overflow the caller's stack rather than stop with the catchable `Limit` the
++/// depth counter raises.
++pub fn run_isolated_with_depth_in_hook(
++    program: &Program,
++    depth: usize,
++    root: &std::path::Path,
++    hook: Option<DebugHook>,
++) -> (Vm, Result<Value>) {
+     let limit = depth.max(1);
+-    let threaded = program.clone();
+     let root = root.to_path_buf();
+-    let capture_member = crate::wasm::capture_member();
+-    let builder = std::thread::Builder::new()
+-        .name("redblue-vm".to_string())
+-        .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
+ 
+-    let joined = match builder.spawn({
+-        let root = root.clone();
+-        move || {
+-            // The configuration is thread-local, so the reset has to happen on
+-            // the thread that runs the program. The caller's reset only reaches
+-            // the inline wasm path; this is the one this run actually uses.
+-            crate::logging::reset();
+-            crate::wasm::join_capture(capture_member);
+-            let mut vm = Vm::new_in(&root);
+-            let result = vm.run(&threaded);
+-            (vm, result)
+-        }
+-    }) {
+-        Ok(handle) => handle.join(),
+-        Err(_) => return run_without_a_sized_thread(program, limit, root),
+-    };
++    #[cfg(target_arch = "wasm32")]
++    {
++        return run_without_a_sized_thread(program, limit, root, hook);
++    }
+ 
+-    match joined {
+-        Ok(result) => result,
+-        Err(_) => (
+-            Vm::new(),
+-            Err(Error::Runtime(
+-                "The interpreter thread stopped unexpectedly".to_string(),
+-                Span::unknown(),
+-            )),
+-        ),
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let threaded = program.clone();
++        let capture_member = crate::wasm::capture_member();
++        let builder = std::thread::Builder::new()
++            .name("redblue-vm".to_string())
++            .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
++
++        let joined = match builder.spawn({
++            let root = root.clone();
++            move || {
++                // The configuration is thread-local, so the reset has to happen
++                // on the thread that runs the program. The caller's reset only
++                // reaches the inline wasm path; this is the one this run
++                // actually uses.
++                crate::logging::reset();
++                crate::wasm::join_capture(capture_member);
++                let mut vm = Vm::new_in(&root);
++                vm.set_debug_hook(hook);
++                let result = vm.run(&threaded);
++                (vm, result)
++            }
++        }) {
++            Ok(handle) => handle.join(),
++            Err(_) => return run_without_a_sized_thread(program, limit, root, None),
++        };
++
++        match joined {
++            Ok(result) => result,
++            Err(_) => (
++                Vm::new(),
++                Err(Error::Runtime(
++                    "The interpreter thread stopped unexpectedly".to_string(),
++                    Span::unknown(),
++                )),
++            ),
++        }
+     }
+ }
+ 
+ /// What to do when the thread [`run_isolated`] needs cannot be started.
+
+[0m
+[0m← [0mEdit src/interpreter.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
++++ /home/runner/work/rbops/rbops/redblue/src/interpreter.rs
+@@ -274,22 +274,24 @@
+ fn run_without_a_sized_thread(
+     program: &Program,
+     limit: usize,
+     root: std::path::PathBuf,
++    hook: Option<DebugHook>,
+ ) -> (Vm, Result<Value>) {
+     #[cfg(target_arch = "wasm32")]
+     {
+         let _ = limit;
+         // The inline run is the program's thread, so it resets the configuration
+         // here just as the spawned path does.
+         crate::logging::reset();
+         let mut vm = Vm::new_in(&root);
++        vm.set_debug_hook(hook);
+         let result = vm.run(program);
+         (vm, result)
+     }
+     #[cfg(not(target_arch = "wasm32"))]
+     {
+-        let _ = (program, root);
++        let _ = (program, root, hook);
+         (
+             Vm::new(),
+             Err(Error::Limit(
+                 format!(
+
+[0m
+[0m← [0mEdit src/lib.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/lib.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/lib.rs
++++ /home/runner/work/rbops/rbops/redblue/src/lib.rs
+@@ -51,9 +51,10 @@
+ pub use bytecode::{compile_source, Chunk, Opcode};
+ pub use interpreter::{
+     resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
+     run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+-    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
++    run_isolated_with_depth_in_hook, CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV,
++    MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+     MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+ };
+ pub use value::{expect_repeat_count, FunctionBody, FunctionValue, Value};
+ 
+
+[0m
+[0m← [0mEdit src/debug_cli.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
++++ /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+@@ -13,9 +13,9 @@
+ 
+ use crate::analyzer;
+ use crate::debugger::{lock, DebugAction, DebugEvent, DebugSession, StepMode};
+ use crate::error::Error;
+-use crate::interpreter::Vm;
++use crate::interpreter::{resolve_max_call_depth, run_isolated_with_depth_in_hook, Vm};
+ use crate::lexer::Lexer;
+ use crate::parser;
+ use crate::value::THIS_TYPE_NAME;
+ 
+
+[0m
+[0m← [0mEdit src/debug_cli.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
++++ /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+@@ -71,16 +71,15 @@
+             session.set_breakpoint(line);
+         }
+     }
+ 
+-    let mut vm = Vm::new_in(root);
+     let mut scratch = Vm::new_in(root);
+     scratch.ask_questions(true);
+     scratch.set_max_steps(EVAL_MAX_STEPS);
+ 
+     let hook_session = Arc::clone(&session);
+     let hook_lines = source_lines.clone();
+-    vm.set_debug_hook(Some(Box::new(move |event| {
++    let hook = Box::new(move |event| {
+         let mut session = lock(&hook_session);
+         if !session.poll(&event) {
+             return DebugAction::Run;
+         }
+@@ -89,11 +88,20 @@
+         }
+         let action = cli_stop(&mut session, &event, &mut scratch, &hook_lines);
+         session.record_action(action);
+         action
+-    })));
++    });
+ 
+-    vm.run(&program)
++    // Run on the same sized thread `rb run` uses: the VM recurses natively, so
++    // a program near the call-depth limit would otherwise overflow this
++    // thread's stack and abort instead of raising the catchable limit error.
++    let (_vm, result) = run_isolated_with_depth_in_hook(
++        &program,
++        resolve_max_call_depth(),
++        root,
++        Some(hook),
++    );
++    result
+         .map(|_| ())
+         .map_err(|e| e.render(&source, Some(path)))
+ }
+ 
+
+[0m
+[0m← [0mEdit src/debug_cli.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
++++ /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+@@ -11,9 +11,9 @@
+ use std::io::{self, Write};
+ use std::sync::Arc;
+ 
+ use crate::analyzer;
+-use crate::debugger::{lock, DebugAction, DebugEvent, DebugSession, StepMode};
++use crate::debugger::{lock, DebugAction, DebugEvent, DebugHook, DebugSession, StepMode};
+ use crate::error::Error;
+ use crate::interpreter::{resolve_max_call_depth, run_isolated_with_depth_in_hook, Vm};
+ use crate::lexer::Lexer;
+ use crate::parser;
+
+[0m
+[0m← [0mEdit src/debug_cli.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
++++ /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+@@ -77,9 +77,9 @@
+ scratch.set_max_steps(EVAL_MAX_STEPS);
+ 
+ let hook_session = Arc::clone(&session);
+ let hook_lines = source_lines.clone();
+-let hook = Box::new(move |event| {
++let hook: DebugHook = Box::new(move |event| {
+     let mut session = lock(&hook_session);
+     if !session.poll(&event) {
+         return DebugAction::Run;
+     }
+
+[0m
+[0m← [0mEdit src/debug_cli.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
++++ /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs
+@@ -119,8 +119,9 @@
+     return DebugAction::Run;
+ }
+ let Some(input) = read_line() else {
+     println!();
++    println!("Input closed; continuing.");
+     return DebugAction::Run;
+ };
+ let trimmed = input.trim();
+ if trimmed.is_empty() {
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && tail -20 tests/debug_cli_test.rs
+"--break".to_string(),
+            "2".to_string(),
+            "-b".to_string(),
+            "2".to_string(),
+        ],
+        "c\n",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Stopped at line 2"),
+        "naming the same line twice must leave it armed rather than toggle it off:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('3'),
+        "the program should still finish:\n{}",
+        out.stdout
+    );
+}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat >> tests/debug_cli_test.rs <<'EOF'
+
+#[test]
+fn edge_debug_matches_run_at_the_call_depth_limit() {
+    let path =
+        scratch_program("to recurse(n)\n    give back recurse(n + 1)\nend\n\nsay recurse(0)\n");
+    let path_arg = path.to_string_lossy().into_owned();
+    let run = invoke(&["run".to_string(), path_arg.clone()], "");
+    let debug = invoke(&["debug".to_string(), path_arg], "");
+
+    assert_ne!(
+        run.code,
+        Some(0),
+        "rb run should stop at the call-depth limit rather than crash"
+    );
+    assert_eq!(
+        debug.code, run.code,
+        "rb debug should fail the same way rb run does\nrun stderr:\n{}\ndebug stderr:\n{}",
+        run.stderr, debug.stderr
+    );
+    assert!(
+        debug.stderr.contains("Maximum call depth"),
+        "the depth-limit error should be reported by the debugger:\n{}",
+        debug.stderr
+    );
+    assert!(
+        !debug.stderr.contains("panicked")
+            && !debug.stderr.to_ascii_lowercase().contains("overflow"),
+        "reaching the limit must be a clean error, not a crash:\n{}",
+        debug.stderr
+    );
+}
+
+#[test]
+fn edge_debug_eof_at_a_stop_reports_and_continues() {
+    let path = scratch_program("set x to 1\nsay x\n");
+    let out = invoke(
+        &[
+            "debug".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--break".to_string(),
+            "1".to_string(),
+        ],
+        "",
+    );
+
+    assert_eq!(out.code, Some(0), "stderr:\n{}", out.stderr);
+    assert!(
+        out.stdout.contains("Input closed; continuing."),
+        "losing input at a stop should be reported:\n{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.trim_end().ends_with('1'),
+        "the program should still run to its end after EOF:\n{}",
+        out.stdout
+    );
+}
+EOF
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check
+Diff in /home/runner/work/rbops/rbops/redblue/src/debug_cli.rs:94:
+     // Run on the same sized thread `rb run` uses: the VM recurses natively, so
+     // a program near the call-depth limit would otherwise overflow this
+     // thread's stack and abort instead of raising the catchable limit error.
+-    let (_vm, result) = run_isolated_with_depth_in_hook(
+-        &program,
+-        resolve_max_call_depth(),
+-        root,
+-        Some(hook),
+-    );
++    let (_vm, result) =
++        run_isolated_with_depth_in_hook(&program, resolve_max_call_depth(), root, Some(hook));
+     result
+         .map(|_| ())
+         .map_err(|e| e.render(&source, Some(path)))
+Diff in /home/runner/work/rbops/rbops/redblue/src/lib.rs:53:
+     resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
+     run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+     run_isolated_with_depth_in_hook, CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV,
+-    MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+-    MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
++    MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS,
++    NETWORK_TIMEOUT_SECS,
+ };
+ pub use value::{expect_repeat_count, FunctionBody, FunctionValue, Value};
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo fmt --all -- --check
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.4.3 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.06s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib && cargo test --test debug_cli_test
+...output truncated...
+
+Full output saved to: /home/runner/.local/share/opencode/tool-output/tool_242696d41001mDKRkkZ7gWnJkL
+
+to
+test repl::tests::edge_a_range_bound_or_an_alias_is_not_a_function_declaration ... ok
+test repl::tests::edge_a_block_of_few_very_long_lines_is_dropped_too ... ok
+SAVED
+test repl::tests::edge_a_read_that_fails_ends_the_session_and_is_reported_as_a_failure ... ok
+SAVED
+RESTORED
+test repl::tests::edge_a_restored_command_is_listed_and_not_run_again ... ok
+test repl::tests::edge_a_restored_block_runs_as_the_block_it_was ... ok
+test repl::tests::edge_a_run_of_a_file_that_cannot_be_read_reports_the_failure_and_the_session_goes_on ... ok
+test repl::tests::edge_a_run_of_a_file_that_does_not_parse_reports_the_failure_and_the_session_goes_on ... ok
+test repl::tests::edge_a_stray_end_does_not_capture_the_lines_after_it ... ok
+test repl::tests::edge_a_session_refuses_a_watch_past_its_limit ... ok
+test repl::tests::edge_a_watch_can_call_an_object_method_the_program_declared ... ok
+test repl::tests::edge_a_watch_on_an_unbound_name_reports_per_step_and_the_run_still_finishes ... ok
+test repl::tests::edge_a_watch_that_cannot_parse_fails_and_the_session_goes_on ... ok
+test repl::tests::edge_a_watch_that_panics_is_reported_rather_than_propagated ... ok
+test repl::tests::edge_alias_cycle_refusal_uses_the_alias_wording ... ok
+test repl::tests::edge_a_watch_that_would_change_the_world_is_refused_and_writes_nothing ... ok
+test repl::tests::edge_alias_table_stops_at_its_capacity ... ok
+test repl::tests::edge_an_imported_modules_internal_names_are_not_session_names ... ok
+test repl::tests::edge_bind_follows_another_key ... ok
+test repl::tests::edge_an_unclosed_block_is_still_reported_at_end_of_input ... ok
+test repl::tests::edge_bind_reaches_a_command_with_an_argument ... ok
+test repl::tests::edge_bind_keeps_the_command_it_resolved_when_the_target_alias_changes ... ok
+test repl::tests::edge_bind_refuses_a_key_bound_to_a_command_that_rebinds_it ... ok
+test repl::tests::edge_bind_refuses_a_key_that_is_not_usable ... ok
+test repl::tests::edge_bind_refuses_a_key_bound_to_itself ... ok
+test repl::tests::edge_bind_refuses_a_key_that_shadows_a_builtin_command ... ok
+test repl::tests::edge_bind_refuses_a_target_that_is_not_a_command ... ok
+test repl::tests::edge_bind_refuses_an_indirect_cycle ... ok
+test repl::tests::edge_bind_refuses_an_unknown_command_at_bind_time ... ok
+test repl::tests::edge_bind_with_a_key_but_no_command_names_the_missing_command ... ok
+test repl::tests::edge_bind_with_no_argument_is_a_named_usage_error ... ok
+test repl::tests::edge_completion_after_reset_forgets_the_sessions_names ... ok
+test repl::tests::edge_control_d_ends_the_session_with_the_farewell_it_always_printed ... ok
+test repl::tests::edge_debug_resolves_a_relative_file_against_the_session_directory ... ok
+test repl::tests::edge_bind_table_stops_at_its_capacity ... ok
+test repl::tests::edge_empty_input_is_not_recorded_and_runs_nothing ... ok
+test repl::tests::edge_eof_with_nothing_buffered_is_not_an_incomplete_block ... ok
+test repl::tests::edge_eof_with_an_unclosed_block_reports_it_and_lets_the_buffer_go ... ok
+World
+Hello, World!
+30
+Adult
+Hello!
+Hello!
+Hello!
+Hello, World!
+test repl::tests::edge_every_example_is_a_program_the_session_runs ... ok
+Hello
+big
+1
+2
+3
+test repl::tests::edge_every_quick_reference_snippet_is_a_program_the_session_runs ... ok
+test repl::tests::edge_format_on_entry_survives_reset_on_both_sides ... ok
+test repl::tests::edge_format_with_an_empty_buffer_is_a_no_op ... ok
+test repl::tests::edge_inspect_finds_a_name_the_session_bound ... ok
+test repl::tests::edge_inspect_reports_the_redblue_type_of_the_value ... ok
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+test repl::tests::edge_a_block_that_outgrows_the_buffer_is_dropped_not_kept ... ok
+test repl::tests::edge_macro_table_stops_at_its_capacity ... ok
+test repl::tests::edge_module_completion_offers_session_aliases_and_macro_names ... ok
+hi
+test repl::tests::edge_reset_drops_a_block_the_session_had_not_finished_typing ... ok
+test repl::tests::edge_restore_of_a_missing_file_leaves_the_history_alone ... ok
+test repl::tests::edge_sub_repl_commands_outside_a_session_say_how_to_open_one ... ok
+test repl::tests::edge_the_report_of_an_unclosed_block_echoes_only_some_of_it ... ok
+test repl::tests::edge_vars_lists_every_name_in_a_fixed_order ... ok
+test repl::tests::edge_vars_lists_the_names_the_session_has_bound ... ok
+11
+test repl::tests::engines::bindings_survive_both_directions_of_a_switch ... ok
+test repl::tests::engines::edge_a_bare_vm_asks_without_switching ... ok
+test repl::tests::engines::edge_a_bytecode_import_joins_the_walker_context_on_a_switch ... ok
+test repl::tests::engines::edge_a_bytecode_object_joins_the_walker_context_on_a_switch ... ok
+7
+test repl::tests::engines::edge_a_saved_walker_session_returns_a_bytecode_session_to_the_walker ... ok
+test repl::tests::engines::edge_a_walker_state_section_names_the_engine_it_saved ... ok
+test repl::tests::engines::edge_an_import_alias_survives_a_second_bytecode_line ... ok
+test repl::tests::engines::edge_engine_specific_divergence_is_reported_with_the_engine_named ... ok
+test repl::tests::engines::edge_restoring_a_walker_session_with_aliases_keeps_the_default_prompt ... ok
+test repl::tests::engines::edge_vm_choice_survives_save_and_restore ... ok
+test repl::tests::engines::edge_vm_rapid_double_switch_is_idempotent ... ok
+test repl::tests::engines::edge_vm_refuses_a_third_engine_name_and_names_the_two ... ok
+test repl::tests::engines::edge_vm_switch_inside_a_multiline_block_applies_at_execution ... ok
+test repl::tests::engines::vm_switches_engine_and_the_next_program_runs_there ... ok
+test repl::tests::environment_map::edge_a_session_binding_that_shadows_an_import_stays_visible ... ok
+test repl::tests::environment_map::edge_an_import_lists_only_its_own_members_across_prefix_overlap ... ok
+test repl::tests::environment_map::edge_dir_on_a_non_record_omits_the_fields_section ... ok
+test repl::tests::environment_map::edge_dir_on_an_object_shows_its_type_fields_and_methods ... ok
+test repl::tests::environment_map::edge_dir_recognises_an_object_instance_bound_to_another_name ... ok
+test repl::tests::environment_map::edge_dir_recognises_an_object_returned_by_an_expression ... ok
+test repl::tests::environment_map::edge_dir_refuses_a_statement_rather_than_describing_it ... ok
+test repl::tests::environment_map::edge_environment_on_a_fresh_session_names_empty_sections ... ok
+test repl::tests::environment_map::edge_importing_does_not_duplicate_session_rows ... ok
+test repl::tests::environment_map::edge_typehints_omits_imported_module_placeholders ... ok
+test repl::tests::environment_map::edge_types_renders_a_hundred_field_record_completely ... ok
+test repl::tests::environment_map::edge_types_shows_a_rebound_object_name_by_its_actual_shape ... ok
+test repl::tests::environment_map::edge_types_walks_a_list_deeper_than_the_call_stack ... ok
+test repl::tests::environment_map::edge_types_with_no_records_bound_is_named_empty ... ok
+test repl::tests::environment_map::environment_has_session_import_and_builtin_sections ... ok
+test repl::tests::environment_map::the_environment_commands_parse ... ok
+test repl::tests::environment_map::typehints_track_a_rebinding_to_another_type ... ok
+test repl::tests::environment_map::types_names_the_record_shape_and_dir_lists_its_fields ... ok
+test repl::tests::error_rendering::a_failure_a_line_produces_is_drawn_with_that_line_under_it ... ok
+test repl::tests::error_rendering::a_failure_covering_several_lines_is_drawn_across_them ... ok
+test repl::tests::error_rendering::a_session_failure_says_the_same_place_run_does ... ok
+test repl::tests::error_rendering::colour_leaves_the_renderers_own_truncation_notice_unpainted ... ok
+test repl::tests::error_rendering::colour_paints_the_diagnostic_and_leaves_the_source_line_plain ... ok
+test repl::tests::error_rendering::edge_a_failure_inside_a_block_points_into_the_block ... ok
+test repl::tests::error_rendering::edge_a_failure_on_an_empty_line_is_drawn_as_an_empty_line ... ok
+test repl::tests::error_rendering::edge_a_failure_with_no_position_renders_the_message_alone ... ok
+test repl::tests::error_rendering::edge_a_line_with_wide_characters_is_drawn_intact ... ok
+test repl::tests::error_rendering::edge_a_position_beyond_the_buffer_renders_the_location_and_stops ... ok
+test repl::tests::error_rendering::edge_a_wide_line_is_drawn_whole_and_the_caret_stays_under_its_column ... ok
+test repl::tests::error_rendering::the_bytecode_engine_reports_the_same_failure_in_the_same_place ... ok
+test repl::tests::format_prints_the_canonical_block_without_running_it ... ok
+test repl::tests::funcs_lists_the_functions_the_session_declared ... ok
+test repl::tests::handle_command_consumes_a_command_and_leaves_source_alone ... ok
+test repl::tests::handle_command_of_quit_stops_the_session ... ok
+test repl::tests::handle_command_reports_a_command_missing_its_argument ... ok
+test repl::tests::interrupt_abandons_the_line_and_keeps_the_session_alive ... ok
+test repl::tests::introspection::doc_lists_the_members_the_registry_registers ... ok
+test repl::tests::introspection::edge_a_deeply_nested_question_is_refused_rather_than_overflowing ... ok
+test repl::tests::introspection::edge_a_reset_forgets_the_lines_of_the_bindings_it_forgets ... ok
+test repl::tests::introspection::edge_a_value_read_by_a_set_stays_on_the_line_that_bound_it ... ok
+test repl::tests::introspection::edge_doc_and_completion_agree_about_which_names_are_modules ... ok
+test repl::tests::introspection::edge_doc_of_an_unknown_module_is_refused_by_name ... ok
+test repl::tests::introspection::edge_help_names_every_command_that_inspects_code ... ok
+test repl::tests::introspection::edge_sighelp_of_an_empty_name_and_of_a_session_function ... ok
+test repl::tests::introspection::edge_the_completer_offers_the_introspection_commands ... ok
+test repl::tests::introspection::edge_the_refusal_is_the_questions_and_not_the_language ... ok
+test repl::tests::introspection::edge_type_of_an_unknown_name_is_a_clean_error ... ok
+test repl::tests::introspection::edge_type_refuses_a_call_that_changes_the_world_and_the_file_survives ... ok
+test repl::tests::introspection::edge_type_refuses_a_call_written_through_an_import_alias ... ok
+test repl::tests::introspection::edge_type_refuses_a_program_and_the_session_never_knows_it_happened ... ok
+test repl::tests::introspection::edge_type_refuses_a_question_whose_call_hides_behind_a_declared_function ... ok
+test repl::tests::edge_macro_recording_stops_at_its_line_capacity ... ok
+test repl::tests::introspection::edge_type_with_no_argument_is_refused_before_anything_runs ... ok
+test repl::tests::introspection::edge_which_names_a_module_the_session_declared_itself ... ok
+test repl::tests::introspection::edge_which_names_every_name_one_import_binds ... ok
+test repl::tests::introspection::edge_which_reports_the_latest_set_of_a_name ... ok
+test repl::tests::introspection::sighelp_answers_for_every_registered_builtin ... ok
+test repl::tests::introspection::edge_type_reports_the_sessions_own_errors_and_survives_them ... ok
+test repl::tests::introspection::type_answers_about_an_expression_the_session_never_bound ... ok
+test repl::tests::introspection::type_calls_a_session_function_without_running_it_against_the_session ... ok
+test repl::tests::introspection::which_distinguishes_a_builtin_a_session_binding_and_an_unknown_name ... ok
+test repl::tests::introspection::which_tells_a_stdlib_member_from_a_modules_own_member ... ok
+test repl::tests::introspection::type_reports_the_value_its_kind_and_the_line_it_was_written_on ... ok
+test repl::tests::last_value_and_session_labels::catch_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::constant_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_label_keeps_spaces_and_command_characters ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_cannot_be_empty ... ok
+test repl::tests::last_value_and_session_labels::declaring_last_value_is_refused_so_it_stays_a_view_of_underscore ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_is_trimmed_at_both_ends ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_with_a_bidi_control_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_with_a_newline_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_survives_a_reset_that_forgets_bindings_and_checkpoints ... ok
+test repl::tests::last_value_and_session_labels::edge_a_unicode_session_label_is_kept_whole ... ok
+test repl::tests::last_value_and_session_labels::edge_a_whitespace_only_session_label_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_error_names_the_missing_condition ... ok
+test repl::tests::last_value_and_session_labels::edge_a_zero_width_only_session_label_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_labels_and_checkpoints_are_two_separated_sections ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_is_a_named_error_on_the_bytecode_engine ... ok
+test repl::tests::last_value_and_session_labels::edge_labels_are_listed_once_in_first_use_order ... ok
+test repl::tests::last_value_and_session_labels::edge_last_before_any_success_raises_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_last_command_after_a_failed_line_names_the_last_successful_value ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_after_only_a_nothing_line_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_error_is_the_same_condition_on_the_bytecode_engine ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_carries_unicode_text_whole ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_is_readable_inside_a_function_body ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_is_the_latest_success_across_function_calls ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_type_mismatch_is_a_clean_runtime_error ... ok
+test repl::tests::last_value_and_session_labels::edge_session_label_capacity_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::field_name_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::for_each_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_session_labels_stop_at_their_capacity ... ok
+test repl::tests::last_value_and_session_labels::for_range_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::function_parameter_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::import_alias_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::function_literal_parameter_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::import_name_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::last_command_reports_the_same_value_as_the_name ... ok
+test repl::tests::last_value_and_session_labels::labelling_a_session_does_not_change_a_program ... ok
+test repl::tests::last_value_and_session_labels::last_value_after_an_error_is_the_last_successful_value ... ok
+test repl::tests::last_value_and_session_labels::last_value_composes_in_a_following_expression ... ok
+test repl::tests::last_value_and_session_labels::last_value_alias_is_not_listed_as_a_second_session_binding ... ok
+test repl::tests::last_value_and_session_labels::last_value_is_usable_as_a_name ... ok
+test repl::tests::last_value_and_session_labels::last_value_is_usable_as_a_name_on_the_bytecode_engine ... ok
+test repl::tests::last_value_and_session_labels::last_value_stays_missing_after_only_a_failed_line ... ok
+test repl::tests::last_value_and_session_labels::method_name_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::module_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::multiple_assignment_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::method_parameter_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::object_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::the_existing_underscore_binding_is_unchanged ... ok
+test repl::tests::last_value_and_session_labels::the_underscore_binding_cannot_be_reassigned_out_from_under_the_alias ... ok
+test repl::tests::last_value_and_session_labels::state_restores_keep_the_last_value_alias_equal_to_underscore ... ok
+test repl::tests::load_keeps_a_value_the_file_bound_where_run_does_not ... ok
+test repl::tests::measure::bench_reports_min_median_max_and_mean_over_a_hundred_runs ... ok
+test repl::tests::load_runs_the_file_so_its_declarations_become_the_sessions_own ... ok
+test repl::tests::measure::edge_a_broken_expression_is_the_language_error_and_unicode_measures_fine ... ok
+test repl::tests::measure::edge_a_run_count_that_is_not_a_positive_number_is_refused_by_name ... ok
+test repl::tests::measure::edge_time_with_no_argument_is_refused_before_anything_runs ... ok
+test repl::tests::measure::time_reports_a_wall_time_total_and_a_mean_over_ten_runs ... ok
+test repl::tests::measure::edge_a_failing_expression_reports_its_error_once_and_runs_once ... ok
+World
+test repl::tests::onboarding::a_hint_in_the_tour_names_the_step_it_is_for ... ok
+test repl::tests::measure::timed_code_runs_in_the_session_it_was_typed_in ... ok
+test repl::tests::onboarding::a_hint_outside_the_tour_names_the_tour ... ok
+test repl::tests::onboarding::a_tutorial_is_a_numbered_tour_that_ends_at_examples ... ok
+test repl::tests::onboarding::edge_a_failed_edit_leaves_no_copy_of_the_buffer_behind ... ok
+test repl::tests::onboarding::edge_a_painted_hint_keeps_the_hint_readable ... ok
+test repl::tests::onboarding::edge_a_reset_forgets_the_tour_it_was_walked_through ... ok
+test repl::tests::onboarding::edge_a_save_that_is_not_text_is_refused_rather_than_parsed ... ok
+test repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended ... ok
+test repl::tests::onboarding::edge_a_scratch_path_already_taken_is_refused_rather_than_followed ... ok
+test repl::tests::onboarding::edge_an_edit_that_does_not_run_gives_the_block_back ... ok
+test repl::tests::onboarding::edge_an_editor_that_cannot_be_used_is_reported_rather_than_run ... ok
+test repl::tests::onboarding::edge_an_editor_that_names_nothing_is_refused_rather_than_spawned ... ok
+test repl::tests::onboarding::edge_edit_without_an_editor_names_the_variable_and_keeps_the_buffer ... ok
+test repl::tests::onboarding::edge_every_scratch_name_taken_is_reported_as_the_range_it_tried ... ok
+test repl::tests::onboarding::edge_a_block_the_editor_saved_past_the_session_limit_is_refused ... ok
+World
+something else
+30
+Adult
+Hello!
+Hello!
+Hello!
+test repl::tests::onboarding::edge_only_the_step_its_own_snippet_moves_the_tour_on ... ok
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::edge_every_step_of_the_tour_can_be_walked_by_typing_it ... ok
+{a: 1}
+test repl::tests::onboarding::edge_the_last_step_taken_is_the_end_of_the_tour ... ok
+test repl::tests::onboarding::edge_the_onboarding_commands_are_reachable_every_way ... ok
+test repl::tests::onboarding::edge_tutorial_with_colour_off_numbers_its_steps_and_emits_no_escapes ... ok
+test repl::tests::onboarding::edit_runs_what_the_editor_left_behind ... ok
+World
+30
+Adult
+Hello!
+Hello!
+Hello!
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::every_tutorial_snippet_is_a_program_the_session_runs ... ok
+test repl::tests::onboarding::edge_the_scratch_file_is_readable_by_its_owner_and_nobody_else ... ok
+test repl::tests::printing::edge_a_printing_command_of_a_line_that_does_not_parse_is_refused ... ok
+test repl::tests::printing::edge_a_printing_command_does_not_change_the_session ... ok
+test repl::tests::printing::edge_a_printing_command_refuses_a_program_and_the_session_never_knows_it_happened ... ok
+test repl::tests::printing::edge_help_names_the_three_printing_commands ... ok
+test repl::tests::printing::edge_a_table_of_one_record_names_its_keys_once ... ok
+test repl::tests::printing::the_three_printing_commands_answer_about_an_expression ... ok
+test repl::tests::printing::pretty_output_reads_back_as_the_value_it_came_from ... ok
+saved
+saved
+1
+test repl::tests::save_and_restore_round_trip_the_session_through_the_repl ... ok
+test repl::tests::printing::the_three_printing_commands_are_dispatched_and_not_run_as_source ... ok
+counter
+test repl::tests::search::edge_search_is_case_insensitive_and_carries_unicode ... ok
+test repl::tests::search::edge_search_refuses_a_one_character_keyword_and_bare_search ... ok
+test repl::tests::search::edge_search_leaves_the_session_exactly_as_it_was ... ok
+test repl::tests::search::edge_search_with_no_matches_names_each_empty_source ... ok
+split
+test repl::tests::search::edge_search_treats_regex_characters_literally ... ok
+test repl::tests::search::search_finds_the_help_text_too ... ok
+alpha
+test repl::tests::search::search_finds_each_source_and_labels_it ... ok
+test repl::tests::search::search_history_hits_show_the_number_that_recalls_them ... ok
+test repl::tests::session_memory::checkpoint_restore_brings_back_bindings_last_result_and_history_position ... ok
+test repl::tests::session_memory::edge_a_leading_tilde_expands_to_the_home_directory ... ok
+test repl::tests::search::search_ranks_an_exact_name_above_a_substring ... ok
+test repl::tests::session_memory::edge_duplicate_checkpoint_name_is_refused_and_the_old_one_is_kept ... ok
+test repl::tests::session_memory::edge_help_states_the_file_and_memory_restore_split ... ok
+test repl::tests::session_memory::edge_checkpoint_history_is_bounded_and_drops_the_oldest_checkpoint ... ok
+test repl::tests::session_memory::edge_reset_returns_the_session_directory_to_the_process_directory ... ok
+test repl::tests::session_memory::edge_redo_after_a_new_change_is_cleared ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_session_directory ... ok
+test repl::tests::session_memory::edge_restore_of_an_unknown_checkpoint_is_an_error_and_changes_nothing ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_whole_session_state ... ok
+test repl::tests::session_memory::edge_sessions_lists_creation_order_and_marks_the_current_checkpoint ... ok
+test repl::tests::session_memory::edge_undo_after_one_set_removes_exactly_it_and_redo_brings_it_back ... ok
+test repl::tests::session_memory::edge_undo_after_restore_marks_the_checkpoint_whose_bindings_are_current ... ok
+test repl::tests::shell::edge_change_directory_accepts_a_relative_path_from_the_session_directory ... ok
+test repl::tests::shell::edge_change_directory_keeps_the_symlink_path_the_user_entered ... ok
+test repl::tests::shell::edge_change_directory_makes_load_resolve_there_and_pwd_is_distinct ... ok
+test repl::tests::shell::edge_change_directory_refuses_a_regular_file_and_names_it ... ok
+test repl::tests::shell::edge_change_directory_to_a_missing_path_names_it_and_leaves_the_directory_alone ... ok
+test repl::tests::shell::edge_listing_marks_directories_with_the_completion_separator ... ok
+test repl::tests::shell::edge_path_completion_follows_the_session_directory_after_cd ... ok
+test repl::tests::shell::edge_path_completion_in_a_missing_directory_offers_nothing ... ok
+test repl::tests::edge_every_block_form_asks_for_its_continuation_line ... ok
+test repl::tests::shell::edge_pipe_command_with_no_output_is_empty_and_succeeds ... ok
+test repl::tests::shell::edge_pipe_to_a_failing_command_surfaces_its_exit_and_keeps_the_session ... ok
+test repl::tests::shell::edge_pipe_streams_a_megabyte_payload ... ok
+test repl::tests::shell::edge_pipe_with_no_last_result_names_what_is_missing ... ok
+test repl::tests::session_memory::edge_undo_history_is_bounded_and_drops_the_oldest_step ... ok
+test repl::tests::shell::edge_pipe_to_a_missing_command_reports_the_shells_failure ... ok
+test repl::tests::shell::edge_shell_with_an_empty_command_is_a_usage_error_and_spawns_nothing ... ok
+test repl::tests::shell::edge_shell_carries_unicode_through_unchanged ... ok
+test repl::tests::shell::edge_shell_reports_a_failing_exit_code_instead_of_a_repl_failure ... ok
+body
+test repl::tests::surface::a_block_is_read_at_a_prompt_numbered_by_the_line_of_the_block ... ok
+test repl::tests::shell::pipe_sends_the_last_value_to_the_commands_stdin ... ok
+test repl::tests::surface::a_vm_switch_is_named_by_the_next_prompt ... ok
+test repl::tests::shell::shell_runs_a_host_command_and_reports_output_and_exit_code ... ok
+piped
+test repl::tests::surface::edge_a_piped_prompt_command_leaves_no_newline_in_the_prompt_or_the_history ... ok
+test repl::tests::surface::a_prompt_format_becomes_the_prompt_the_next_line_is_read_at ... ok
+test repl::tests::surface::edge_a_bare_prompt_answers_at_the_prompt_the_next_line_is_read_at ... ok
+test repl::tests::surface::edge_a_prompt_of_none_with_a_trailing_space_is_kept_verbatim ... ok
+test repl::tests::surface::edge_a_prompt_that_looks_like_a_command_is_not_executed ... ok
+test repl::tests::surface::edge_a_prompt_of_only_spaces_is_still_a_prompt ... ok
+test repl::tests::surface::edge_a_prompt_with_an_unknown_placeholder_is_refused ... ok
+test repl::tests::surface::edge_a_quoted_oversize_prompt_is_refused_and_the_old_prompt_kept ... ok
+test repl::tests::surface::edge_a_quoted_empty_prompt_is_set_through_the_command_and_still_evaluates ... ok
+test repl::tests::surface::edge_a_quoted_prompt_with_text_keeps_its_quotes ... ok
+test repl::tests::surface::edge_a_prompt_wider_than_the_terminal_is_kept_whole ... ok
+test repl::tests::surface::edge_a_second_repeat_reaches_the_same_line_as_the_first ... ok
+test repl::tests::surface::edge_a_quoted_whitespace_prompt_is_set_through_the_command ... ok
+42
+test repl::tests::surface::edge_a_unicode_prompt_is_kept_whole_and_still_reads_a_program ... ok
+test repl::tests::surface::edge_an_oversize_prompt_format_is_refused_and_the_prompt_is_kept ... ok
+test repl::tests::surface::edge_an_empty_prompt_still_reads_and_evaluates_a_program ... ok
+test repl::tests::surface::edge_a_repeated_prompt_keeps_the_space_that_is_part_of_it ... ok
+test repl::tests::surface::edge_an_unknown_placeholder_is_refused_by_name_and_the_prompt_is_kept ... ok
+test repl::tests::surface::edge_an_oversize_unicode_prompt_is_refused_by_bytes_not_characters ... ok
+test repl::tests::surface::edge_prompt_none_restores_the_default_format_and_the_rendered_prompt ... ok
+test repl::tests::surface::edge_repeat_still_works_after_a_reset ... ok
+test repl::tests::surface::edge_the_greeting_with_colour_off_is_plain_aligned_and_complete ... ok
+test repl::tests::surface::the_greeting_names_the_crate_version_the_engine_and_what_the_keys_do ... ok
+body
+test repl::tests::surface::edge_repl_significant_text_in_a_prompt_does_not_break_continuation ... ok
+test repl::tests::surface::edge_repeat_reruns_a_line_that_failed_rather_than_skipping_it ... ok
+test repl::tests::the_read_loop_trims_and_skips_a_blank_line_exactly_as_the_pipe_did ... ok
+2
+test repl::tests::themes::edge_a_theme_switch_reaches_the_live_line_source ... ok
+test repl::tests::themes::edge_theme_switch_is_immediate_and_no_colour_is_byte_identical ... ok
+test repl::tests::themes::themes_listing_names_every_theme_and_paints_each_sample ... ok
+test repl::tests::weight::edge_mem_on_a_fresh_session_names_every_zero ... ok
+test repl::tests::themes::edge_unknown_theme_reports_names_and_leaves_session_usable ... ok
+test repl::tests::weight::edge_profile_with_no_previous_block_names_the_history ... ok
+test repl::tests::weight::edge_mem_reports_a_five_megabyte_text_without_copying_it ... ok
+test repl::tests::weight::edge_mem_twice_leaves_bindings_and_last_result_alone ... ok
+first
+second
+test repl::tests::weight::profile_quotes_the_line_the_lexer_numbered ... ok
+test repl::tests::weight::profile_reports_only_the_last_block_not_the_earlier_one ... ok
+test repl::transcript::tests::a_block_is_one_exchange_holding_every_line_it_was_typed_on ... ok
+test repl::transcript::tests::a_block_starting_with_a_blank_line_round_trips ... ok
+test repl::tests::weight::mem_reports_the_largest_binding_and_its_size ... ok
+test repl::transcript::tests::a_document_written_by_hand_is_read_the_same_way ... ok
+test repl::transcript::tests::a_session_read_back_from_its_own_markdown_is_the_session ... ok
+test repl::transcript::tests::an_exchange_keeps_its_input_apart_from_its_output ... ok
+test repl::transcript::tests::an_exchange_that_said_nothing_writes_no_output_block ... ok
+test repl::transcript::tests::an_exported_session_is_markdown_with_one_redblue_block_per_line ... ok
+test repl::transcript::tests::edge_a_cleared_transcript_exports_an_empty_session ... ok
+test repl::transcript::tests::edge_a_line_that_prints_a_fence_is_written_inside_a_longer_one ... ok
+test repl::transcript::tests::edge_a_long_session_keeps_the_newest_exchanges_and_no_more ... ok
+test repl::transcript::tests::edge_a_session_that_has_run_nothing_says_so ... ok
+test repl::transcript::tests::edge_an_unclosed_fence_at_the_end_of_a_document_reads_as_nothing ... ok
+test repl::transcript::tests::edge_no_escape_sequence_can_reach_the_document ... ok
+test repl::transcript::tests::edge_the_fence_is_one_backtick_longer_than_the_longest_run_inside_it ... ok
+test repl::weight::tests::edge_human_bytes_names_zero_and_keeps_the_raw_count ... ok
+test repl::weight::tests::edge_human_bytes_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_memory_lines_report_every_zero_on_an_empty_session ... ok
+test repl::weight::tests::edge_profile_lines_keep_a_timing_past_the_source ... ok
+test repl::weight::tests::edge_profile_on_an_empty_block_still_names_a_zero_total ... ok
+test repl::weight::tests::edge_profile_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_source_lines_match_the_lexers_line_numbers ... ok
+test repl::weight::tests::memory_lines_order_the_largest_first_and_stop_at_the_listing_limit ... ok
+test repl::weight::tests::profile_lines_are_slowest_first_and_sum_to_the_total ... ok
+test repl::weight::tests::val_bytes_covers_a_compiled_block_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_multiple_assignment_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_statements_function_body ... ok
+test repl::weight::tests::val_bytes_covers_scalars_builtins_objects_and_functions ... ok
+test repl::weight::tests::val_bytes_covers_text_lists_records_and_sharing ... ok
+test runtime::expect_builtin_tests::edge_decode_base64_accepts_padding_forms_and_names_invalid_bytes ... ok
+test runtime::expect_builtin_tests::edge_decode_hex_names_the_unpaired_digit ... ok
+test runtime::expect_builtin_tests::edge_the_builtin_reports_its_own_argument_and_type_edges ... ok
+test runtime::expect_builtin_tests::the_builtin_accepts_a_matching_pair ... ok
+test runtime::expect_builtin_tests::the_builtin_prints_the_message_the_assertion_library_builds ... ok
+test runtime::module_binding_order_tests::edge_a_checked_multiple_assignment_uses_the_infallible_bind ... ok
+test runtime::module_binding_order_tests::edge_module_bindings_try_a_multiple_assignments_targets_in_reverse ... ok
+test runtime::tests::a_date_inside_the_window_round_trips_through_time_format ... ok
+test runtime::tests::a_pre_epoch_timestamp_is_a_date_not_an_error ... ok
+test runtime::tests::a_sleep_within_the_waitable_range_is_accepted ... ok
+test runtime::tests::edge_a_clock_before_the_epoch_is_a_runtime_error ... ok
+test runtime::tests::edge_a_date_outside_the_window_both_builtins_accept_is_refused ... ok
+test runtime::tests::edge_a_hash_collision_does_not_refuse_two_distinct_keys ... ok
+test runtime::tests::edge_a_sleep_the_clock_cannot_wait_is_a_runtime_error ... ok
+test runtime::tests::edge_a_timestamp_naming_no_instant_is_refused ... ok
+test runtime::tests::edge_json_writes_a_number_that_is_not_finite_as_null ... ok
+test runtime::tests::edge_lru_cache_keys_function_arguments_by_identity ... ok
+test runtime::tests::the_epoch_boundary_is_accepted_by_the_conversion ... ok
+test statistics::tests::correlation_of_a_line_is_one_and_of_opposites_is_minus_one ... ok
+test statistics::tests::edge_correlation_does_not_overflow_on_very_large_finite_values ... ok
+test statistics::tests::edge_correlation_refuses_a_flat_list_and_mismatched_lengths ... ok
+test statistics::tests::edge_mean_and_variance_do_not_overflow_on_large_finite_values ... ok
+test statistics::tests::edge_percentile_refuses_a_rank_outside_zero_to_one_hundred ... ok
+test statistics::tests::edge_statistics_refuse_an_empty_list ... ok
+test statistics::tests::mean_and_median_agree_with_hand_computation ... ok
+test statistics::tests::mode_answers_every_tie_in_ascending_order ... ok
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+failures:
+
+---- bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites stdout ----
+
+thread 'bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites' (72081) panicked at src/bytecode/format.rs:779:13:
+NATIVE.md cites src/lib.rs:115 for `run_source_in`, but that line is "/// manifest that belongs to it rather than against wherever the process is."
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+   3: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0}
+   4: <redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+
+test result: FAILED. 733 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.52s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "src/lib.rs" NATIVE.md && sed -n '740,800p' src/bytecode/format.rs && git diff --stat && git diff NATIVE.md src/bytecode/format.rs | head -120
+37:| Lexer, parser, analyzer | `src/lib.rs:115` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+49:| CLI commands | `src/lib.rs:357` (`compile`), `src/lib.rs:363` (`dis`), `src/lib.rs:369` (`vm`), `src/lib.rs:683` (`compile_command`), `src/lib.rs:697` (`dis_command`), `src/lib.rs:716` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+            ("src/value.rs", 490, "Shared"),
+            ("src/stdlib.rs", 531, "builtins"),
+            ("docs/BOOTSTRAP.md", 16, "S3"),
+            ("docs/BOOTSTRAP.md", 17, "S4"),
+            ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+            ("src/lib.rs", 357, "compile"),
+            ("src/lib.rs", 363, "dis"),
+            ("src/lib.rs", 369, "vm"),
+            ("src/lib.rs", 683, "compile_command"),
+            ("src/lib.rs", 697, "dis_command"),
+            ("src/lib.rs", 716, "vm_command"),
+            ("docs/BYTECODE.md", 22, "A byte value already written"),
+            ("docs/BYTECODE.md", 56, "reads and writes"),
+            ("Cargo.toml", 38, "[dependencies]"),
+            ("docs/PERFORMANCE_HISTORY.md", 28, "Cranelift"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 139, "Rust"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 142, "LuaJIT"),
+            ("LIBRARIES.md", 15, "readability"),
+            ("LIBRARIES.md", 13, "The rule"),
+            ("LIBRARIES.md", 29, "native backend"),
+        ] {
+            let reference = format!("{path}:{line}");
+            assert!(
+                document.contains(reference.as_str()),
+                "NATIVE.md does not cite {reference}"
+            );
+            let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+                panic!(
+                    "the cited file should be readable at {}: {error}",
+                    source_path.display()
+                )
+            });
+            let cited = source.lines().nth(line - 1).unwrap_or_else(|| {
+                panic!(
+                    "{reference} is past the end of {path} ({} lines)",
+                    source.lines().count()
+                )
+            });
+            assert!(
+                cited.contains(symbol),
+                "NATIVE.md cites {reference} for `{symbol}`, but that line is {cited:?}"
+            );
+        }
+
+        let value_source =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/value.rs"))
+                .expect("src/value.rs should be readable");
+        let enum_start = value_source
+            .find("pub enum Value {")
+            .expect("src/value.rs should define the Value enum");
+        let enum_body = &value_source[enum_start..];
+        let enum_body = &enum_body[..enum_body
+            .find("\n}")
+            .expect("the Value enum should close at column zero")];
+        let variant_count = enum_body
+            .lines()
+            .skip(1)
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+ NATIVE.md                  |   4 +-
+ phases/phase-143/REPORT.md |  97 +++++++
+ src/bytecode/format.rs     |  14 +-
+ src/debug_cli.rs           | 296 ++++++++++++++++++++
+ src/debugger.rs            |  10 +
+ src/interpreter.rs         |  95 ++++---
+ src/lib.rs                 |  73 ++++-
+ tests/debug_cli_test.rs    | 659 +++++++++++++++++++++++++++++++++++++++++++++
+ 8 files changed, 1205 insertions(+), 43 deletions(-)
+diff --git a/NATIVE.md b/NATIVE.md
+index 75161e3..2a389e8 100644
+--- a/NATIVE.md
++++ b/NATIVE.md
+@@ -34,7 +34,7 @@ components it would consume, with the reason each is or is not reusable.
+ 
+ | Component | Where | Reusable for a native backend? |
+ |---|---|---|
+-| Lexer, parser, analyzer | `src/lib.rs:114` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
++| Lexer, parser, analyzer | `src/lib.rs:115` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+ | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
+ | Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
+ | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
+@@ -46,7 +46,7 @@ components it would consume, with the reason each is or is not reusable.
+ | Value model | `src/value.rs:407` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:490` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+ | Standard library | `src/stdlib.rs:531` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
+ | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
+-| CLI commands | `src/lib.rs:341` (`compile`), `src/lib.rs:347` (`dis`), `src/lib.rs:353` (`vm`), `src/lib.rs:618` (`compile_command`), `src/lib.rs:632` (`dis_command`), `src/lib.rs:651` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
++| CLI commands | `src/lib.rs:357` (`compile`), `src/lib.rs:363` (`dis`), `src/lib.rs:369` (`vm`), `src/lib.rs:683` (`compile_command`), `src/lib.rs:697` (`dis_command`), `src/lib.rs:716` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+ 
+ The important consequence: the backend does **not** need a new parser, a new
+ bytecode format, or a new standard library. It needs a lowerer from the existing
+diff --git a/src/bytecode/format.rs b/src/bytecode/format.rs
+index 65a1ff0..371d371 100644
+--- a/src/bytecode/format.rs
++++ b/src/bytecode/format.rs
+@@ -704,7 +704,7 @@ The concrete trigger for reversing the deferral is in
+         );
+ 
+         for (path, line, symbol) in [
+-            ("src/lib.rs", 114, "run_source_in"),
++            ("src/lib.rs", 115, "run_source_in"),
+             ("src/bytecode/format.rs", 275, "compile"),
+             ("src/bytecode/codegen.rs", 32, "compile"),
+             ("src/bytecode/codegen.rs", 7, "Names"),
+@@ -742,12 +742,12 @@ The concrete trigger for reversing the deferral is in
+             ("docs/BOOTSTRAP.md", 16, "S3"),
+             ("docs/BOOTSTRAP.md", 17, "S4"),
+             ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+-            ("src/lib.rs", 341, "compile"),
+-            ("src/lib.rs", 347, "dis"),
+-            ("src/lib.rs", 353, "vm"),
+-            ("src/lib.rs", 618, "compile_command"),
+-            ("src/lib.rs", 632, "dis_command"),
+-            ("src/lib.rs", 651, "vm_command"),
++            ("src/lib.rs", 357, "compile"),
++            ("src/lib.rs", 363, "dis"),
++            ("src/lib.rs", 369, "vm"),
++            ("src/lib.rs", 683, "compile_command"),
++            ("src/lib.rs", 697, "dis_command"),
++            ("src/lib.rs", 716, "vm_command"),
+             ("docs/BYTECODE.md", 22, "A byte value already written"),
+             ("docs/BYTECODE.md", 56, "reads and writes"),
+             ("Cargo.toml", 38, "[dependencies]"),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "pub fn run_source_in\|pub fn compile\b\|pub fn dis\b\|pub fn vm\b\|fn compile_command\|fn dis_command\|fn vm_command" src/lib.rs
+116:pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+684:fn compile_command(source: &str, out: Option<&str>) -> Result<(), String> {
+698:fn dis_command(path: &str) -> Result<(), String> {
+717:fn vm_command(path: &str) -> Result<(), String> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '356,372p' src/lib.rs
+}
+                }
+                "compile" => {
+                    if let Err(message) = compile_command(path, None) {
+                        eprintln!("{}", message);
+                        process::exit(1);
+                    }
+                }
+                "dis" => {
+                    if let Err(message) = dis_command(path) {
+                        eprintln!("{}", message);
+                        process::exit(1);
+                    }
+                }
+                "vm" => {
+                    if let Err(message) = vm_command(path) {
+                        eprintln!("Error: {}", message);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'EOF'
+import re
+for p in ['NATIVE.md','src/bytecode/format.rs']:
+    s=open(p).read()
+    s=s.replace('src/lib.rs:115` (`run_source_in`)','src/lib.rs:116` (`run_source_in`)')
+    s=s.replace('("src/lib.rs", 115, "run_source_in")','("src/lib.rs", 116, "run_source_in")')
+    s=s.replace('src/lib.rs:357` (`compile`), `src/lib.rs:363` (`dis`), `src/lib.rs:369` (`vm`), `src/lib.rs:683` (`compile_command`), `src/lib.rs:697` (`dis_command`), `src/lib.rs:716` (`vm_command`)','src/lib.rs:358` (`compile`), `src/lib.rs:364` (`dis`), `src/lib.rs:370` (`vm`), `src/lib.rs:684` (`compile_command`), `src/lib.rs:698` (`dis_command`), `src/lib.rs:717` (`vm_command`)')
+    s=s.replace('("src/lib.rs", 357, "compile")','("src/lib.rs", 358, "compile")')
+    s=s.replace('("src/lib.rs", 363, "dis")','("src/lib.rs", 364, "dis")')
+    s=s.replace('("src/lib.rs", 369, "vm")','("src/lib.rs", 370, "vm")')
+    s=s.replace('("src/lib.rs", 683, "compile_command")','("src/lib.rs", 684, "compile_command")')
+    s=s.replace('("src/lib.rs", 697, "dis_command")','("src/lib.rs", 698, "dis_command")')
+    s=s.replace('("src/lib.rs", 716, "vm_command")','("src/lib.rs", 717, "vm_command")')
+    open(p,'w').write(s)
+EOF
+grep -n "src/lib.rs" NATIVE.md | head && grep -n "src/lib.rs\"" src/bytecode/format.rs
+37:| Lexer, parser, analyzer | `src/lib.rs:116` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+49:| CLI commands | `src/lib.rs:358` (`compile`), `src/lib.rs:364` (`dis`), `src/lib.rs:370` (`vm`), `src/lib.rs:684` (`compile_command`), `src/lib.rs:698` (`dis_command`), `src/lib.rs:717` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+707:            ("src/lib.rs", 116, "run_source_in"),
+745:            ("src/lib.rs", 358, "compile"),
+746:            ("src/lib.rs", 364, "dis"),
+747:            ("src/lib.rs", 370, "vm"),
+748:            ("src/lib.rs", 684, "compile_command"),
+749:            ("src/lib.rs", 698, "dis_command"),
+750:            ("src/lib.rs", 717, "vm_command"),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -30
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+failures:
+
+---- bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites stdout ----
+
+thread 'bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites' (73251) panicked at src/bytecode/format.rs:779:13:
+NATIVE.md cites src/interpreter.rs:372 for `Vm`, but that line is "enum ImportUndo {"
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+   3: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0}
+   4: <redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+
+test result: FAILED. 733 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.05s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "interpreter.rs" NATIVE.md && grep -n '("src/interpreter.rs"' src/bytecode/format.rs && grep -n "pub struct Vm\|pub fn new_in\|pub fn run\b\|fn run_isolated\|pub fn fork\|pub fn ask_questions\|pub fn set_max_steps" src/interpreter.rs | head -20
+44:| Tree-walking VM | `src/interpreter.rs:372` (`Vm`), `src/interpreter.rs:1811` (`run`), `src/interpreter.rs:1902` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+112:declares a function (`src/interpreter.rs:1890`). The VM resolves a `LOAD` by
+728:            ("src/interpreter.rs", 372, "Vm"),
+729:            ("src/interpreter.rs", 1811, "run"),
+730:            ("src/interpreter.rs", 1902, "captured"),
+157:pub fn run_isolated(program: &Program) -> (Vm, Result<Value>) {
+168:pub fn run_isolated_in(program: &Program, root: &std::path::Path) -> (Vm, Result<Value>) {
+173:pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
+186:pub fn run_isolated_with_depth_in(
+203:pub fn run_isolated_with_depth_in_hook(
+403:pub struct Vm {
+843:    pub fn new_in(root: &std::path::Path) -> Self {
+909:    pub fn fork(&self) -> Vm {
+1014:    pub fn ask_questions(&mut self, asking: bool) {
+1106:    pub fn set_max_steps(&mut self, max_steps: usize) {
+1842:    pub fn run(&mut self, program: &Program) -> Result<Value> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '403p;1842p;1933p;1921p' src/interpreter.rs && grep -n 'src/interpreter.rs:' NATIVE.md
+pub struct Vm {
+    pub fn run(&mut self, program: &Program) -> Result<Value> {
+        self.locals.pop();
+        let captured: Captured = self.locals.clone();
+44:| Tree-walking VM | `src/interpreter.rs:372` (`Vm`), `src/interpreter.rs:1811` (`run`), `src/interpreter.rs:1902` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+112:declares a function (`src/interpreter.rs:1890`). The VM resolves a `LOAD` by
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "declares a function" src/interpreter.rs && grep -n "captured" src/interpreter.rs | sed -n '1,20p' && grep -n "Captured local\|captured locals\|fn.*captur" src/interpreter.rs | head
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '100,120p' NATIVE.md && sed -n '1925,1940p' src/interpreter.rs && grep -n "captured" src/interpreter.rs | head -20
+**Cost:** every arithmetic, comparison, property read and call needs a tag check
+and a slow-path call unless the backend also adds type inference, type feedback,
+or specialized fast paths. That is a separate analysis project. Without it, the
+backend removes interpreter dispatch but keeps most of the dynamic checks, which
+bounds the gain.
+
+### 2. Names are not slots, and closures capture whole scopes
+
+The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
+function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
+(`src/value.rs:37`, `src/value.rs:85`), and the tree-walker clones the live locals when it
+declares a function (`src/interpreter.rs:1890`). The VM resolves a `LOAD` by
+name against those maps.
+
+**Cost:** a native backend either keeps a hash lookup per variable access, which
+is slower than the VM's own map lookup only by a constant, or it adds a
+slot-resolution pass and a closure-environment layout. The latter is a new
+compiler stage and a `.rbc` change or a side table. It also has to preserve
+shadowing, captured-by-value copying and the copy-on-write list semantics the
+language documents.
+    /// scope that is live where the declaration is executed.
+    ///
+    /// The capture is a copy taken at declaration time, so a variable the
+    /// function reads is the value it had where the function was written, and
+    /// a variable it assigns is assigned only for that one call. Globals are
+    /// not captured and are read live, which is what a declaration that
+    /// changes a global — a counter, a registry — is written to do.
+    fn make_function(&self, name: &str, params: &[String], body: &[Stmt]) -> Value {
+        let captured: Captured = self.locals.clone();
+        Value::Function(FunctionValue::new(
+            name.to_string(),
+            params.to_vec(),
+            FunctionBody::Statements(Arc::new(body.to_vec())),
+            Arc::new(captured),
+        ))
+    }
+1930:    /// not captured and are read live, which is what a declaration that
+1933:        let captured: Captured = self.locals.clone();
+1938:            Arc::new(captured),
+2206:    /// a loop body, or a captured name from inside a function that closed over
+3225:    /// Redblue function needs this walker's captured scopes and its call-depth
+3612:        // The captured scopes go on the stack *above* the caller's frames, and
+3615:        // parameter shadows what it captured.
+3617:        for scope in function.captured.iter() {
+3620:        // Where this frame's own scopes begin: above the captured ones it
+3723:    /// moves past the scopes the call captured.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git show HEAD:src/interpreter.rs | sed -n '1888,1892p;1900,1904p;1809,1813p;370,374p'
+}
+
+pub struct Vm {
+    globals: HashMap<String, Value>,
+    /// The names bound by a `constant` declaration. The value lives in
+    }
+
+    pub fn run(&mut self, program: &Program) -> Result<Value> {
+        let result = self.run_statements(program)?;
+
+
+    fn pop_scope(&mut self) {
+        self.locals.pop();
+    }
+
+    /// changes a global — a counter, a registry — is written to do.
+    fn make_function(&self, name: &str, params: &[String], body: &[Stmt]) -> Value {
+        let captured: Captured = self.locals.clone();
+        Value::Function(FunctionValue::new(
+            name.to_string(),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'EOF'
+for p in ['NATIVE.md','src/bytecode/format.rs']:
+    s=open(p).read()
+    s=s.replace('src/interpreter.rs:372` (`Vm`)','src/interpreter.rs:403` (`Vm`)')
+    s=s.replace('src/interpreter.rs:1811` (`run`)','src/interpreter.rs:1842` (`run`)')
+    s=s.replace('src/interpreter.rs:1902` (captured locals)','src/interpreter.rs:1933` (captured locals)')
+    s=s.replace('src/interpreter.rs:1890`','src/interpreter.rs:1932`')
+    s=s.replace('("src/interpreter.rs", 372, "Vm")','("src/interpreter.rs", 403, "Vm")')
+    s=s.replace('("src/interpreter.rs", 1811, "run")','("src/interpreter.rs", 1842, "run")')
+    s=s.replace('("src/interpreter.rs", 1902, "captured")','("src/interpreter.rs", 1933, "captured")')
+    open(p,'w').write(s)
+EOF
+grep -n "interpreter.rs" NATIVE.md && grep -n '("src/interpreter.rs"' src/bytecode/format.rs
+44:| Tree-walking VM | `src/interpreter.rs:403` (`Vm`), `src/interpreter.rs:1842` (`run`), `src/interpreter.rs:1933` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+112:declares a function (`src/interpreter.rs:1932`). The VM resolves a `LOAD` by
+728:            ("src/interpreter.rs", 403, "Vm"),
+729:            ("src/interpreter.rs", 1842, "run"),
+730:            ("src/interpreter.rs", 1933, "captured"),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -20
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 734 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.34s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test debug_cli_test 2>&1 | tail -40
+[1m[92m   Compiling[0m redblue v0.4.3 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.08s
+[1m[92m     Running[0m tests/debug_cli_test.rs (target/debug/build/redblue/09ea5001748f755a/out/debug_cli_test-09ea5001748f755a)
+
+running 21 tests
+test debug_next_steps_one_line_at_a_time ... ok
+test debug_evaluates_an_expression_at_a_pause_point ... ok
+test debug_short_break_flag_stops_the_program ... ok
+test debug_equals_break_spelling_stops_the_program ... ok
+test debug_stops_at_a_breakpoint_and_continues ... ok
+test edge_debug_duplicate_breakpoint_spellings_keep_the_breakpoint ... ok
+test edge_debug_break_and_delete_round_trip ... ok
+test edge_debug_empty_program_runs_cleanly ... ok
+test edge_debug_eof_at_a_stop_reports_and_continues ... ok
+test edge_debug_evaluates_a_type_mismatch_as_an_error ... ok
+test edge_debug_inspects_a_nested_call_stack ... ok
+test edge_debug_quit_resumes_to_the_end ... ok
+test edge_debug_rejects_a_breakpoint_past_the_end ... ok
+test edge_debug_rejects_an_invalid_breakpoint_cleanly ... ok
+test edge_debug_rejects_an_unknown_flag ... ok
+test edge_debug_reports_a_runtime_failure_inside_the_session ... ok
+test edge_debug_reports_an_unknown_command_without_panicking ... ok
+test edge_debug_step_into_enters_a_nested_call ... ok
+test edge_debug_with_zero_breakpoints_runs_to_completion ... ok
+test edge_debug_print_evaluation_has_a_step_limit ... ok
+test edge_debug_matches_run_at_the_call_depth_limit ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '28,95p' phases/phase-143/REPORT.md
+| src/bytecode/format.rs | +7 −7 | citation check line numbers moved with the source |
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| debug_stops_at_a_breakpoint_and_continues | singleton / boundary |
+| debug_short_break_flag_stops_the_program | `-b <line>` alias |
+| debug_equals_break_spelling_stops_the_program | `--break=<line>` spelling |
+| edge_debug_duplicate_breakpoint_spellings_keep_the_breakpoint | duplicate pre-run breakpoints stay armed |
+| debug_next_steps_one_line_at_a_time | boundary (first line, then every line) |
+| debug_evaluates_an_expression_at_a_pause_point | singleton binding evaluation |
+| edge_debug_break_and_delete_round_trip | interactive `b`/`d` round-trip |
+| edge_debug_quit_resumes_to_the_end | `q` resumes to the end |
+| edge_debug_print_evaluation_has_a_step_limit | resource_limit / failure |
+| edge_debug_with_zero_breakpoints_runs_to_completion | zero / empty |
+| edge_debug_inspects_a_nested_call_stack | nesting_recursion |
+| edge_debug_step_into_enters_a_nested_call | nesting_recursion |
+| edge_debug_rejects_an_invalid_breakpoint_cleanly | malformed_input / failure |
+| edge_debug_rejects_a_breakpoint_past_the_end | out_of_bounds / failure |
+| edge_debug_rejects_an_unknown_flag | malformed_input / failure |
+| edge_debug_reports_an_unknown_command_without_panicking | malformed_input |
+| edge_debug_reports_a_runtime_failure_inside_the_session | out_of_bounds / failure |
+| edge_debug_evaluates_a_type_mismatch_as_an_error | type_mismatch / failure |
+| edge_debug_empty_program_runs_cleanly | empty |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 734 passed, 0 failed |
+| cargo test --test debug_cli_test | 19 passed, 0 failed |
+| cargo test --test debugger_test | 16 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-143 | PREFLIGHT CLEAN (exit 0) |
+
+The full `cargo test --all-targets` was not run locally, per the phase
+instructions: the dispatcher runs the full `verify.sh` gate immediately after
+this run.
+
+## Test-requirement matrix
+
+| Row | Covered / N/A + why |
+|---|---|
+| empty | covered — `edge_debug_empty_program_runs_cleanly` |
+| singleton | covered — a program with one binding, evaluated at a stop |
+| boundary | covered — breakpoint on the first line, and stepping to the last line |
+| out_of_bounds | covered — breakpoint past EOF and list index `5` on a one-item list |
+| type_mismatch | covered — `p x[0]` where `x` is a number is a reported error |
+| numeric_boundary | N/A — no arithmetic or numeric handling is added; evaluation uses the VM unchanged |
+| unicode | N/A — no new text handling; source and values are printed verbatim by the existing formatter |
+| nesting_recursion | covered — nested `outer`/`inner` stack inspection and step-into |
+| duplicate_missing_keys | N/A — no record key handling is added |
+| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command |
+| resource_limit | covered — `edge_debug_print_evaluation_has_a_step_limit` makes `p` evaluate an unbounded loop and observes the `EVAL_MAX_STEPS` step-budget failure without hanging the session; the program itself still finishes |
+
+## Invariants touched
+
+- None. `rb debug` uses the existing `DebugSession` hook and does not change what
+  the VM executes or the language surface.
+
+## Known gaps / follow-ups
+
+- Breakpoints are set before the run with `--break`/`-b`/`--break=<line>`, or
+  interactively while stopped with `b`; there is no pre-run prompt. A later
+  phase could add one. Pre-run breakpoints are set (not toggled), so naming the
+  same line twice leaves it armed.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'EOF'
+p='phases/phase-143/REPORT.md'
+s=open(p).read()
+s=s.replace("| edge_debug_inspects_a_nested_call_stack | nesting_recursion |\n| edge_debug_step_into_enters_a_nested_call | nesting_recursion |",
+"| edge_debug_inspects_a_nested_call_stack | nesting_recursion |\n| edge_debug_step_into_enters_a_nested_call | nesting_recursion |\n| edge_debug_matches_run_at_the_call_depth_limit | nesting_recursion / resource_limit — `rb debug` reaches the call-depth limit on the same sized thread as `rb run` and fails with the same clean error and exit code |\n| edge_debug_eof_at_a_stop_reports_and_continues | malformed_input — a stop that loses its input reports it before resuming |")
+s=s.replace("| cargo test --test debug_cli_test | 19 passed, 0 failed |","| cargo test --test debug_cli_test | 21 passed, 0 failed |")
+s=s.replace("| nesting_recursion | covered — nested `outer`/`inner` stack inspection and step-into |",
+"| nesting_recursion | covered — nested `outer`/`inner` stack inspection, step-into, and a recursion that reaches the call-depth limit with the same clean failure as `rb run` |")
+s=s.replace("| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command |",
+"| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command, and EOF while stopped |")
+open(p,'w').write(s)
+EOF
+grep -n "call_depth_limit\|eof_at\|21 passed\|nesting_recursion\|malformed_input" phases/phase-143/REPORT.md
+44:| edge_debug_inspects_a_nested_call_stack | nesting_recursion |
+45:| edge_debug_step_into_enters_a_nested_call | nesting_recursion |
+46:| edge_debug_matches_run_at_the_call_depth_limit | nesting_recursion / resource_limit — `rb debug` reaches the call-depth limit on the same sized thread as `rb run` and fails with the same clean error and exit code |
+47:| edge_debug_eof_at_a_stop_reports_and_continues | malformed_input — a stop that loses its input reports it before resuming |
+48:| edge_debug_rejects_an_invalid_breakpoint_cleanly | malformed_input / failure |
+50:| edge_debug_rejects_an_unknown_flag | malformed_input / failure |
+51:| edge_debug_reports_an_unknown_command_without_panicking | malformed_input |
+63:| cargo test --test debug_cli_test | 21 passed, 0 failed |
+82:| nesting_recursion | covered — nested `outer`/`inner` stack inspection, step-into, and a recursion that reaches the call-depth limit with the same clean failure as `rb run` |
+84:| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command, and EOF while stopped |
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --test debugger_test 2>&1 | tail -25
+[1m[92m   Compiling[0m redblue v0.4.3 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.17s
+[1m[92m   Compiling[0m redblue v0.4.3 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.09s
+[1m[92m     Running[0m tests/debugger_test.rs (target/debug/build/redblue/31d61946ee46ad85/out/debugger_test-31d61946ee46ad85)
+
+running 16 tests
+test a_recursive_call_reaches_the_same_breakpoint_at_every_depth ... ok
+test a_program_that_will_not_parse_is_reported_without_ever_stopping ... ok
+test a_program_that_fails_still_reports_its_own_error_under_the_debugger ... ok
+test breakpoint_in_a_loop_fires_on_every_iteration ... ok
+test edge_a_line_number_that_is_not_a_line_is_refused ... ok
+test edge_a_loop_over_the_iteration_cap_still_stops_and_still_ends ... ok
+test edge_a_breakpoint_on_a_one_line_program_fires_once ... ok
+test edge_a_frame_lists_the_same_names_in_the_same_order_twice ... ok
+test edge_break_on_a_line_the_program_never_reaches_is_simply_never_taken ... ok
+test edge_end_of_input_at_a_stop_resumes_rather_than_hanging ... ok
+test edge_break_twice_clears_the_breakpoint_and_delete_says_what_it_did ... ok
+test frame_at_the_prompt_reports_the_last_stop_and_nothing_before_one ... ok
+test edge_frame_of_a_stop_with_nothing_bound_lists_no_names ... ok
+test step_over_runs_the_call_and_step_into_descends_into_it ... ok
+test the_debugger_is_not_reachable_from_redblue_source ... ok
+test unicode_in_a_stopped_frame_is_shown_intact ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls ../rbops/verify.sh && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-143"
+../rbops/verify.sh
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-143 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-143/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +1212 -48 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 4
+  [32mPASS[0m test quota met: 21 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 16
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 734 passing, actual run has 3556 — under-claimed, fix the number
+  [32mPASS[0m reported test count (734) does not exceed actual (3556)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-143           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "under-claimed\|report honesty\|actual run\|claims" verify.sh | head -20
+grep: verify.sh: No such file or directory
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "under-claimed\|report honesty\|actual run\|claims" rbops/verify.sh | head -30
+191:    bad "report claims cargo test passed but records no passing count"
+541:step "report honesty"
+553:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+555:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && sed -n '530,560p' rbops/verify.sh && grep -n "REAL=\|CLAIM=" rbops/verify.sh | head -20
+[ "$EDGE" -ge 1 ] && ok "edge case test present: $EDGE" \
+    || bad "no test named edge_* — mandatory (Rust: fn edge_foo(); Redblue: test \"edge_foo\")"
+fi
+
+# Same precision rule as the construct scan above: the token must begin the
+# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+
+# --- 6. self-consistency: does the report match reality? --------------------
+step "report honesty"
+if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+  if [ -n "${CLAIM:-}" ]; then
+    # Asymmetric by design. The threat model is FABRICATION: claiming green
+    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+    # that ships bad code — the gate itself measured the real number, so warn
+    # and move on. This distinction once blocked a phase with 59 green tests
+    # over a "0 passing" typo.
+    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+    else
+      ok "reported test count ($CLAIM) matches actual ($REAL)"
+    fi
+  fi
+543:  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+544:  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '180,275p' src/interpreter.rs && sed -n '70,110p' src/debug_cli.rs
+/// be able to ask for a stack this process cannot reserve — the case
+/// `run_without_a_sized_thread` decides — and the only way to reach it without
+/// mutating the process environment is to hand the number in. It reads a depth,
+/// not bytes: the size asked for is `depth * STACK_BYTES_PER_CALL`, so a depth
+/// past what any thread can carry asks for the impossible and the refusal is the
+/// answer under test.
+pub fn run_isolated_with_depth_in(
+    program: &Program,
+    depth: usize,
+    root: &std::path::Path,
+) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook(program, depth, root, None)
+}
+
+/// [`run_isolated_with_depth_in`] with a debugger hook installed on the VM
+/// before it runs.
+///
+/// The hook has to be installed on the thread that actually executes the
+/// program, because that thread's stack is the one sized for the call-depth
+/// limit. A caller that built a [`Vm`], set a hook and ran it on its own thread
+/// would bypass that sizing — and a program recursing near the limit could then
+/// overflow the caller's stack rather than stop with the catchable `Limit` the
+/// depth counter raises.
+pub fn run_isolated_with_depth_in_hook(
+    program: &Program,
+    depth: usize,
+    root: &std::path::Path,
+    hook: Option<DebugHook>,
+) -> (Vm, Result<Value>) {
+    let limit = depth.max(1);
+    let root = root.to_path_buf();
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        return run_without_a_sized_thread(program, limit, root, hook);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threaded = program.clone();
+        let capture_member = crate::wasm::capture_member();
+        let builder = std::thread::Builder::new()
+            .name("redblue-vm".to_string())
+            .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
+
+        let joined = match builder.spawn({
+            let root = root.clone();
+            move || {
+                // The configuration is thread-local, so the reset has to happen
+                // on the thread that runs the program. The caller's reset only
+                // reaches the inline wasm path; this is the one this run
+                // actually uses.
+                crate::logging::reset();
+                crate::wasm::join_capture(capture_member);
+                let mut vm = Vm::new_in(&root);
+                vm.set_debug_hook(hook);
+                let result = vm.run(&threaded);
+                (vm, result)
+            }
+        }) {
+            Ok(handle) => handle.join(),
+            Err(_) => return run_without_a_sized_thread(program, limit, root, None),
+        };
+
+        match joined {
+            Ok(result) => result,
+            Err(_) => (
+                Vm::new(),
+                Err(Error::Runtime(
+                    "The interpreter thread stopped unexpectedly".to_string(),
+                    Span::unknown(),
+                )),
+            ),
+        }
+    }
+}
+
+/// What to do when the thread [`run_isolated`] needs cannot be started.
+///
+/// The thread buys exactly one thing: stack room for the configured call depth.
+/// `MAX_CALL_DEPTH` frames of `STACK_BYTES_PER_CALL` is what the depth counter
+/// assumes is physically reachable, and a stack that is not that big turns the
+/// catchable `Limit` the counter raises back into a native stack overflow — an
+/// abort, not a failure a host can catch and not a page that can show anything.
+///
+/// So there is no fallback here that runs the program on a stack smaller than
+/// the counter's assumption. There is one place where running inline is not
+/// running unprotected: `wasm32-unknown-unknown` has no threads, `spawn` always
+/// fails there, and `build.rs` links the module's single shadow stack from the
+/// very same `limit * STACK_BYTES_PER_CALL` product. On that target the inline
+/// run is on a stack sized for the whole limit, which is why the two builds can
+/// be trusted to stop at the same depth — and it is scoped to that target
+/// rather than to "the spawn failed", because on any other target a failed
+/// spawn means the stack could not be had and the run has to be refused.
+fn run_without_a_sized_thread(
+    program: &Program,
+            }
+            session.set_breakpoint(line);
+        }
+    }
+
+    let mut scratch = Vm::new_in(root);
+    scratch.ask_questions(true);
+    scratch.set_max_steps(EVAL_MAX_STEPS);
+
+    let hook_session = Arc::clone(&session);
+    let hook_lines = source_lines.clone();
+    let hook: DebugHook = Box::new(move |event| {
+        let mut session = lock(&hook_session);
+        if !session.poll(&event) {
+            return DebugAction::Run;
+        }
+        for line in session.stop_report() {
+            println!("{}", line);
+        }
+        let action = cli_stop(&mut session, &event, &mut scratch, &hook_lines);
+        session.record_action(action);
+        action
+    });
+
+    // Run on the same sized thread `rb run` uses: the VM recurses natively, so
+    // a program near the call-depth limit would otherwise overflow this
+    // thread's stack and abort instead of raising the catchable limit error.
+    let (_vm, result) =
+        run_isolated_with_depth_in_hook(&program, resolve_max_call_depth(), root, Some(hook));
+    result
+        .map(|_| ())
+        .map_err(|e| e.render(&source, Some(path)))
+}
+
+/// The interactive half of a stop: read commands until one of them resumes the
+/// program.
+fn cli_stop(
+    session: &mut DebugSession,
+    event: &DebugEvent<'_>,
+    scratch: &mut Vm,
+    source_lines: &[String],
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '843,930p' src/interpreter.rs
+pub fn new_in(root: &std::path::Path) -> Self {
+        let globals = stdlib::builtins();
+        Self {
+            globals,
+            constants: HashSet::new(),
+            locals: vec![CapturedScope::new()],
+            output: Vec::new(),
+            output_bytes: 0,
+            output_full: false,
+            break_statements: 0,
+            skip_statements: 0,
+            context: CallContext::default(),
+            root: root.to_path_buf(),
+            pins: crate::manifest::Pins::for_running(root),
+            importing: Vec::new(),
+            import_undo_log: Vec::new(),
+            import_marks: Vec::new(),
+            module_depth: 0,
+            builtin_names: stdlib::builtins().keys().cloned().collect(),
+            asking_a_question: false,
+            expectation_failure: None,
+            assertions_failed: 0,
+            current_span: Span::unknown(),
+            statement_depth: 0,
+            debug_hook: None,
+            call_depth: 0,
+            call_stack: Vec::new(),
+            frame_scope_base: 0,
+            frame_writes: Vec::new(),
+            max_call_depth: resolve_max_call_depth(),
+            steps: 0,
+            max_steps: resolve_max_steps(),
+            max_iterations: resolve_max_iterations(),
+            loop_depth: 0,
+            loop_control: None,
+            return_value: None,
+            line_timer: None,
+        }
+    }
+
+    /// A VM holding a copy of this one's bindings and none of its history.
+    ///
+    /// What it copies is everything a program can *read*: the globals, the
+    /// `constant` names, the live local scopes, the modules already run, the
+    /// aliases they were imported under, the modules the program declared, the
+    /// members those published, and the objects it declared. So an expression
+    /// written against this session resolves exactly as it would against the
+    /// session itself — `nums[0]` and `MathUtils.circle_area(5)` both answer.
+    ///
+    /// What it does not copy is everything that *happened*: the output buffer,
+    /// the step and call budgets already spent, the recorded test failures, the
+    /// current span, and the debugger's hook. It is a VM on which to try
+    /// something out, not the VM the session is made of — which is what a REPL
+    /// command that asks a question needs. `.type` runs on a fork precisely so
+    /// that asking what `f()` answers cannot bind `x`, cannot print, and cannot
+    /// half-run a program against the session's own bindings.
+    ///
+    /// The copy is shallow where the values are shared: a [`Value::Function`]
+    /// body is an `Arc`, so the fork calls the same declaration the session does
+    /// rather than a copy of it. What the fork keeps is the *bindings* those
+    /// declarations read and write, which is the part `.type` must not change.
+    ///
+    /// The question flag is **not** copied, and starts off: a fork is a VM
+    /// somebody may run a question on, and whether this one is for that is the
+    /// caller's decision ([`Vm::ask_questions`]), not something inherited from
+    /// the VM it was made from.
+    pub fn fork(&self) -> Vm {
+        let mut forked = Vm::new_in(&self.root);
+        forked.pins = self.pins.rebased(&self.root);
+        forked.globals = self.globals.clone();
+        forked.constants = self.constants.clone();
+        forked.locals = self.locals.clone();
+        forked.context = self.context.clone();
+        forked
+    }
+
+    /// The directory this VM resolves a program's `import` against.
+    ///
+    /// A VM that answers a question *for* a program - the debug sub-REPL's
+    /// scratch VM, evaluating a watch expression - has to resolve an import
+    /// where that program resolves it, or `MathUtils.circle_area(5)` is "no such
+    /// module" because the watcher looked in the wrong directory.
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Re-points this VM at the bindings the observed step was running with, so
+    /// an expression evaluated now reads the program's variables as they are
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "REDBLUE_MAX_CALL_DEPTH" tests src | head -20
+tests/call_depth_test.rs:201:/// `REDBLUE_MAX_CALL_DEPTH` overrides the limit, so a program that recurses
+tests/call_depth_test.rs:208:        Some(("REDBLUE_MAX_CALL_DEPTH", "5")),
+tests/call_depth_test.rs:224:        Some(("REDBLUE_MAX_CALL_DEPTH", "5")),
+tests/call_depth_test.rs:244:        run_in_child("zero-limit", source, Some(("REDBLUE_MAX_CALL_DEPTH", "0")));
+tests/call_depth_test.rs:259:            Some(("REDBLUE_MAX_CALL_DEPTH", bad)),
+src/interpreter.rs:44:pub const MAX_CALL_DEPTH_ENV: &str = "REDBLUE_MAX_CALL_DEPTH";
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "REDBLUE_MAX_CALL_DEPTH" .github ../rbops 2>/dev/null | head -20
+../rbops/phases.json:2111:      "goal": "Write MEMORY.md stating the model exactly as implemented: values are immutable and Arc-shared, reading copies, there is no garbage collector, there is no cycle collection, and a cycle therefore leaks. Document the cycle leak as a known limitation with the shape of program that triggers it, not as a defect to be fixed later. Also document that deep recursion is bounded by MAX_CALL_DEPTH and raises a catchable Error::Limit rather than overflowing the native stack (src/bytecode/vm.rs:18-21 asserts 'There is no path from a .rbc to a native stack overflow'), and that REDBLUE_MAX_CALL_DEPTH overrides it. Link it from README.md. Implement nothing.",
+../rbops/phases.json:2116:        "MEMORY.md documents MAX_CALL_DEPTH as a catchable Error::Limit with the REDBLUE_MAX_CALL_DEPTH override, citing src/bytecode/vm.rs",
+../rbops/phases.json:3022:        "the fix removes the per-statement recursion rather than raising or removing the call-depth limit; REDBLUE_MAX_CALL_DEPTH and MAX_CALL_DEPTH are unchanged",
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff -- src/debug_cli.rs src/interpreter.rs src/lib.rs NATIVE.md src/bytecode/format.rs phases/phase-143/REPORT.md | sed -n '1,260p'
+diff --git a/NATIVE.md b/NATIVE.md
+index 75161e3..534e51b 100644
+--- a/NATIVE.md
++++ b/NATIVE.md
+@@ -34,19 +34,19 @@ components it would consume, with the reason each is or is not reusable.
+ 
+ | Component | Where | Reusable for a native backend? |
+ |---|---|---|
+-| Lexer, parser, analyzer | `src/lib.rs:114` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
++| Lexer, parser, analyzer | `src/lib.rs:116` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+ | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
+ | Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
+ | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
+ | Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
+ | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
+ | Bytecode VM | `src/bytecode/vm.rs:760` (`BytecodeVm`), `src/bytecode/vm.rs:1210` (`run`), `src/bytecode/vm.rs:4040` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
+-| Tree-walking VM | `src/interpreter.rs:372` (`Vm`), `src/interpreter.rs:1811` (`run`), `src/interpreter.rs:1902` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
++| Tree-walking VM | `src/interpreter.rs:403` (`Vm`), `src/interpreter.rs:1842` (`run`), `src/interpreter.rs:1933` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+ | Runtime operations | `src/runtime.rs:368` (`binary_op`), `src/runtime.rs:315` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3420` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
+ | Value model | `src/value.rs:407` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:490` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+ | Standard library | `src/stdlib.rs:531` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
+ | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
+-| CLI commands | `src/lib.rs:341` (`compile`), `src/lib.rs:347` (`dis`), `src/lib.rs:353` (`vm`), `src/lib.rs:618` (`compile_command`), `src/lib.rs:632` (`dis_command`), `src/lib.rs:651` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
++| CLI commands | `src/lib.rs:358` (`compile`), `src/lib.rs:364` (`dis`), `src/lib.rs:370` (`vm`), `src/lib.rs:684` (`compile_command`), `src/lib.rs:698` (`dis_command`), `src/lib.rs:717` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+ 
+ The important consequence: the backend does **not** need a new parser, a new
+ bytecode format, or a new standard library. It needs a lowerer from the existing
+@@ -109,7 +109,7 @@ bounds the gain.
+ The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
+ function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
+ (`src/value.rs:37`, `src/value.rs:85`), and the tree-walker clones the live locals when it
+-declares a function (`src/interpreter.rs:1890`). The VM resolves a `LOAD` by
++declares a function (`src/interpreter.rs:1932`). The VM resolves a `LOAD` by
+ name against those maps.
+ 
+ **Cost:** a native backend either keeps a hash lookup per variable access, which
+diff --git a/phases/phase-143/REPORT.md b/phases/phase-143/REPORT.md
+new file mode 100644
+index 0000000..60d69da
+--- /dev/null
++++ b/phases/phase-143/REPORT.md
+@@ -0,0 +1,99 @@
++# Phase 143 — Implement Interactive CLI Debugger & Stepper (`rb debug`)
++
++## Reproduction (before)
++
++```
++$ rb debug target/tmp_dbg.rb
++Redblue v0.4.3 - A programming language as readable as plain English
++...
++Usage:
++  rb run <file>  Run a Redblue file
++...
++$ echo $?
++1
++```
++
++`rb debug <file>` was not a command: the three-argument form fell into the
++generic usage arm and printed help. The debugger primitives in
++`src/debugger.rs` and `src/repl/debug_repl.rs` were reachable only from the REPL.
++
++## What changed
++
++| File | Lines | What |
++|---|---|---|
++| src/debug_cli.rs | +291 | `rb debug <file>` session: hook, breakpoints, `c`/`n`/`s`, frame/stack/locals, expression evaluation, breakpoint commands |
++| src/lib.rs | +66 −1 | `debug` dispatch and `--break`/`-b` argument parsing; help line |
++| tests/debug_cli_test.rs | +426 | end-to-end CLI tests over the real binary |
++| NATIVE.md | +2 −2 | citation line numbers shifted by the new `src/lib.rs` code |
++| src/bytecode/format.rs | +7 −7 | citation check line numbers moved with the source |
++
++## Tests added
++
++| Test | Edge class covered |
++|---|---|
++| debug_stops_at_a_breakpoint_and_continues | singleton / boundary |
++| debug_short_break_flag_stops_the_program | `-b <line>` alias |
++| debug_equals_break_spelling_stops_the_program | `--break=<line>` spelling |
++| edge_debug_duplicate_breakpoint_spellings_keep_the_breakpoint | duplicate pre-run breakpoints stay armed |
++| debug_next_steps_one_line_at_a_time | boundary (first line, then every line) |
++| debug_evaluates_an_expression_at_a_pause_point | singleton binding evaluation |
++| edge_debug_break_and_delete_round_trip | interactive `b`/`d` round-trip |
++| edge_debug_quit_resumes_to_the_end | `q` resumes to the end |
++| edge_debug_print_evaluation_has_a_step_limit | resource_limit / failure |
++| edge_debug_with_zero_breakpoints_runs_to_completion | zero / empty |
++| edge_debug_inspects_a_nested_call_stack | nesting_recursion |
++| edge_debug_step_into_enters_a_nested_call | nesting_recursion |
++| edge_debug_matches_run_at_the_call_depth_limit | nesting_recursion / resource_limit — `rb debug` reaches the call-depth limit on the same sized thread as `rb run` and fails with the same clean error and exit code |
++| edge_debug_eof_at_a_stop_reports_and_continues | malformed_input — a stop that loses its input reports it before resuming |
++| edge_debug_rejects_an_invalid_breakpoint_cleanly | malformed_input / failure |
++| edge_debug_rejects_a_breakpoint_past_the_end | out_of_bounds / failure |
++| edge_debug_rejects_an_unknown_flag | malformed_input / failure |
++| edge_debug_reports_an_unknown_command_without_panicking | malformed_input |
++| edge_debug_reports_a_runtime_failure_inside_the_session | out_of_bounds / failure |
++| edge_debug_evaluates_a_type_mismatch_as_an_error | type_mismatch / failure |
++| edge_debug_empty_program_runs_cleanly | empty |
++
++## Gates
++
++| Gate | Result |
++|---|---|
++| cargo fmt --all -- --check | pass |
++| cargo clippy --all-targets -- -D warnings | pass |
++| cargo test --lib | 734 passed, 0 failed |
++| cargo test --test debug_cli_test | 21 passed, 0 failed |
++| cargo test --test debugger_test | 16 passed, 0 failed |
++| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-143 | PREFLIGHT CLEAN (exit 0) |
++
++The full `cargo test --all-targets` was not run locally, per the phase
++instructions: the dispatcher runs the full `verify.sh` gate immediately after
++this run.
++
++## Test-requirement matrix
++
++| Row | Covered / N/A + why |
++|---|---|
++| empty | covered — `edge_debug_empty_program_runs_cleanly` |
++| singleton | covered — a program with one binding, evaluated at a stop |
++| boundary | covered — breakpoint on the first line, and stepping to the last line |
++| out_of_bounds | covered — breakpoint past EOF and list index `5` on a one-item list |
++| type_mismatch | covered — `p x[0]` where `x` is a number is a reported error |
++| numeric_boundary | N/A — no arithmetic or numeric handling is added; evaluation uses the VM unchanged |
++| unicode | N/A — no new text handling; source and values are printed verbatim by the existing formatter |
++| nesting_recursion | covered — nested `outer`/`inner` stack inspection, step-into, and a recursion that reaches the call-depth limit with the same clean failure as `rb run` |
++| duplicate_missing_keys | N/A — no record key handling is added |
++| malformed_input | covered — invalid line, past-the-end line, unknown flag, unknown command, and EOF while stopped |
++| resource_limit | covered — `edge_debug_print_evaluation_has_a_step_limit` makes `p` evaluate an unbounded loop and observes the `EVAL_MAX_STEPS` step-budget failure without hanging the session; the program itself still finishes |
++
++## Invariants touched
++
++- None. `rb debug` uses the existing `DebugSession` hook and does not change what
++  the VM executes or the language surface.
++
++## Known gaps / follow-ups
++
++- Breakpoints are set before the run with `--break`/`-b`/`--break=<line>`, or
++  interactively while stopped with `b`; there is no pre-run prompt. A later
++  phase could add one. Pre-run breakpoints are set (not toggled), so naming the
++  same line twice leaves it armed.
++- `quit` resumes the program rather than aborting it, matching the REPL's
++  existing `q`/`detach` answer.
+diff --git a/src/bytecode/format.rs b/src/bytecode/format.rs
+index 65a1ff0..85713f7 100644
+--- a/src/bytecode/format.rs
++++ b/src/bytecode/format.rs
+@@ -704,7 +704,7 @@ The concrete trigger for reversing the deferral is in
+         );
+ 
+         for (path, line, symbol) in [
+-            ("src/lib.rs", 114, "run_source_in"),
++            ("src/lib.rs", 116, "run_source_in"),
+             ("src/bytecode/format.rs", 275, "compile"),
+             ("src/bytecode/codegen.rs", 32, "compile"),
+             ("src/bytecode/codegen.rs", 7, "Names"),
+@@ -725,9 +725,9 @@ The concrete trigger for reversing the deferral is in
+             ("src/bytecode/vm.rs", 1210, "run"),
+             ("src/bytecode/vm.rs", 1424, "charge_step"),
+             ("src/bytecode/vm.rs", 4040, "call_function"),
+-            ("src/interpreter.rs", 372, "Vm"),
+-            ("src/interpreter.rs", 1811, "run"),
+-            ("src/interpreter.rs", 1902, "captured"),
++            ("src/interpreter.rs", 403, "Vm"),
++            ("src/interpreter.rs", 1842, "run"),
++            ("src/interpreter.rs", 1933, "captured"),
+             ("src/runtime.rs", 368, "binary_op"),
+             ("src/runtime.rs", 315, "index"),
+             ("src/runtime.rs", 256, "property"),
+@@ -742,12 +742,12 @@ The concrete trigger for reversing the deferral is in
+             ("docs/BOOTSTRAP.md", 16, "S3"),
+             ("docs/BOOTSTRAP.md", 17, "S4"),
+             ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+-            ("src/lib.rs", 341, "compile"),
+-            ("src/lib.rs", 347, "dis"),
+-            ("src/lib.rs", 353, "vm"),
+-            ("src/lib.rs", 618, "compile_command"),
+-            ("src/lib.rs", 632, "dis_command"),
+-            ("src/lib.rs", 651, "vm_command"),
++            ("src/lib.rs", 358, "compile"),
++            ("src/lib.rs", 364, "dis"),
++            ("src/lib.rs", 370, "vm"),
++            ("src/lib.rs", 684, "compile_command"),
++            ("src/lib.rs", 698, "dis_command"),
++            ("src/lib.rs", 717, "vm_command"),
+             ("docs/BYTECODE.md", 22, "A byte value already written"),
+             ("docs/BYTECODE.md", 56, "reads and writes"),
+             ("Cargo.toml", 38, "[dependencies]"),
+diff --git a/src/debug_cli.rs b/src/debug_cli.rs
+new file mode 100644
+index 0000000..c53f91d
+--- /dev/null
++++ b/src/debug_cli.rs
+@@ -0,0 +1,296 @@
++//! `rb debug <file>`: the interactive debugger as a command of its own.
++//!
++//! The REPL already owns a debugger — [`crate::debugger`] holds the session and
++//! [`crate::repl`] answers `:break` / `:step` / `:next` / `:continue`. This
++//! module is the same session driven from the command line, so a program can be
++//! debugged without starting a REPL and loading it first. Nothing about the
++//! language changes: the VM asks the same statement-boundary hook, and the hook
++//! only observes.
++
++use std::fs;
++use std::io::{self, Write};
++use std::sync::Arc;
++
++use crate::analyzer;
++use crate::debugger::{lock, DebugAction, DebugEvent, DebugHook, DebugSession, StepMode};
++use crate::error::Error;
++use crate::interpreter::{resolve_max_call_depth, run_isolated_with_depth_in_hook, Vm};
++use crate::lexer::Lexer;
++use crate::parser;
++use crate::value::THIS_TYPE_NAME;
++
++/// The prompt a stopped `rb debug` waits at.
++const PROMPT: &str = "(rb-debug) ";
++
++/// What `h` prints at a stop.
++const HELP: &str = "Debug commands:
++  c, continue   run to the next breakpoint or the end
++  n, next       run the next statement, stepping over a call
++  s, step       run the next statement, stepping into a call
++  f, frame      show the stopped line and its bindings again
++  bt, stack     show the call stack at the stop
++  l, locals     show the bindings of the stopped frame
++  p, print <e>  evaluate an expression against the stopped frame
++  b, break <n>  set or clear a breakpoint on line n
++  d, delete <n> clear the breakpoint on line n
++  h, help       show this list
++  q, quit       stop debugging and run to the end";
++
++/// The step budget one expression evaluation gets, so a runaway `p` cannot spend
++/// the program's whole budget on the question being asked about it.
++const EVAL_MAX_STEPS: usize = 100_000;
++
++/// Runs the program at `path` under the debugger, with `breakpoints` set before
++/// it starts.
++///
++/// A breakpoint outside the file is refused rather than accepted and silently
++/// never reached: a debugger that appears to ignore the user is worse than one
++/// that says the line is wrong.
++pub fn run(path: &str, breakpoints: &[usize]) -> Result<(), String> {
++    let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()).to_string())?;
++    let root = crate::root_of(path);
++    let tokens = Lexer::tokenize(&source).map_err(|e| e.render(&source, Some(path)))?;
++    let program = parser::parse(tokens).map_err(|e| e.render(&source, Some(path)))?;
++    analyzer::analyze_in(&program, root).map_err(|e| e.render(&source, Some(path)))?;
++
++    let source_lines: Vec<String> = source.lines().map(str::to_string).collect();
++    let session = DebugSession::shared();
++    {
++        let mut session = lock(&session);
++        session.set_source(&source);
++        for &line in breakpoints {
++            if line == 0 {
++                return Err("lines are counted from 1, so there is no line 0".to_string());
++            }
++            if line > source_lines.len() {
++                return Err(format!(
++                    "line {line} is past the end of {path} ({} line(s))",
++                    source_lines.len()
+[0m
+Fixed all three findings:
+
+- `src/interpreter.rs`: added `run_isolated_with_depth_in_hook`, which installs the debug hook inside the stack-sized VM thread; `rb debug` now uses it instead of running the VM on the main thread.
+- `src/debug_cli.rs`: EOF while stopped now prints `Input closed; continuing.` before resuming.
+- `tests/debug_cli_test.rs`: added call-depth-limit parity with `rb run` and EOF-while-stopped coverage.
+- Updated `NATIVE.md` / `src/bytecode/format.rs` citation lines and `phases/phase-143/REPORT.md`.
+
+Verified: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --lib` (734 passed), `cargo test --test debug_cli_test` (21 passed), `cargo test --test debugger_test` (16 passed), and `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-143"` (PREFLIGHT CLEAN).
