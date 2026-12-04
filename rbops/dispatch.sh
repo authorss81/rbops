@@ -488,10 +488,10 @@ run_agent() {
       call_msg="$msg"
       [ -n "$nowork_note" ] && call_msg="$nowork_note
 $msg"
-      timeout "$call_timeout" opencode run --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1 &
+      timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1 &
       ag_pid=$!
     else
-      timeout "$call_timeout" opencode run --model "$m" "$@" >>"$logfile" 2>&1 &
+      timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "$@" >>"$logfile" 2>&1 &
       ag_pid=$!
     fi
     # Quick probe loop first so sub-second stub runs in smoke tests do not wait 15s.
@@ -518,7 +518,7 @@ $msg"
         last_activity="$now_ts"
       elif [ "$idle_cap" -gt 0 ] 2>/dev/null; then
         eff_idle="$idle_cap"
-        if [ "$cur_bytes" -eq "$pre" ] && [ "$cur_tree" = "$tree_before" ] && [ "$first_byte_idle" -gt 0 ] 2>/dev/null && [ "$first_byte_idle" -lt "$eff_idle" ]; then
+        if [ "$((cur_bytes - pre))" -le "${RBOPS_BANNER_BYTES:-128}" ] && [ "$cur_tree" = "$tree_before" ] && [ "$first_byte_idle" -gt 0 ] 2>/dev/null && [ "$first_byte_idle" -lt "$eff_idle" ]; then
           eff_idle="$first_byte_idle"
         fi
         idle_for=$(( now_ts - last_activity ))
@@ -562,8 +562,8 @@ $msg"
     # also leaves the tree untouched; calling that "no work" turns a hung
     # API endpoint into a blocked phase after two models instead of trying
     # the remaining models in the chain or deferring cleanly.
-    if [ "$stalled" -eq 1 ] && [ "$wrote_something" -eq 0 ] && [ "$growth" -lt 200 ]; then
-      log "model $m stalled before producing any output (${growth} bytes) — treating as unusable model"
+    if [ "$stalled" -eq 1 ] && [ "$wrote_something" -eq 0 ] && { [ "$growth" -lt 200 ] || infra_failure "$logfile"; }; then
+      log "model $m stalled before producing any usable work (${growth} bytes) — treating as unusable model"
     elif [ "$role" = "build" ] && [ "$wrote_something" -eq 0 ] \
        && [ "$code" -eq 0 ] && [ "$growth" -ge "${RBOPS_MIN_OUTPUT:-500}" ]; then
       if [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; then
@@ -637,7 +637,7 @@ not done and seen for yourself."
 # Strict classifiers. The bare word "retry" must NOT match, or normal agent
 # prose about retrying a build would falsely defer a phase.
 infra_failure() {
-  grep -qiE 'HTTP[ /]?(429|5[0-9][0-9])|too many requests|rate[ _-]?limit|insufficient[ _-]?quota|quota exceeded|model not found|unknown model|invalid model|no such model|overloaded|upstream error|ECONNRESET|ETIMEDOUT|stream.*(closed|failed)|UnknownError|unexpected server error' "$1"
+  grep -qiE 'HTTP[ /]?(429|5[0-9][0-9])|too many requests|rate[ _-]?limit|insufficient[ _-]?quota|quota exceeded|free usage limit|FreeTierError|Upstream request failed|model not found|unknown model|invalid model|no such model|overloaded|upstream error|ECONNRESET|ETIMEDOUT|stream.*(closed|failed)|UnknownError|unexpected server error' "$1"
 }
 
 # A fingerprint of the project's working tree: what is changed, what is

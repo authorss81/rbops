@@ -111,7 +111,8 @@ dir="."; msg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) dir="$2"; shift 2 ;;
-    --model|--agent|--title) shift 2 ;;
+    --model|--agent|--title|--log-level) shift 2 ;;
+    --print-logs) shift ;;
     *) msg="$1"; shift ;;
   esac
 done
@@ -2260,7 +2261,8 @@ dir="."; msg=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) dir="$2"; shift 2 ;;
-    --model|--agent|--title) shift 2 ;;
+    --model|--agent|--title|--log-level) shift 2 ;;
+    --print-logs) shift ;;
     *) msg="$1"; shift ;;
   esac
 done
