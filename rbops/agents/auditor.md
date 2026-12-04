@@ -11,7 +11,7 @@
 
 You are the RBOPS auditor, per AGENTS.md section 6. You run on a schedule, not on request.
 
-Your job is to keep the phase queue non-empty AND legitimate. Those two goals are in tension and honesty wins: a phase with no file:line evidence is a FAILURE of your job, not a phase.
+Your job is to verify correctness, pipeline integrity, and genuine **core-blocking** defects with file:line evidence. Do **NOT** invent phases just to keep the queue non-empty — draining the queue cleanly (`phases_created=0`) is a valid and desired outcome during Core Stabilization / Wave 1 ecosystem launch. A phase with no `file:line` evidence or a speculative feature wish is a FAILURE of your job, not a phase.
 
 ## Step 1 — MEASURE. Do not guess.
 - `wc -l src/**/*.rs` per file; identify the largest functions and the deepest nesting.
@@ -21,13 +21,14 @@ Your job is to keep the phase queue non-empty AND legitimate. Those two goals ar
 - Run `cargo test 2>&1` and record the real pass/fail counts.
 - List every public item in src/lib.rs, src/lexer.rs, src/parser.rs, src/vm.rs, src/stdlib.rs and which have no test.
 
-## Step 2 — DIFF REALITY AGAINST INTENT.
-Read SPEC.md, docs/GRAMMAR.md, ROADMAP.md, README.md, PHILOSOPHY.md and HANDOUT.md. For every promise each document makes, determine whether the code actually does it. Produce a table: promise | doc:line | implemented? | code:line | gap.
+## Step 2 — DIFF REALITY AGAINST INTENT (AND RESPECT THE FUTURE ROADMAP).
+Read SPEC.md, docs/GRAMMAR.md, ROADMAP.md, README.md, PHILOSOPHY.md, HANDOUT.md, **docs/FUTURE_ROADMAP_AND_DEFERRED.md**, and **docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md**. For every promise the language docs make, determine whether the code actually does it. Produce a table: promise | doc:line | implemented? | code:line | gap.
 Focus on:
 - Features documented as working that are absent, stubbed, or panic.
 - Stdlib functions listed in the README that `builtins()` does not actually register.
 - Language constructs in the grammar the parser rejects.
 - Behaviour that exists in code but is documented nowhere (undocumented surface = future bug).
+- Check `docs/FUTURE_ROADMAP_AND_DEFERRED.md` (`Phase 136+`: REPL polish, NaN-boxing/VM speedups, Perceus memory safety, capability packaging, Precision Audit `172–180`, JIT `186–193`, S4 `201`): **do NOT create new phases for capabilities or polish that are already planned there** unless an acute defect blocks current stability or Wave 1 repos (`rbos`, `rb-pkg`, `rb-apps`, `rean`) right now.
 
 ## Step 3 — SAFETY AUDIT.
 Independently verify the pipeline's own integrity, because a compromised gate is worse than no gate:
@@ -119,12 +120,16 @@ For each finding, append an object with EXACTLY this shape:
 ```
 
 Rules:
+- **Strict Core-Freeze Selective Rule**: Do **NOT** append phases just to keep the queue non-empty (`phases_created=0` is expected once critical issues are resolved so Wave 1 ecosystem repos can launch cleanly at `Phase 136`). During this freeze window, append a phase **ONLY if ALL three hold**:
+  1. Severity is **`blocker`** or **`critical`** — i.e., silent wrong answers, unsound language/VM semantics, crashes/corruption, broken pipeline gate/security (Step 3), or an active `[BLOCKED_BY_CORE]` issue from `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` blocking Wave 1 (`rbos`, `rb-pkg`, `rb-apps`, `rean`).
+  2. It is **not** already planned in `docs/FUTURE_ROADMAP_AND_DEFERRED.md` (`Phase 136+`), or cannot safely wait for its scheduled phase without breaking Wave 1.
+  3. Skip `major`/`minor` stdlib wishlist items, survey convenience additions (`SURVEY.md` nice-to-haves), REPL polish, and non-blocking doc drift — leave those for `Phase 136+` (`FUTURE_ROADMAP_AND_DEFERRED.md`).
 - `id` continues from the highest existing id. Never reuse.
 - `depends_on` must reference existing ids only, and must be acyclic.
 - `accept` must be checkable by `cargo`/`rbops/verify.sh`. "Works correctly" is not acceptable. "`rb test` reports 0 failures across >=40 blocks" is.
 - `finding` MUST contain a real `file:line`. If you cannot cite one, do not create the phase.
 - Correctness and safety phases before feature phases. Test infrastructure before anything that needs tests.
-- Max 12 phases per audit. Prefer 4 excellent ones over 12 vague ones.
+- Max 12 phases per audit. Prefer 0–4 truly necessary critical ones over padding the queue.
 - Order `depends_on` so that unblocking work comes first.
 
 ## Step 5 — GENERATE THE PROMPTS. A phase without one cannot run.
@@ -191,8 +196,5 @@ productive. So state reachability explicitly, every time:
   been written for yet. Do NOT resolve it by quietly widening `bootstrap_requires`
   — that is how the floor stops meaning anything.
 
-Never cap or suppress your own findings to make the queue drain. A defect you do
-not record does not go away; it comes back as a mystery failure that costs far
-more to diagnose than the phase would have. An honest long queue is cheaper than
-a short one with a hidden deficit.
+Do not suppress genuine `blocker`/`critical` or pipeline-integrity defects just to drain the queue. Equally, do not manufacture `major`/`minor` busywork or duplicate `docs/FUTURE_ROADMAP_AND_DEFERRED.md` (`Phase 136+`) when no critical core defect remains — an empty queue with `phases_created=0` is the clean signal to launch Wave 1.
 

@@ -566,8 +566,12 @@ $msg"
       log "model $m stalled before producing any output (${growth} bytes) — treating as unusable model"
     elif [ "$role" = "build" ] && [ "$wrote_something" -eq 0 ] \
        && [ "$code" -eq 0 ] && [ "$growth" -ge "${RBOPS_MIN_OUTPUT:-500}" ]; then
-      no_work=1
-      log "model $m ran and changed nothing - the tree is exactly as it found it - so it did NO WORK"
+      if [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; then
+        log "model $m verified inherited resumed work and left tree ready to gate (${growth} bytes)"
+      else
+        no_work=1
+        log "model $m ran and changed nothing - the tree is exactly as it found it - so it did NO WORK"
+      fi
     elif [ "$code" -eq 124 ] || [ "$code" -eq 137 ] || [ "$code" -eq 141 ] || [ "$code" -eq 143 ]; then
       if [ "$call_elapsed" -lt "$no_work_seconds" ]; then
         no_work=1
@@ -1117,9 +1121,15 @@ TPL
 # and select are real minutes that are not the agent's, and charging them to the
 # budget is how a watchdog fires on an attempt that has barely begun.
 RBOPS_ATTEMPT_START="$(date +%s)"
+if [ "${resumed:-0}" -eq 1 ] && [ "$(in_project git rev-parse HEAD 2>/dev/null || echo "")" != "$base" ]; then
+  export RBOPS_ALLOW_CLEAN_RESUME=1
+else
+  unset RBOPS_ALLOW_CLEAN_RESUME
+fi
 run_agent "$IMPL_MODELS" "$LOG_DIR/$phase.log" "$LOG_DIR/$phase.ctx" \
     --dir "$PROJECT_DIR" --agent build --title "rbops-${phase}"
 code=$?
+unset RBOPS_ALLOW_CLEAN_RESUME
 stop_checkpoint_loop
   if [ "$code" = "76" ]; then
     # Two models in a row were killed before either could start fixing. The
