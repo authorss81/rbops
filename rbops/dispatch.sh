@@ -670,11 +670,17 @@ checkpoint_loop() {
   while sleep "$CHECKPOINT_SECS"; do
     # Everything here is git inside the PROJECT, so the checkpoint captures the
     # agent's work rather than the untouched pipeline repo.
+    # Use a temporary GIT_INDEX_FILE so background checkpoints NEVER mutate or
+    # reset the live .git/index (which would wipe `git add -N` intent-to-add
+    # entries and hide new test files from verify.sh during long cargo test runs).
     in_project bash -c '
+      tmp_idx="$(mktemp)"
+      cp -f .git/index "$tmp_idx" 2>/dev/null || true
+      export GIT_INDEX_FILE="$tmp_idx"
+      trap '\''rm -f "$tmp_idx"'\'' EXIT
       tree=$(git add -A >/dev/null 2>&1; git write-tree 2>/dev/null) || exit 0
       commit=$(git commit-tree "$tree" -p HEAD -m "rbops: '"$phase"' checkpoint $(date -u +%s)" 2>/dev/null) || exit 0
       git push -f origin "$commit:refs/heads/rbops-wip/'"$phase"'" >/dev/null 2>&1 || true
-      git reset --mixed HEAD >/dev/null 2>&1 || true
     ' || true
   done
 }
@@ -885,6 +891,22 @@ cmd_run() {
       printf '%s\n' "$pf_out" | grep -E 'FAIL' | sed 's/^/          /' | sed -n '1,8p'
     elif [ "$pf_rc" -eq 0 ]; then
       log "$phase preflight clean (rc=0)"
+      if [ ! -f "$(marker "$phase" .conflict)" ] && [ -f "$PROJECT_DIR/phases/$phase/REPORT.md" ]; then
+        log "$phase resumed work already includes REPORT.md — checking full verify gate before invoking model"
+        normalize_tree
+        set -o pipefail
+        RBOPS_PROJECT_DIR="$PROJECT_DIR" RBOPS_PHASES="$PHASES" RBOPS_BASE_REF="$base" \
+          "$VERIFY" "$phase" 2>&1 | tee "$LOG_DIR/$phase.gateout"
+        local resume_vrc=${PIPESTATUS[0]}
+        set +o pipefail
+        if [ "$resume_vrc" -eq 0 ]; then
+          log "$phase resumed work already passes the full verify gate — skipping agent and going straight to review"
+          rm -f "$(marker "$phase" .failed)" "$(marker "$phase" .deferred)" "$(marker "$phase" .deferred_attempts)" \
+                "$(marker "$phase" .conflict)" "$(marker "$phase" .seen_findings)" "$LOG_DIR/$phase.gateout"
+          return 0
+        fi
+        log "$phase resumed work still fails full verify gate (rc=$resume_vrc) — dispatching model to fix"
+      fi
     else
       log "$phase preflight inconclusive (rc=$pf_rc) — continuing to the agent"
     fi

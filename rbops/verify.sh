@@ -439,6 +439,9 @@ fi
 
 # --- 5. test policy: edge cases and failure assertions are mandatory ---------
 step "test policy"
+# Re-ensure new untracked files carry intent-to-add in the index right before
+# measuring diff lines so long cargo test runs cannot leave them unindexed.
+git add -N . >/dev/null 2>&1 || true
 # The quota is disjunctive, matching AGENTS.md 3.3: a phase qualifies with
 # >=3 Rust tests OR >=2 Redblue tests. This is deliberately a low floor, not a
 # target — it catches "no verification at all", and sufficiency beyond it is
