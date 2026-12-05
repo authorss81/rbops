@@ -2,20 +2,23 @@
 > reviewer · deepseek-v4.1-flash-free
 [0m
 [0m→ [0mRead src/bundle.rs[90m [limit=200][0m
-[0m→ [0mRead src/bundle.rs[90m [offset=200, limit=200][0m
-[0m→ [0mRead src/bundle.rs[90m [offset=400, limit=200][0m
-[0m✱ [0mGrep "declares|is_module|import|module"[90m in src/interpreter.rs · 100 matches[0m
-[0m→ [0mRead src/bytecode/vm.rs[90m [offset=4820, limit=120][0m
-[0m✱ [0mGrep "declared_modules|declares_module|is_declared|declared\.contains|module_file_in"[90m in src/interpreter.rs · 49 matches[0m
-[0m→ [0mRead src/interpreter.rs[90m [offset=2880, limit=90][0m
-[0m✱ [0mGrep "conditional|inside_a_conditional|if |import A|import B|emitted|second import|after an import"[90m in tests/bundle_test.rs · 100 matches[0m
-[0m→ [0mRead tests/bundle_test.rs[90m [offset=720, limit=210][0m
-[0m→ [0mRead src/lib.rs[90m [offset=640, limit=110][0m
-[0m✱ [0mGrep "pub fn module_body|fn module_body"[90m in src/parser.rs · 1 match[0m
-[0m→ [0mRead src/parser.rs[90m [offset=300, limit=90][0m
+I'll inspect the changed bundler code, focusing on the uncommitted round-4 fixes.
+[0m✱ [0mGrep "guard_list|GUARD_LIST_PLACEHOLDER|conditionally_declared|inlining_renamed|file_aliases|MAX_IMPORT_DEPTH|reserved_identifiers"[90m in src/bundle.rs · 51 matches[0m
+[0m→ [0mRead src/bundle.rs[90m [offset=280, limit=280][0m
+[0m→ [0mRead src/bundle.rs[90m [offset=560, limit=200][0m
+[0m→ [0mRead src/bundle.rs[90m [limit=220, offset=760][0m
+[0m→ [0mRead src/bundle.rs[90m [limit=120, offset=960][0m
+[0m✱ [0mGrep ""append"|fn call_builtin|is in|contains"[90m in src/interpreter.rs · 100 matches[0m
+[0m✱ [0mGrep "Module \{|end_line|module"[90m in src/parser.rs · 100 matches[0m
+[0m✱ [0mGrep "fn (edge_bundle_conditional_then_unconditional|edge_bundle_module_declared_in_a_taken_branch|edge_bundle_renamed_file|edge_bundle_nested_declaration_in_a_taken|edge_bundle_guard_sentinel|edge_bundle_preserves_a_carriage)"[90m in tests/bundle_test.rs · 6 matches[0m
+[0m✱ [0mGrep "append"[90m in src/runtime.rs · 88 matches[0m
+[0m→ [0mRead tests/bundle_test.rs[90m [limit=200, offset=945][0m
+[0m✱ [0mGrep "fn parse_module|Statement::Module"[90m in src/parser.rs · 22 matches[0m
+The guard emission looks suspicious: membership uses the list identifier, but `append` is emitted with a quoted string. Let me verify the builtin's contract and the new tests.
 FINDINGS:
-1. [BLOCKER] src/bundle.rs:231 — An `import` that first runs inside a conditional/deferred block marks the module globally `emitted`, so a later unconditional `import` of the same module emits nothing. `visit` returns early at lines 231-233 when `self.emitted.contains(name)`, but `walk_conditional_block` (src/bundle.rs:323-332) restores only `declared`, never `emitted`/`state`, even though the module declaration was inserted inside the untaken branch. Repro: with `modules/A.rb` present and entry `if 1 is 2 then\n    import A\nend\nimport A\nsay A.foo()` , bundling puts `module A` only inside the `if`; removing `modules/` then running yields "Cannot find module 'A'", while the unbundled program (branch false, later import loads the file) works. This breaks a working program and contradicts the untaken-branch semantics the tests at tests/bundle_test.rs:727-899 rely on. Fix: make `emitted`/`state` position-aware like `declared` — do not let an emission inside a conditional/deferred block satisfy an import outside it (save/restore or re-emit at the first unconditional reach), and add an import-inside-conditional test. — VERIFIED: traced `walk_statement` Import -> `visit` (lines 231-233, 289-297) and `walk_conditional_block` (323-332); no existing test imports the same module both inside and after a conditional.
 
-2. [MAJOR] src/bundle.rs:255 — `known` is tested before `resolve`, so an unconditional `module X` declared *later* in the entry makes bundling refuse an import of `X` even when `modules/X.rb` exists and would be what `rb run` loads at that point. For entry `import A` / `module X ... end` where `A` imports `X`: the non-bundled run loads the file inside `A` (the declaration has not run yet), but `visit` errors with `unavailable_module` at line 256 before ever calling `resolve`. This is inconsistent with the conditional-declaration path, which explicitly lets a file stand in when a declaration is not live (comment at lines 259-266), and it rejects programs `rb run` accepts. Fix: attempt `resolve` first and, when a file exists, inline it; only report the ordering error when no file exists. Add a test with a later declaration plus a same-named file. — VERIFIED: traced `unconditional_module_names` (lines 145-152, collects later declarations regardless of order) and `visit` lines 255-268 (`known` check precedes `resolve`); no test exercises a later declaration with a file present.
+1. [MAJOR] src/bundle.rs:483-489 — A module file that is emitted behind a runtime guard still adds its nested `module` names to `declared` unconditionally. The block runs regardless of `guarded`: line 484 `let mut nested = unconditional_module_names(&program);` and line 489 `self.declared.extend(declared);` are not gated by `definitely_emitted` (unlike the `known` update at 451-453). Combined with the early return at line 348 (`if ... self.declared.contains(name)`), a later `import Nested` is answered from `declared` and no file is emitted. But if the guarded file was skipped at runtime (the guard list already held its key because a conditional same-named declaration ran), its nested `module Nested` never executed, so the bundle now fails where `rb run` would load `modules/Nested.rb`. Concrete repro: `if 1 is 1 then module A ... end end` (no nested), `import A` where `modules/A.rb` is `module A { module Nested ... }`, then `import Nested` where `modules/Nested.rb` exists. Fix: only `declared.extend` the nested names when `definitely_emitted`; when guarded, record them in `conditionally_declared` so a later file emission is guarded rather than short-circuited, and add a test for the skipped-guarded-file case. VERIFIED: traced src/bundle.rs:437-442 (`definitely_emitted`), 451-453 (only `known` is gated), 478-489 (`declared`/nested extended unconditionally) against the early return at 348.
+
+2. [MINOR] src/bundle.rs:868-875 — Replacement lines drop a trailing `\r`: `rewritten.push_str(replacement); rewritten.push('\n');` ignores the original line terminator, so a CRLF source ends up with LF on every rewritten import line (and `rename_module_declaration` at 913 / `force_export_all` at 988 similarly rebuild changed lines without the `\r`). This contradicts the REPORT's claim that bundling keeps the original line-ending bytes ("Source is copied without normalizing line endings"). Only the carriage-return-inside-a-string-literal test exists; no test pins CRLF preservation across a rewritten import/declaration. Fix: reuse the original line's terminator (or re-append `\r` when the source line ended with `\r`) for replacement and rewritten lines, and add a CRLF-with-renamed-import test.
 
 REVIEW VERDICT: FINDINGS 2
