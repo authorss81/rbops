@@ -1,28 +1,27 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
+I'll start by inspecting the core new file and the import-resolution changes.
 [0m→ [0mRead src/bundle.rs[90m [limit=200][0m
-[0m→ [0mRead src/bundle.rs[90m [offset=200, limit=220][0m
-[0m→ [0mRead tests/bundle_test.rs[90m [limit=180][0m
-[0m→ [0mRead tests/bundle_test.rs[90m [limit=130, offset=180][0m
-[0m✱ [0mGrep "fn (load_module|resolve_module|module_body|is_module)|modules/|declared|Module \{"[90m in src · 100 matches[0m
-[0m✱ [0mGrep "fn for_running|fn module\b|struct Pins|pub fn module"[90m in src · 21 matches[0m
-[0m→ [0mRead src/interpreter.rs[90m [offset=700, limit=80][0m
-[0m→ [0mRead src/interpreter.rs[90m [offset=1710, limit=170][0m
-[0m→ [0mRead src/interpreter.rs[90m [limit=85, offset=1630][0m
-[0m→ [0mRead src/parser.rs[90m [limit=80, offset=315][0m
-[0m→ [0mRead src/manifest.rs[90m [limit=55, offset=1420][0m
-[0m→ [0mRead src/lib.rs[90m [limit=80, offset=420][0m
-[0m✱ [0mGrep "bundle|fn root_of|fn run_file_with_diagnostic|fn run_source_in|Pins::for_running"[90m in src · 20 matches[0m
-[0m→ [0mRead src/lib.rs[90m [limit=65, offset=648][0m
+[0m✱ [0mGrep "bundle"[90m 17 matches[0m
+[0m✱ [0mGrep "declared|declared_modules|is_module|pins\.module"[90m 75 matches[0m
+[0m✱ [0mGrep "declared|is_module|module_paths|pins\.module"[90m 81 matches[0m
+[0m→ [0mRead src/bundle.rs[90m [offset=200, limit=262][0m
+[0m→ [0mRead src/lib.rs[90m [offset=320, limit=110][0m
+[0m→ [0mRead src/interpreter.rs[90m [offset=2880, limit=70][0m
+[0m→ [0mRead src/bytecode/vm.rs[90m [offset=4800, limit=80][0m
+[0m→ [0mRead src/lib.rs[90m [limit=60, offset=650][0m
+[0m✱ [0mGrep "fn |assert|expect\(|unwrap|is_ok|is_err"[90m 100 matches[0m
+[0m→ [0mRead tests/bundle_test.rs[90m [limit=45, offset=346][0m
+[0m→ [0mRead tests/bundle_test.rs[90m [limit=130, offset=424][0m
 FINDINGS:
 
-1. [BLOCKER] src/bundle.rs:199 — `visit` treats every module declared at the entry's top level (`self.declared`, built by `module_names`, src/bundle.rs:163-172) as satisfying an import, but all inlined modules are emitted *before* the entry text (src/bundle.rs:90-102). Inlined module source keeps its `import` lines, and a `module … end` body executes its imports when the declaration runs (interpreter.rs:1806-1829). So for an entry that declares `module M` and then `import A`, where A's file (or another bundled module) does `import M`, the bundle succeeds (`self.declared.contains("M")` short-circuits at line 199) yet the emitted artifact places A's `import M` before the entry's `module M`, so at run time no file exists (siblings removed) and no declared M exists yet → runtime failure. The reverse also holds: a module declared inside one inlined module is not in `self.declared`, so another module importing it fails at bundle time with "Cannot find module" even though the original runs. No test covers entry-declared modules used across module files. VERIFIED: traced src/bundle.rs:90-102 (inlined order) + :199 (declared short-circuit) + interpreter.rs:1806-1829 (module-body imports execute at declaration time). Fix: emit the entry's own `module` declarations ahead of inlined modules, or drop the `declared` short-circuit and resolve/validate ordering so bundle-time success implies run-time success.
+1. [BLOCKER] src/bundle.rs:249 (seeded at :90) — The bundler treats `declared` as a *global* set with no ordering, so a module the entry declares **after** an import that needs it is skipped as "already declared", yet its declaration is emitted after the inlined importer. Concrete case: entry `import User` on line 1 and `module Greeter ... end` on line 3; `modules/User.rb` contains `module User; import Greeter; ...`. `all_module_names` at src/bundle.rs:90 seeds `declared = {Greeter}`, so `visit("Greeter")` hits src/bundle.rs:249 and returns without emitting it; the batch `[User]` is inserted before line 1 (src/bundle.rs:125), so `User`'s `import Greeter` runs before `module Greeter`. At runtime `interpreter.rs:2901` sees `Greeter` absent from `declared_modules`, `module_file_in` returns `None` once the sibling `modules/` dir is gone, and `interpreter.rs:2910` raises `Cannot find module 'Greeter'` — after `rb bundle` printed success. The existing test only covers the declaration *above* the import (`edge_bundle_entry_declared_module_is_visible_to_a_module_file`), so this ordering is untested. — VERIFIED: traced bundle.rs:90 → bundle.rs:249 → bundle.rs:125 → interpreter.rs:2901/2910; no run needed, the emission order is fixed by the line-keyed insert. — Fix: make "declared" positional (only a declaration emitted before the import's insertion point counts), or hoist/reorder entry module declarations ahead of any insert, or refuse with a named ordering error.
 
-2. [MAJOR] src/bundle.rs:9-13 — the module doc and phase title promise a self-contained single-file bundle, but the report's "Known gaps" admits emitted `import`s still prefer same-named sibling files, so a bundle can execute *different* code than what was bundled. No test asserts the embedded declaration wins when a sibling exists/differs; tests only delete `modules/` first (tests/bundle_test.rs:72, :115, :232, :293). This is spec drift from "Zero-Dependency Single-File Project Bundler". Fix: either strip/neutralize the entry's `import` lines in favor of the embedded declarations, or explicitly scope and test the non-hermetic behavior.
+2. [MAJOR] src/bundle.rs:265 — Same root cause applied to nested declarations: `declared.extend(all_module_names(&program))` records a module file's nested modules *before* walking that file's own imports, so a dependency of the outer module is told the nested module is already available and is emitted first. Example: `Outer.rb` = `module Outer; import Helper; module Inner ... end; export all; end`, `Helper.rb` imports `Inner`. Visiting `Outer` adds `{Outer,Inner}` (line 265), then `visit("Helper")` skips `Inner` (line 249) and pushes `Helper` before `Outer` (lines 270–275). The resulting bundle runs `Helper`'s `import Inner` before `Outer` declares `Inner`, failing at run time with the sibling `modules/` removed. — Fix: same positional-declared fix; nested modules are not available until the enclosing declaration has been emitted/executed.
 
-3. [MAJOR] src/bundle.rs:251-287 — the `wrap_module` path (bare module files with no `module … end`, a documented valid spelling per parser.rs:318-324) and the multi-statement `_ =>` branch have no test on either side. `tests/bundle_test.rs:19-23` `write_module` always writes a `module … end` body, so every integration test exercises only the `force_export_all` arm; the empty-program, bare-file, and mixed-declaration branches are untested. A new branch with no test is a MAJOR per the phase edge-case policy. Fix: add cases for a bare `to`/`constant` module file and for a file mixing a module declaration with top-level statements.
+3. [MINOR] src/bundle.rs:129 and src/bundle.rs:354/376 — The bundler does not copy source verbatim: `text.lines()`/`lines.join("\n")` normalise CRLF line endings to LF (including inside string literals) and unconditionally append a trailing newline. This contradicts the REPORT's "source text is copied verbatim" claim and can change string contents for CRLF files. — Fix: splice at byte offsets using `line` spans instead of `lines()`, or preserve the original terminator.
 
-4. [MINOR] src/lib.rs:672-673 — `--output=` with an empty value is accepted as `output = Some("")`, and `bundle_command` then calls `fs::write("", …)` (src/bundle.rs:48/51), yielding a confusing "cannot write :" I/O error instead of a usage error. Fix: reject an empty path in `bundle_args` with the same "needs an output file" message used for `-o` at the end of args (src/lib.rs:667-669).
+4. [MAJOR] tests/bundle_test.rs:427 — `edge_bundle_empty_module_file_is_wrapped` is a 14th integration test that is absent from REPORT.md's "Tests added" inventory, while the Gates table records `cargo test --test bundle_test | 13 passed`. The prose also says "14 CLI/end-to-end tests". The gate count therefore does not match the shipped test set (14 `#[test]` fns in this file), indicating the gate result predates the final test file. This is a fake-completion/traceability gap. — Settle by rerunning `cargo test --test bundle_test` against the current tree and pasting the actual count; report as MAJOR until then.
 
 REVIEW VERDICT: FINDINGS 4

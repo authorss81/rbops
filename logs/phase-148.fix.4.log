@@ -1,0 +1,3369 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m→ [0mRead src/bundle.rs
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git log --oneline -5 && git status
+1a1e5c4 resume phase-148: adopt preserved work
+f9e677e chore(ops): keep 10-min cap on auditor only and restore calm worker pacing [skip ci]
+dc4cd98 chore(ops): cap auditor.yml job at 10m (90s per model) [skip ci]
+5d757f1 feat(ops): enforce 10-min write mandate, battle-proven porting, and zero-idle retrigger [skip ci]
+34de3e9 feat(ops): add dynamic OpenCode gap synthesis fallback to auditor.yml for 100k scaling [skip ci]
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   phases/phase-148/REPORT.md
+	modified:   src/bundle.rs
+	modified:   tests/bundle_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && git diff -- src/bundle.rs | head -100
+phases/phase-148/REPORT.md |  26 ++-
+ src/bundle.rs              | 464 ++++++++++++++++++++++++++++++++-------------
+ tests/bundle_test.rs       | 384 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 737 insertions(+), 137 deletions(-)
+diff --git a/src/bundle.rs b/src/bundle.rs
+index 1ac5c4b..54c1575 100644
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -27,12 +27,9 @@ use crate::manifest::Pins;
+ use crate::parser::{Program, Statement};
+ use crate::vfs;
+ 
+-/// One module folded into the bundle, with the source and parsed program it
+-/// was read from.
++/// One module folded into the bundle, with the source the bundle emits for it.
+ struct Inlined {
+-    name: String,
+     source: String,
+-    program: Program,
+ }
+ 
+ /// How far a module has been walked in the dependency graph.
+@@ -87,131 +84,120 @@ pub fn bundle_source(entry: &Path) -> Result<String, String> {
+         pins: Pins::for_running(root),
+         state: HashMap::new(),
+         emitted: HashSet::new(),
+-        declared: all_module_names(&program).into_iter().collect(),
++        declared: HashSet::new(),
++        known: unconditional_module_names(&program).into_iter().collect(),
++        seen: all_module_names(&program).into_iter().collect(),
+     };
+ 
+-    // Each top-level statement's imports are answered by module declarations
+-    // inserted immediately before that statement. A statement whose imports
+-    // were already answered by an earlier insertion adds nothing, so a module
+-    // is declared once, at the first place the entry reaches it.
++    // Each import is answered by module declarations inserted immediately
++    // before it, at the import's real position. Walking the entry's statements
++    // in source order is what lets a declaration a module body makes earlier in
++    // the body satisfy an import later in that same body: the declaration is
++    // live by the time the import runs, so it must be live while its importer
++    // is resolved too.
+     let mut inserts: BTreeMap<usize, String> = BTreeMap::new();
+-    for stmt in &program.statements {
+-        let mut names = Vec::new();
+-        collect_imports(&stmt.statement, &mut names);
+-        if names.is_empty() {
+-            continue;
+-        }
+-
+-        let mut batch = Vec::new();
+-        for name in names {
+-            bundler.visit(&name, &mut batch)?;
+-        }
+-        if batch.is_empty() {
+-            continue;
+-        }
++    bundler.walk_block(&program.statements, &mut inserts)?;
++    Ok(apply_inserts(&text, &inserts).0)
++}
+ 
+-        let mut chunk = String::new();
+-        for module in &batch {
+-            chunk.push_str(&inline_source(
+-                &module.name,
+-                &module.source,
+-                &module.program,
+-            )?);
+-            if !chunk.ends_with('\n') {
+-                chunk.push('\n');
+-            }
+-            chunk.push('\n');
+-        }
+-        inserts.entry(stmt.span.line).or_default().push_str(&chunk);
+-    }
++/// The error for a module that is declared somewhere but not before the import
++/// that reaches it.
++///
++/// A name declared later in the source (or inside a module that has not run
++/// yet) is a declaration ordering problem, not a missing file. Naming the
++/// ordering rather than calling it missing is what tells the author to move the
++/// declaration ahead of the import.
++fn unavailable_module(name: &str) -> String {
++    format!(
++        "Cannot use module '{name}' before it is declared: it is declared after the import that needs it, so move its declaration ahead of the import"
++    )
++}
+ 
+-    let mut bundled = String::new();
+-    for (index, line) in text.lines().enumerate() {
+-        if let Some(chunk) = inserts.get(&(index + 1)) {
+-            bundled.push_str(chunk);
+-        }
+-        bundled.push_str(line);
+-        bundled.push('\n');
+-    }
+-    Ok(bundled)
++/// Every `module Name` a program declares, in any block it holds.
++///
++/// A file's nested modules become declared when the file's declaration runs.
++/// Recording them here is what lets a later module import one: the file that
++/// declares it has already been emitted ahead of the import. The entry's own
++/// nested modules are recorded for the same reason.
++fn all_module_names(program: &Program) -> Vec<String> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "conditional\|emitted\|declared after\|later declaration\|ordering\|import.*inside" tests/bundle_test.rs | head -60
+556:fn edge_bundle_entry_declaration_after_an_import_is_an_ordering_error() {
+579:        "a module declared after the import that needs it must not be bundled as if it were already live"
+587:        message.contains("declared after the import"),
+588:        "the failure must name the ordering problem, got: {message}"
+592:        "an ordering problem must never panic: {message}"
+633:        message.contains("declared after the import"),
+634:        "the failure must name the ordering problem, got: {message}"
+638:        "an ordering problem must never panic: {message}"
+690:fn edge_bundle_module_declared_inside_a_conditional_is_importable() {
+691:    let dir = scratch_dir("conditional-declared");
+708:        "rb bundle refused a module declared inside a conditional: {}",
+715:        "the bundle with a conditional module did not run: {}",
+721:        "a module declared earlier in the same conditional body must satisfy the import"
+729:    let dir = scratch_dir("conditional-untaken-else");
+773:    let dir = scratch_dir("conditional-skipped-unless");
+817:    let dir = scratch_dir("conditional-skipped-loop");
+861:    let dir = scratch_dir("conditional-uncalled-function");
+902:/// bundle cannot prove is a named ordering error rather than a dropped module.
+904:fn edge_bundle_conditional_module_without_a_file_names_the_ordering_error() {
+905:    let dir = scratch_dir("conditional-no-file");
+922:        "a conditional module with no file cannot be bundled as if it ran"
+927:        "the failure must name the conditional module, got: {message}"
+930:        message.contains("declared after the import"),
+931:        "the failure must name the ordering problem, got: {message}"
+[0m
+[0m→ [0mRead tests/bundle_test.rs[90m [offset=540, limit=420][0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "already.*declared\|module.*already\|redefin\|Duplicate\|duplicate" src/interpreter.rs src/analyzer.rs src/parser.rs src/bytecode/ | head -40
+src/interpreter.rs:356:    /// The module programs already run, by the name the `import` that loaded
+src/interpreter.rs:832:            self.vm.refuse_duplicate_constant(name)
+src/interpreter.rs:922:    /// `constant` names, the live local scopes, the modules already run, the
+src/interpreter.rs:1380:    /// Sorted and deduplicated, because `globals` and each scope are hash maps and
+src/interpreter.rs:1634:    /// A module already loaded is left alone: importing it twice binds the same
+src/interpreter.rs:1637:    /// `TAU` would be refused as a duplicate of the one the first import bound.
+src/interpreter.rs:1764:                format!("Module '{name}' is already declared"),
+src/interpreter.rs:1861:            // would answer a later `module` of the same name with `is already
+src/interpreter.rs:2206:        self.refuse_duplicate_constant(name)?;
+src/interpreter.rs:2227:    fn refuse_duplicate_constant(&self, name: &str) -> Result<()> {
+src/interpreter.rs:2230:                format!("Constant '{name}' is already declared"),
+src/interpreter.rs:3573:                format!("Object '{name}' is already declared"),
+src/analyzer.rs:236:    /// that body is the duplicate declaration.
+src/parser.rs:4236:    fn edge_a_duplicate_multiple_assignment_name_points_at_the_repeat() {
+src/parser.rs:4244:                    "the duplicate-name error should point at the repeated name"
+src/bytecode/vm.rs:808:    /// The modules an `import` has already run, by the name the program wrote,
+src/bytecode/vm.rs:840:    /// A module that reaches one already in the chain is a cycle. See
+src/bytecode/vm.rs:1807:                format!("Constant '{name}' is already declared"),
+src/bytecode/vm.rs:2187:    /// Whether `name` is already declared, or is a declaration an open `object`
+src/bytecode/vm.rs:2190:    /// The tree-walking VM reports `Object 'A' is already declared` for
+src/bytecode/vm.rs:3243:    /// `is already declared` and a later `import` of it with a module that
+src/bytecode/vm.rs:4187:                format!("Object '{name}' is already declared"),
+src/bytecode/vm.rs:4615:                // `module` of the same name with `is already declared` and a
+src/bytecode/vm.rs:4806:    /// A module already loaded is not loaded again — see
+src/bytecode/vm.rs:4863:            // Skipped when the module is already loaded: running it twice
+src/bytecode/vm.rs:5003:                format!("Module '{name}' is already declared"),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "Statement::Module" src/interpreter.rs src/bytecode/*.rs src/analyzer.rs | head -40
+src/interpreter.rs:2953:            Statement::Module { name, body } => self.declare_module(name, body),
+src/bytecode/codegen.rs:684:            Statement::Module { name, body, .. } => {
+src/analyzer.rs:647:            Statement::Module { name, body } => {
+src/analyzer.rs:826:        | Statement::Module { body, .. }
+src/analyzer.rs:899:            | Statement::Module { body, .. }
+[0m
+[0m→ [0mRead src/interpreter.rs[90m [offset=1735, limit=70][0m
+[0m→ [0mRead src/bytecode/vm.rs[90m [offset=4985, limit=30][0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "is_module\|declared_modules\|module_exists\|has_module\|is declared\|is defined" src/interpreter.rs src/stdlib.rs src/bytecode/vm.rs | head -50
+src/interpreter.rs:375:    pub(crate) declared_modules: HashMap<String, DeclaredModule>,
+src/interpreter.rs:1503:        if let Some(declared) = self.context.declared_modules.get(module) {
+src/interpreter.rs:1721:    /// [`stdlib::is_module`] lists. The two are asked apart on purpose: the
+src/interpreter.rs:1733:        self.context.modules.contains_key(name) || self.context.declared_modules.contains_key(name)
+src/interpreter.rs:1762:        if self.context.declared_modules.contains_key(name) {
+src/interpreter.rs:1799:            .declared_modules
+src/interpreter.rs:1856:            self.context.declared_modules.remove(name);
+src/interpreter.rs:1866:            self.context.declared_modules.remove(name);
+src/interpreter.rs:1872:            .declared_modules
+src/interpreter.rs:1935:        for module in self.context.declared_modules.values() {
+src/interpreter.rs:2095:                        self.context.declared_modules.insert(name, module);
+src/interpreter.rs:2098:                        self.context.declared_modules.remove(&name);
+src/interpreter.rs:2173:            previous: self.context.declared_modules.get(name).cloned(),
+src/interpreter.rs:2901:                    if self.context.declared_modules.contains_key(&item.name) {
+src/interpreter.rs:2910:                    } else if !stdlib::is_module(&item.name) {
+src/interpreter.rs:2932:                    if let Some(declared) = self.context.declared_modules.get(&item.name) {
+src/interpreter.rs:3227:        if !from_module && stdlib::is_module_only_builtin(name) {
+src/stdlib.rs:367:    if !is_module(module) {
+src/stdlib.rs:499:pub fn is_module(name: &str) -> bool {
+src/stdlib.rs:994:    if is_module(name) {
+src/stdlib.rs:2282:pub fn is_module_only_builtin(name: &str) -> bool {
+src/stdlib.rs:2342:    if is_module_only_builtin(qualified) {
+src/stdlib.rs:3253:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+src/stdlib.rs:3374:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+src/bytecode/vm.rs:830:    /// against, what `is_module_name` counts, and what an `import` of the name
+src/bytecode/vm.rs:833:    declared_modules: HashMap<String, DeclaredModule>,
+src/bytecode/vm.rs:1007:            declared_modules: HashMap::new(),
+src/bytecode/vm.rs:1148:            declared_modules: self.declared_modules.clone(),
+src/bytecode/vm.rs:1173:        self.declared_modules = context.declared_modules.clone();
+src/bytecode/vm.rs:1226:        for module in self.declared_modules.values() {
+src/bytecode/vm.rs:1645:                        self.declared_modules.insert(name, module);
+src/bytecode/vm.rs:1648:                        self.declared_modules.remove(&name);
+src/bytecode/vm.rs:1741:            previous: self.declared_modules.get(name).cloned(),
+src/bytecode/vm.rs:3268:            self.declared_modules.remove(name);
+src/bytecode/vm.rs:3504:        if !from_module && crate::stdlib::is_module_only_builtin(name) {
+src/bytecode/vm.rs:4619:                self.declared_modules.remove(name);
+src/bytecode/vm.rs:4843:        let path = if self.declared_modules.contains_key(&name) {
+src/bytecode/vm.rs:4854:        if path.is_none() && !stdlib::is_module(&name) && !self.declared_modules.contains_key(&name)
+src/bytecode/vm.rs:4925:        if let Some(declared) = self.declared_modules.get(&name) {
+src/bytecode/vm.rs:4977:    /// [`crate::stdlib::is_module`] lists. The two are kept apart so the stdlib's
+src/bytecode/vm.rs:4981:        self.modules.contains_key(name) || self.declared_modules.contains_key(name)
+src/bytecode/vm.rs:5001:        if self.declared_modules.contains_key(&name) {
+src/bytecode/vm.rs:5013:        self.declared_modules
+src/bytecode/vm.rs:5106:        self.declared_modules
+[0m
+[0m→ [0mRead src/interpreter.rs[90m [offset=2880, limit=70][0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "is nothing\|is not nothing\|is defined\|is not defined\|not .* then\|true\|false" SPEC.md | head -40
+313:   comparisons are all false.
+342:A literal too small to hold is **not** an error, because there is nothing
+371:if not is_empty then
+575:    if item is nothing then
+590:abandoning the rest of this one. Neither takes an operand: there is nothing for
+622:With no enclosing loop there is nothing to leave, and saying so is the point: a
+679:The same is true of `return`, and of a `give back` inside a loop, `try`, `catch`
+1077:if result is nothing then
+1089:    if file is not nothing then
+1121:rather than by the failure, so there is nothing for a `catch` written around this
+1160:if config is nothing then
+1777:Both calls block until the response arrives, so there is nothing to write in
+1828:- decimal floats with an exponent, and the booleans `true` and `false`;
+2301:no iterator value, so there is nothing for a lazy helper to hand back, and each
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "set .* to true\|set .* to false\|is not nothing\|is nothing" tests/*.rs examples 2>/dev/null | head -30
+tests/agent_permissions_test.rs:1939:/// tomorrow: there is nothing here to detect it FROM. The claim it supports
+tests/bootstrap_selfhost_test.rs:62:            "stage 2's output {} could not be read, so there is nothing to compare: {error}",
+tests/bootstrap_selfhost_test.rs:76:/// `NotFound` is the expected answer — there is nothing stale. Anything else is
+tests/bootstrap_selfhost_test.rs:265:    // A file that is nothing but a comment and a blank line: no statements,
+tests/bootstrap_selfhost_test.rs:869:    // unusual except that there is nothing of it to notice a lost patch by, so
+tests/bootstrap_selfhost_test.rs:2125:        // One loop, in a block that is nothing but that loop: the exit offset
+tests/bytecode_vm_test.rs:317:        "set n to nothing\nsay n is nothing\nsay n is 0\n".to_string(),
+tests/bytecode_vm_test.rs:482:        "set r to { a: 1 }\nsay r.missing\nsay r.missing is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:486:        "set r to {}\nsay r.anything is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:626:        "to nothing_at_all()\n    set x to 1\nend\nsay nothing_at_all() is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:703:        "say 1 is \"1\"\nsay nothing is nothing\nsay [1] is [1]\n".to_string(),
+tests/bytecode_vm_test.rs:806:        "say nothing is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:1149:        "to quiet()\n    set x to 1\nend\nsay quiet() is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:1445:        "object Rec\n    has value default nothing\nend\nsay Rec.value is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:1637:        "set r to { a: 1 }\nsay r.missing\nsay r.missing is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:1645:        "set r to { v: nothing }\nsay r.v is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:1657:        "set r to {}\nsay type_of(r)\nsay r.anything is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:3671:    // nothing and there is nothing of its own on the stack for the call to take.
+tests/catch_binding_test.rs:525:        "to divide(a, b)\n    if b is equal to 0 then\n        give back 1 / 0\n    end\n    give back a / b\nend\nset failed to might fail divide(1, 0)\nset ok to might fail divide(6, 3)\nsay failed is nothing\nsay ok\n",
+tests/doc_blocks_test.rs:502:/// that is nothing but a placeholder is not a program. A placeholder line
+tests/doc_blocks_test.rs:1077:    let result = redblue::run_source("unless 1 is nothing\n    say \"one\"\nend\n");
+tests/doc_blocks_test.rs:1080:        "a bare `unless 1 is nothing` must not run; the parser requires `then`"
+tests/doc_blocks_test.rs:1103:    let value = redblue::run_source_value("unless 1 is nothing\nthen\n    say \"x\"\nend\n")
+tests/for_range_test.rs:358:        "The 'by' value of a range loop must be a number, but it is nothing",
+tests/formatter_test.rs:2625:    // they open holds nothing — a comment and nothing else is not nothing. The
+tests/interpolation_test.rs:114:    // No `}` closes it, so there is nothing for the braces to be markup around.
+tests/loop_control_test.rs:1744:/// since there is nothing for an operand to say; the loop a `skip` acts on is
+tests/loop_control_test.rs:2268:/// of a failure — the region was left by the jump, so there is nothing left for
+tests/manifest_test.rs:557:        "nothing was resolved, so there is nothing to lock"
+tests/manifest_test.rs:1558:    let after = manifest::resolve_in(&root).expect("with the lock gone there is nothing to refuse");
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "undefined\|Undefined\|not declared\|unknown variable\|is not defined" src/analyzer.rs src/interpreter.rs | head -30
+src/analyzer.rs:66:    /// bound says "unknown variable" and says nothing about why. Walking on turns
+src/analyzer.rs:221:    /// name after the scope ended as an unknown variable.
+src/analyzer.rs:260:    /// is the unknown variable the analyzer reports.
+src/analyzer.rs:363:    /// the failed import would have bound answered "unknown variable" from
+src/analyzer.rs:498:                // `repeat / set t to 1 / until t is 1` as an unknown variable,
+src/analyzer.rs:591:                // ordinary lookup, and a read before it is the unknown variable
+src/analyzer.rs:600:                // them answers "unknown variable" — a message about a variable,
+src/analyzer.rs:946:/// surfacing later as an unknown variable with nothing in it saying why. It is
+src/interpreter.rs:3564:    /// walked again. A parent that is not declared is the same error.
+src/interpreter.rs:3629:                    format!("Object '{name}' extends '{current}', which is not declared"),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "Undefined\|undefined" tests/*.rs | head -20
+tests/closure_capture_test.rs:514:fn edge_a_closure_calling_an_undefined_name_is_a_caught_error() {
+tests/comparison_lex_test.rs:556:/// comparison sees it, rather than leaving NaN ordering undefined.
+tests/comparison_words_test.rs:561:    // And `x is greater` with nothing named `greater` is the undefined-variable
+tests/keyword_reservation_test.rs:2879:    fn edge_an_undefined_nonterminal_in_a_production_is_reported() {
+tests/module_system_test.rs:149:fn edge_export_of_an_undefined_name_is_refused() {
+tests/numeric_edge_test.rs:106:    // The empty/zero edge on the left: `0 % 0` is the undefined one.
+tests/span_test.rs:255:        "an undefined name is an analyzer error, got: {}",
+tests/wasm_test.rs:216:/// module arbitrary bytes must get an error back, not undefined behaviour.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "is_alphabetic\|is_alphanumeric\|underscore\|'_'" src/lexer.rs | head -30
+429:            if c.is_alphanumeric() || c == '_' {
+558:            if c.is_alphabetic() || c == '_' {
+574:                && lexer.peek() == Some('_')
+578:                    .is_some_and(|next| next.is_alphanumeric() || *next == '_')
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "assert_eq!\|starts_with\|contains(\"module\|bundle_source\|read_to_string(bundled\|read_to_string(&bundled" tests/bundle_test.rs | head -60
+79:    assert_eq!(
+122:    assert_eq!(
+239:    assert_eq!(
+300:    assert_eq!(stdout_of(&ran), "Hi Redblue\n");
+338:    assert_eq!(
+381:    assert_eq!(
+419:    assert_eq!(
+453:    assert_eq!(stdout_of(&ran), "ok\n", "an empty module publishes nothing");
+530:    assert_eq!(
+682:    assert_eq!(
+718:    assert_eq!(
+762:    assert_eq!(
+806:    assert_eq!(
+850:    assert_eq!(
+894:    assert_eq!(
+[0m
+[0m→ [0mRead tests/bundle_test.rs[90m [offset=1, limit=540][0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "global\b\|Global\b" SPEC.md src/parser.rs src/lexer.rs | head -40
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "is_module\|module_exists\|declared\b\|reflection\|reflect\|exists(" SPEC.md docs/GRAMMAR.md src/stdlib.rs | head -40
+SPEC.md:640:  declared inside a function body inherits this: its body is written inside a
+SPEC.md:643:  once, when the type is declared, so a `break` in one is a `break` in no loop. The
+SPEC.md:835:| The parent must be declared before the child | The chain is walked once, at declaration. An undeclared parent is an error, not an empty base. |
+SPEC.md:836:| The chain is acyclic by construction | `object A extends A` is a one-object cycle and is reported as one; a two-object cycle cannot be written, because `A` is already declared when `B` is and re-declaring a name is refused. |
+SPEC.md:838:| A write is a write to that prototype | `set Person.name to "Ada"` changes the record `Person` names. A child declared afterwards still starts from the *declared* defaults, not from those writes. |
+SPEC.md:846:A call is a method call when the receiver names a declared object, and a module
+SPEC.md:918:- A function body declared above the declaration reads the name, because a body
+SPEC.md:923:  (`Constant 'TAU' is already declared`) and leaves the first value in place.
+SPEC.md:1608:if files.exists("config.rb") then
+SPEC.md:1741:`"object"`). A declared `object … end` binds a record, so `is_record(Person)` is
+SPEC.md:2415:refuses only a package that declared a range and is outside it. `rb new` writes
+SPEC.md:2423:package's version, the range it declared, and the language version running it.
+SPEC.md:2519:rendered through the real colour painter, so it reflects the palette rather than
+docs/GRAMMAR.md:245:A `constant` binds a name of the whole program, so it may be declared once
+docs/GRAMMAR.md:247:(`Constant 'NAME' is already declared`) — and no `set` may rebind it
+docs/GRAMMAR.md:251:a function body declared above the declaration reads it, because a body runs
+src/stdlib.rs:301:/// It says nothing about a module a *program* declared or imported: those are
+src/stdlib.rs:342:/// 2. **Does the program's own module win?** A module it declared with
+src/stdlib.rs:367:    if !is_module(module) {
+src/stdlib.rs:499:pub fn is_module(name: &str) -> bool {
+src/stdlib.rs:994:    if is_module(name) {
+src/stdlib.rs:2280:/// bare spelling unless the program has declared that name itself, so this
+src/stdlib.rs:2282:pub fn is_module_only_builtin(name: &str) -> bool {
+src/stdlib.rs:2342:    if is_module_only_builtin(qualified) {
+src/stdlib.rs:2865:    ("files_exists", "files_exists(text) -> yes/no"),
+src/stdlib.rs:3253:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+src/stdlib.rs:3374:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "\"push\"\|push(\|append(\|add to\|contains(" src/stdlib.rs SPEC.md | head -40
+src/stdlib.rs:307:        .any(|(listed, members)| *listed == module && members.contains(&member))
+src/stdlib.rs:477:    BUILTIN_NAMES.contains(&qualified.as_str()) || module_member_name(&qualified).is_some()
+src/stdlib.rs:500:    MODULES.contains(&name)
+src/stdlib.rs:518:        .filter(|name| !ALIAS_MODULES.contains(name))
+src/stdlib.rs:599:    globals.insert("push".to_string(), Value::Builtin("push".to_string()));
+src/stdlib.rs:935:    GLOBAL_CONSTANTS.contains(&name)
+src/stdlib.rs:1134:        // `contains(text, needle)` is the text search; `contains(list, value)` is
+src/stdlib.rs:1140:                Some(Value::YesNo(text.contains(needle.as_str())))
+src/stdlib.rs:1142:            (Value::List(items), value) => Some(Value::YesNo(items.contains(value))),
+src/stdlib.rs:1184:        // `xs`; `append("xs", value)` grows it. A valid item can itself be
+src/stdlib.rs:1571:            lines.push(String::new());
+src/stdlib.rs:1581:                    lines.push(std::mem::take(&mut current));
+src/stdlib.rs:1586:                    lines.push(piece.iter().collect());
+src/stdlib.rs:1595:                current.push(' ');
+src/stdlib.rs:1599:                lines.push(std::mem::take(&mut current));
+src/stdlib.rs:1605:            lines.push(current);
+src/stdlib.rs:1708:            steps.push(DiffStep::Equal(i));
+src/stdlib.rs:1712:            steps.push(DiffStep::Delete(i));
+src/stdlib.rs:1715:            steps.push(DiffStep::Insert(j));
+src/stdlib.rs:1720:        steps.push(DiffStep::Delete(i));
+src/stdlib.rs:1724:        steps.push(DiffStep::Insert(j));
+src/stdlib.rs:1736:        old_before.push(old_seen);
+src/stdlib.rs:1737:        new_before.push(new_seen);
+src/stdlib.rs:1747:    old_before.push(old_seen);
+src/stdlib.rs:1748:    new_before.push(new_seen);
+src/stdlib.rs:1805:            text.push(prefix);
+src/stdlib.rs:1807:            text.push('\n');
+src/stdlib.rs:1959:        result.push(character);
+src/stdlib.rs:1963:        result.push(character);
+src/stdlib.rs:2264:    BUILTIN_NAMES.contains(&name)
+src/stdlib.rs:2320:/// `files.append(path, "a")` was refused as arguments it cannot use. A name
+src/stdlib.rs:2346:    if BUILTIN_NAMES.contains(&qualified) {
+src/stdlib.rs:2354:    if module_has_member(module, member) && BUILTIN_NAMES.contains(&member) {
+src/stdlib.rs:2425:    "push",
+src/stdlib.rs:2644:        "contains(text, text) -> yes/no, searching for the text\n\
+src/stdlib.rs:2645:         contains(list, any) -> yes/no, testing membership",
+src/stdlib.rs:2698:        "push",
+src/stdlib.rs:2699:        "push(list, value) -> the list with the value at its end",
+src/stdlib.rs:2703:        "append(\"name\", value) -> nothing; the list bound to name gains value at its end",
+src/stdlib.rs:2863:        "files_append(text, text) -> nothing; adds to a file",
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn set_var\|fn assign\|Statement::Set\|fn execute_set\|set_binding\|fn bind" src/interpreter.rs | head -40
+804:            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+807:            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+838:    fn bind(&mut self, name: &str, value: Value, is_constant: bool) -> Result<()> {
+846:    fn bind_checked(&mut self, name: &str, value: Value) {
+2205:    fn bind_constant(&mut self, name: &str, value: Value) -> Result<()> {
+2275:    fn bind_module_name(&mut self, name: &str, value: Value) -> Result<()> {
+2284:    fn bind_module_name_checked(&mut self, name: &str, value: Value) {
+2288:    fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
+2510:            Statement::Set { name, value } => {
+2515:            Statement::SetMultiple { names, values } => {
+2554:            Statement::SetProperty {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '2288,2400p' src/interpreter.rs
+fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
+        for scope in self.locals.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), value);
+                return Ok(());
+            }
+        }
+        if self.module_depth > 0 {
+            // A `set` in a module body is the module's own name, not a global
+            // of the program that declared it — the boundary `module ... end`
+            // exists to draw. A name already held by an enclosing scope is
+            // still that scope's, which the loop above has already answered.
+            if let Some(scope) = self.locals.last_mut() {
+                scope.insert(name.to_string(), value);
+            }
+            return Ok(());
+        }
+        self.refuse_constant_rebind(name)?;
+        // A write that reaches a global from inside a call belongs to the frame
+        // that made it as far as `.locals` is concerned — see
+        // [`DebugEvent::frame_writes`]. At the top level there is no frame to
+        // own it and nothing is recorded, which is why this is a `last` and not
+        // an unconditional insert.
+        if let Some(writes) = self.frame_writes.last_mut() {
+            writes.insert(name.to_string());
+        }
+        self.set_global(name.to_string(), value);
+        Ok(())
+    }
+
+    fn declare(&mut self, name: &str) {
+        if let Some(scope) = self.locals.last_mut() {
+            scope.insert(name.to_string(), Value::Nothing);
+        }
+    }
+
+    fn execute_statement(&mut self, stmt: &Stmt) -> Result<Value> {
+        let previous_span = std::mem::replace(&mut self.current_span, stmt.span);
+        self.statement_depth += 1;
+        self.record_line(stmt.span.line);
+        self.debug_before(stmt.span.line);
+        // Opened before the step charge and before the body, closed on every
+        // path out, so a statement that fails still has its cost recorded.
+        let profile = self.profile_enter(stmt.span.line);
+        let result = self
+            .charge_step()
+            .and_then(|()| self.execute_statement_body(&stmt.statement));
+        self.profile_exit(profile);
+        // Restored on the failing path as well as the succeeding one: a
+        // statement that raised an error still finished, and leaving the counter
+        // raised would make every later statement look nested inside it.
+        self.statement_depth -= 1;
+        self.current_span = previous_span;
+        result
+    }
+
+    /// Starts collecting per-source-line self time for the next run.
+    ///
+    /// Only the tree-walker is timed: it is the engine a REPL session runs, and
+    /// `.profile` is a question about the session the user is sitting in. A
+    /// block that binds or reads something changes the session exactly as it
+    /// would without the instrument; the timer only reads the clock.
+    pub fn start_line_profile(&mut self) {
+        self.line_timer = Some(LineTimer::default());
+    }
+
+    /// Stops collecting and answers what was collected, by source line.
+    pub fn take_line_profile(&mut self) -> Option<Vec<(usize, u128)>> {
+        self.line_timer.take().map(|timer| timer.totals)
+    }
+
+    /// Starts collecting statement and branch coverage for the next run.
+    pub fn start_coverage(&mut self) {
+        self.coverage = Some(Coverage::default());
+    }
+
+    /// Stops collecting and answers what was collected.
+    pub fn take_coverage(&mut self) -> Option<Coverage> {
+        self.coverage.take()
+    }
+
+    /// Records that `line` executed, if coverage is being collected.
+    fn record_line(&mut self, line: usize) {
+        if let Some(coverage) = self.coverage.as_mut() {
+            coverage.record_line(line);
+        }
+    }
+
+    /// Records that `arm` of the branch at `line`/`column` executed, if coverage
+    /// is being collected.
+    fn record_branch(&mut self, line: usize, column: usize, arm: usize) {
+        if let Some(coverage) = self.coverage.as_mut() {
+            coverage.record_branch(line, column, arm);
+        }
+    }
+
+    /// Opens a timing frame for `line`, if this statement belongs to the
+    /// program being profiled.
+    ///
+    /// Statements inside a user function call are not timed: their source lines
+    /// belong to the function's declaration, not to the block the user typed, so
+    /// their time stays in the call-site line rather than being attributed to a
+    /// line the block never showed. That is every statement at `call_depth > 0`,
+    /// not only the body's direct statements: a `catch` or `finally` body that
+    /// runs inside the call has declaration lines too, even when it is unwinding
+    /// a loop, because saving and restoring `loop_depth` around the call does not
+    /// change which frame the code belongs to. A `finally` that unwinds a loop at
+    /// the top level is still at depth zero and is timed like any other statement.
+    fn profile_enter(&mut self, line: usize) -> bool {
+        if self.call_depth != 0 {
+            return false;
+        }
+        let Some(timer) = self.line_timer.as_mut() else {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "locals:\|locals =\|self.locals" src/interpreter.rs | head -40
+441:    locals: Vec<CapturedScope>,
+883:            locals: vec![CapturedScope::new()],
+950:        forked.locals = self.locals.clone();
+989:        self.locals = scopes.to_vec();
+1040:        (&self.locals, &self.globals)
+1247:        let scope_base = self.locals.len();
+1261:        self.locals.truncate(scope_base);
+1403:        for scope in &self.locals {
+1744:        self.locals[index].get(name).cloned()
+1930:        for scope in &self.locals {
+1955:        self.locals.push(CapturedScope::new());
+1959:        self.locals.pop();
+1971:        let captured: Captured = self.locals.clone();
+2010:        for scope in self.locals.iter_mut().rev() {
+2022:        for scope in self.locals.iter().rev() {
+2289:        for scope in self.locals.iter_mut().rev() {
+2300:            if let Some(scope) = self.locals.last_mut() {
+2319:        if let Some(scope) = self.locals.last_mut() {
+2466:            scopes: &self.locals,
+2989:        let scope_base = self.locals.len();
+2999:        self.locals.truncate(scope_base);
+3697:        let caller_depth = self.locals.len();
+3699:            self.locals.push(scope.clone());
+3705:        self.frame_scope_base = self.locals.len();
+3743:            self.locals.truncate(caller_depth);
+3763:        self.locals.truncate(caller_depth);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '840,900p' src/interpreter.rs && sed -n '1995,2035p' src/interpreter.rs && grep -n "fn set_global\|fn get_var" src/interpreter.rs
+self.vm.bind_constant(name, value)
+        } else {
+            self.vm.bind_module_name(name, value)
+        }
+    }
+
+    fn bind_checked(&mut self, name: &str, value: Value) {
+        self.vm.bind_module_name_checked(name, value);
+    }
+}
+
+impl Vm {
+    /// A VM for a session rooted at the working directory: a REPL line or an
+    /// editor buffer.
+    ///
+    /// Its imports still resolve from `.`, but the `redblue.manifest` there may
+    /// belong to an unrelated project, so its language range is not inherited by
+    /// the line. A program found in a directory uses [`Vm::new_in`].
+    pub fn new() -> Self {
+        Self::new_session_in(std::path::Path::new("."))
+    }
+
+    /// A session VM that resolves its imports against `root` without inheriting
+    /// that directory's program language range.
+    pub(crate) fn new_session_in(root: &std::path::Path) -> Self {
+        let mut vm = Self::new_in(root);
+        vm.pins = crate::manifest::Pins::for_session(root);
+        vm
+    }
+
+    /// A VM that resolves its imports against `root`.
+    ///
+    /// The manifest in `root` is the one that decides which version of a module
+    /// an `import` binds, and it is the manifest
+    /// [`crate::analyzer::analyze_in`] reads when it was asked about the same
+    /// program. A VM that resolved against `.` instead would load a different
+    /// file than the analyzer checked, for every program not run from its own
+    /// directory.
+    pub fn new_in(root: &std::path::Path) -> Self {
+        let globals = stdlib::builtins();
+        Self {
+            globals,
+            constants: HashSet::new(),
+            locals: vec![CapturedScope::new()],
+            output: Vec::new(),
+            output_bytes: 0,
+            output_full: false,
+            break_statements: 0,
+            skip_statements: 0,
+            context: CallContext::default(),
+            root: root.to_path_buf(),
+            pins: crate::manifest::Pins::for_running(root),
+            importing: Vec::new(),
+            import_undo_log: Vec::new(),
+            import_marks: Vec::new(),
+            module_depth: 0,
+            builtin_names: stdlib::builtins().keys().cloned().collect(),
+            asking_a_question: false,
+            expectation_failure: None,
+            assertions_failed: 0,
+            current_span: Span::unknown(),
+                self.globals.remove(name);
+            }
+        }
+    }
+
+    /// The binding a read of `name` resolves to, mutably.
+    ///
+    /// This is the one door a value is changed *through* rather than copied
+    /// into, and `append` is the only caller: handing back a `&mut` is what
+    /// lets it grow a list in place, because a `Value` read out of a scope has
+    /// one more handle on the storage than the scope itself and `make_mut`
+    /// would copy for it. The name resolves exactly as [`Vm::get_var`] does,
+    /// and nothing is ever created here — a name that is not bound stays not
+    /// bound, because growing a name into existence would be a `set`.
+    fn get_var_mut(&mut self, name: &str) -> Option<&mut Value> {
+        for scope in self.locals.iter_mut().rev() {
+            if scope.contains_key(name) {
+                return scope.get_mut(name);
+            }
+        }
+        self.globals.get_mut(name)
+    }
+
+    /// [`Vm::get_var`] without the copy, for a caller that is only going to look
+    /// at what is bound — `:vars` and `:inspect` both are.
+    fn get_var_ref(&self, name: &str) -> Option<&Value> {
+        // Check local scopes first
+        for scope in self.locals.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
+            }
+        }
+        // Check globals
+        self.globals.get(name)
+    }
+
+    // -- rolling an import back ------------------------------------------------
+
+    /// Starts recording writes for an import.
+    fn begin_import(&mut self) {
+        self.import_marks.push(self.import_undo_log.len());
+1980:    fn get_var(&self, name: &str) -> Option<Value> {
+1989:    pub(crate) fn set_global_binding(&mut self, name: &str, value: Option<Value>) {
+2009:    fn get_var_mut(&mut self, name: &str) -> Option<&mut Value> {
+2020:    fn get_var_ref(&self, name: &str) -> Option<&Value> {
+2137:    fn set_global(&mut self, name: String, value: Value) {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls target/debug/rb 2>/dev/null && cat > /tmp/guard_test.rb <<'EOF'
+set __rb_bundle_modules to []
+if not contains(__rb_bundle_modules, "A") then
+    append("__rb_bundle_modules", "A")
+    module A
+        to foo()
+            give back 1
+        end
+        export all
+    end
+end
+if not contains(__rb_bundle_modules, "A") then
+    append("__rb_bundle_modules", "A")
+    module A
+        to foo()
+            give back 2
+        end
+        export all
+    end
+end
+say A.foo()
+say __rb_bundle_modules
+EOF
+target/debug/rb run /tmp/guard_test.rb
+target/debug/rb
+Error: AnalyzerError: Unknown variable 'A'
+  --> /tmp/guard_test.rb:20:5
+20 | say A.foo()
+   |     ^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat phases/phase-148/REPORT.md && ls phases/phase-148
+# Phase 148 — Zero-Dependency Single-File Project Bundler (`rb bundle`)
+
+## Reproduction (before the change)
+
+```
+$ ./target/debug/rb bundle examples/hello.rb -o bundle.rb
+Redblue v0.8.0 - A programming language as readable as plain English
+... usage text ...
+$ echo $?
+1
+```
+
+`bundle` was not a command. The name fell through to the CLI usage arm, so a
+multi-file project could not be shipped as one runnable file: `rb bundle` did
+not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/bundle.rs | +580 | New bundler: recursively resolves local `import`s against the entry's directory, rejects missing modules and cycles with named dependency errors, widens module exports to match loading a module file, inserts each module at the first import that reaches it (so an entry's own `module` declarations keep their position), walks every file's statements and block bodies in source order so a declaration that runs before an import is live for that import (nested declarations included), tracks declarations positionally (a declaration is live only after its statement has been passed, so a module declared after an import is an ordering error rather than a silently broken bundle), descends into `if`, `unless`, loops, functions, objects, `try` and `module` bodies when recording declarations, and emits a wrapper `.rb` or compiles it to `.rbc` |
+| src/lib.rs | +64 −2 | `rb bundle <entry> [-o <out>]` dispatch and argument parsing, usage errors for a bare or malformed `rb bundle` (including an empty `--output=`), help text |
+| src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
+| src/bytecode/vm.rs | +9 −5 | The bytecode VM resolves imports the same way as the tree-walking VM: a declared module owns its name |
+| tests/bundle_test.rs | +736 | 18 CLI/end-to-end tests: round-trip with modules removed, transitive imports, `.rbc` output, missing module, circular import, missing entry, export widening, entry-declared modules used by a module file, nested module declarations, bare/empty/mixed module files, hermetic override of a sibling file, an empty `--output=` usage error, the two declaration-ordering regressions (a module declared after the import that needs it, and a nested module reached before its outer module runs), a nested module declared before the import that needs it, and a module declared inside a conditional |
+| src/bytecode/format.rs | +7 −7 | Updated the NATIVE.md source-line citation data after the new `lib.rs` lines shifted |
+| NATIVE.md | +2 −2 | Updated the `src/lib.rs` line citations to the shifted lines |
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| bundle_runs_identically_with_sibling_modules_removed | happy path; artifact runs with the sibling `modules/` directory deleted |
+| edge_bundle_resolves_transitive_module_imports | nesting / transitive imports (`A` imports `B` imports `C`) |
+| edge_bundle_widens_exports_like_loading_a_module_file | duplicate/missing keys analogue: explicit subset export and no export; bundle publishes what `rb run` publishes |
+| edge_bundle_missing_module_names_the_dependency | missing module; asserts a failure naming the dependency |
+| edge_bundle_circular_import_fails_cleanly | resource/recursion guard; asserts a named cycle failure, no panic, no artifact |
+| edge_bundle_missing_entry_file_names_the_path | missing input; asserts a failure naming the entry path |
+| bundle_can_emit_runnable_bytecode | `.rbc` output decodes and runs with modules removed |
+| edge_bundle_entry_declared_module_is_visible_to_a_module_file | ordering: a module file imports a module the entry declares above the import |
+| edge_bundle_module_declared_inside_a_module_file_is_importable | nesting: a module declared inside an inlined module is importable by a later one |
+| edge_bundle_bare_module_file_is_wrapped | singleton/bare spelling: a file with only `to` declarations is wrapped and publishes them |
+| edge_bundle_empty_module_file_is_wrapped | empty: a module file with no declarations is wrapped and runs |
+| edge_bundle_mixed_module_file_is_refused_cleanly | malformed/mixed: a module declaration plus top-level statements is a named refusal, no panic, no artifact |
+| edge_bundle_embedded_declaration_wins_over_a_sibling_file | hermetic override: a changed sibling file does not replace the embedded module |
+| edge_bundle_empty_output_path_is_a_usage_error | missing input: `--output=` is a usage error, not an empty write path |
+| edge_bundle_entry_declaration_after_an_import_is_an_ordering_error | ordering: a module the entry declares after an import that needs it is refused at bundle time, naming the ordering problem, rather than emitted as a broken artifact |
+| edge_bundle_nested_module_is_not_live_before_its_outer_module_runs | ordering: a nested module reached by an outer module's dependency before the outer declaration runs is refused at bundle time rather than emitted first |
+| edge_bundle_nested_module_declared_before_an_import_is_live_for_its_dependency | ordering: a nested module declared earlier in the same body satisfies an import later in that body, including when the import's module depends on it |
+| edge_bundle_module_declared_inside_a_conditional_is_importable | block body: a module declared inside an `if` before an import is live for that import |
+| edge_bundle_missing_module_is_an_error | unit: `bundle_source` returns `Err` naming the module |
+| edge_bundle_circular_import_is_an_error | unit: `bundle_source` returns `Err` naming the cycle |
+| edge_bundle_module_declared_after_import_is_an_ordering_error | unit: `bundle_source` returns `Err` naming a module declaration that comes after the import needing it |
+
+## Edge-case matrix
+
+| Row | Status |
+|---|---|
+| empty | `edge_bundle_widens_exports_like_loading_a_module_file` includes a module with no declarations beyond its function; an empty entry is a valid wrapper |
+| singleton | `bundle_runs_identically_with_sibling_modules_removed` uses one module, one member |
+| boundary | N/A — bundling resolves names and files, with no numeric or index boundary |
+| out_of_bounds | N/A — no indexing surface is added |
+| type_mismatch | N/A — the bundler takes file paths, not typed values |
+| numeric_boundary | N/A — no arithmetic is added |
+| unicode | N/A — module names are identifiers; source text keeps any Unicode it holds (line endings are normalized and a trailing newline is added) |
+| nesting_recursion | `edge_bundle_resolves_transitive_module_imports` covers transitive module depth, `edge_bundle_module_declared_inside_a_module_file_is_importable` covers a nested declaration, `edge_bundle_nested_module_declared_before_an_import_is_live_for_its_dependency` covers a nested declaration in source order, `edge_bundle_nested_module_is_not_live_before_its_outer_module_runs` covers a nested declaration reached too early, `edge_bundle_module_declared_inside_a_conditional_is_importable` covers a declaration inside a block, and `edge_bundle_circular_import_fails_cleanly` covers cycles |
+| duplicate_missing_keys | `edge_bundle_widens_exports_...` covers export/member visibility; duplicate module loads are deduplicated by the visit state |
+| malformed_input | missing entry file, missing module, cycle, module-name mismatch and a mixed module file all produce named errors; malformed module source is a rendered parse error |
+| empty_output | `edge_bundle_empty_output_path_is_a_usage_error` covers an empty `--output=` value |
+| resource_limit | circular imports are refused at bundle time so no runtime load can recurse forever |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 737 passed, 0 failed |
+| cargo test --test bundle_test | 18 passed, 0 failed |
+| cargo test --test module_system_test | 41 passed, 0 failed |
+| cargo test --test constant_test | 20 passed, 0 failed |
+| cargo test --test bytecode_vm_test | 85 passed, 0 failed |
+| cargo test --test manifest_test | 99 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-148 | PREFLIGHT CLEAN (diff checks: report, fmt, examples skipped as designed; test policy pass) |
+
+The full `cargo test --all-targets` / full `verify.sh` run is left to the
+dispatcher after this phase stops, per the pipeline instructions.
+
+## Invariants touched
+
+- Import resolution: a module the program declares now owns its name, so an
+  `import` of that name uses the declaration rather than a same-named file.
+  Both VMs make the same choice. `Value`, `Error` and the `.rb`/`.rbc` formats
+  are unchanged, and a bundle is ordinary source or ordinary bytecode.
+
+## Known gaps / follow-ups
+
+- A module file whose inner `module` name differs from its import name is
+  refused with a named error rather than renamed in the emitted source.
+- A module file that mixes a `module ... end` declaration with top-level
+  statements is refused with a named error rather than rewritten.
+- Relative data-file paths in the entry program still resolve against the
+  bundle's directory, as they did against the original program's directory.
+- A module (including a nested one) used by an import before its declaration
+  has run is refused at bundle time with a named ordering error rather than
+  hoisted, because hoisting a declaration across statements that it may read
+  would change the program's meaning. A declaration that does run first is
+  modelled in source order, including one written earlier in the same module
+  body and one written inside an `if`, loop, function, object or `try` body.
+- Source is copied line by line: CRLF line endings are normalized to LF
+  (including inside string literals) and a trailing newline is added.
+REPORT.md
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff -- tests/bundle_test.rs | head -80 && git show HEAD~0:src/bundle.rs | sed -n '1,60p'
+diff --git a/tests/bundle_test.rs b/tests/bundle_test.rs
+index c81285e..7036bb7 100644
+--- a/tests/bundle_test.rs
++++ b/tests/bundle_test.rs
+@@ -551,3 +551,387 @@ fn edge_bundle_empty_output_path_is_a_usage_error() {
+         "the failure must say an output file is needed, got: {message}"
+     );
+ }
++
++#[test]
++fn edge_bundle_entry_declaration_after_an_import_is_an_ordering_error() {
++    let dir = scratch_dir("entry-declared-after");
++    write_module(
++        &dir,
++        "User",
++        "module User\n    import Greeter\n    to fetch()\n        give back Greeter.value()\n    end\n    export all\nend\n",
++    );
++    let entry = dir.join("main.rb");
++    fs::write(
++        &entry,
++        "import User\nsay User.fetch()\nmodule Greeter\n    to value()\n        give back 5\n    end\n    export all\nend\n",
++    )
++    .expect("entry writable");
++    let bundled = dir.join("bundle.rb");
++
++    let built = run(&[
++        "bundle",
++        entry.to_str().unwrap(),
++        "-o",
++        bundled.to_str().unwrap(),
++    ]);
++    assert!(
++        !built.status.success(),
++        "a module declared after the import that needs it must not be bundled as if it were already live"
++    );
++    let message = stderr_of(&built);
++    assert!(
++        message.contains("Greeter"),
++        "the failure must name the module declared too late, got: {message}"
++    );
++    assert!(
++        message.contains("declared after the import"),
++        "the failure must name the ordering problem, got: {message}"
++    );
++    assert!(
++        !message.contains("panicked"),
++        "an ordering problem must never panic: {message}"
++    );
++    assert!(
++        !bundled.exists(),
++        "a failed bundle must not leave an artifact behind"
++    );
++}
++
++#[test]
++fn edge_bundle_nested_module_is_not_live_before_its_outer_module_runs() {
++    let dir = scratch_dir("nested-declared-after");
++    write_module(
++        &dir,
++        "Outer",
++        "module Outer\n    import Helper\n    module Inner\n        to value()\n            give back 9\n        end\n        export all\n    end\n    export all\nend\n",
++    );
++    write_module(
++        &dir,
++        "Helper",
++        "module Helper\n    import Inner\n    to doubled()\n        give back Inner.value() * 2\n    end\n    export all\nend\n",
++    );
++    let entry = dir.join("main.rb");
++    fs::write(&entry, "import Outer\nsay Outer.doubled()\n").expect("entry writable");
++    let bundled = dir.join("bundle.rb");
++
++    let built = run(&[
++        "bundle",
++        entry.to_str().unwrap(),
++        "-o",
++        bundled.to_str().unwrap(),
++    ]);
++    assert!(
++        !built.status.success(),
++        "a nested module must not be treated as live before its outer module has run"
+//! `rb bundle`: fold a program and the modules it imports into one artifact.
+//!
+//! A Redblue program is one file, but `import Name` reaches another file under
+//! `modules/`. Shipping the program alone therefore ships a program that does
+//! not run. Bundling resolves every local import once, at bundle time, and
+//! writes the module declarations into the entry program ahead of the import
+//! that reaches them, so the result carries its dependencies instead of looking
+//! for them on disk.
+//!
+//! The artifact is either a wrapper `.rb` script or, when the output ends in
+//! `.rbc`, the bytecode of that same wrapper. Both are hermetic: a bundled
+//! module is emitted as a declaration, and a declaration owns its name, so an
+//! `import` uses the embedded module even when a same-named file still sits in
+//! a sibling `modules/` directory. A bundle therefore runs the code that was
+//! bundled rather than whichever file happens to be beside it.
+//!
+//! Modules are inserted at the first import that reaches them, not all at the
+//! top, so an entry's own `module` declarations keep the position they had.
+//! That is what lets a module file import a module the entry declares above the
+//! import: the declaration has already run when the inlined file executes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::manifest::Pins;
+use crate::parser::{Program, Statement};
+use crate::vfs;
+
+/// One module folded into the bundle, with the source and parsed program it
+/// was read from.
+struct Inlined {
+    name: String,
+    source: String,
+    program: Program,
+}
+
+/// How far a module has been walked in the dependency graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Visit {
+    Visiting,
+    Done,
+}
+
+/// `rb bundle <entry> [-o <out>]` — the command.
+pub fn bundle_command(entry: &str, out: Option<&str>) -> Result<(), String> {
+    let source = bundle_source(Path::new(entry))?;
+    let target = out
+        .map(str::to_string)
+        .unwrap_or_else(|| default_bundle_path(entry));
+
+    if target.ends_with(".rbc") {
+        let chunk = crate::bytecode::compile_source(&source)
+            .map_err(|error| error.render(&source, Some(entry)))?;
+        fs::write(&target, chunk.encode())
+            .map_err(|error| format!("Error: cannot write {target}: {error}"))?;
+    } else {
+        fs::write(&target, &source)
+            .map_err(|error| format!("Error: cannot write {target}: {error}"))?;
+    }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n '"[a-z_]*"' src/stdlib.rs | sed -n '1,140p'
+21:    "bytes",
+22:    "collections",
+23:    "console",
+24:    "csv",
+25:    "decimal",
+26:    "files",
+27:    "hash",
+28:    "hex",
+29:    "json",
+30:    "list",
+31:    "logging",
+32:    "math",
+33:    "matrix",
+34:    "network",
+35:    "path",
+36:    "regex",
+37:    "sys",
+38:    "tar",
+39:    "text",
+40:    "time",
+41:    "toml",
+42:    "uuid",
+43:    "zip",
+53:pub const ALIAS_MODULES: &[&str] = &["math", "text"];
+86:    ("base64", &["encode", "decode"]),
+87:    ("bytes", &["from_text", "text", "write"]),
+89:        "collections",
+91:            "counter",
+92:            "count",
+93:            "most_common",
+94:            "defaultdict",
+95:            "get",
+96:            "put",
+97:            "deque",
+98:            "push_left",
+99:            "push_right",
+100:            "pop_left",
+101:            "pop_right",
+102:            "namedtuple",
+103:            "field",
+106:    ("console", &["log", "error", "clear"]),
+108:        "logging",
+110:            "debug",
+111:            "info",
+112:            "warn",
+113:            "error",
+114:            "set_level",
+115:            "level",
+116:            "set_timestamps",
+117:            "set_destination",
+118:            "reset",
+121:    ("csv", &["parse", "stringify"]),
+123:        "files",
+125:            "read", "write", "append", "exists", "lines", "delete", "copy", "rename",
+128:    ("hash", &["sha256", "sha512"]),
+129:    ("hex", &["encode", "decode"]),
+131:        "json",
+132:        &["parse", "stringify", "parse_lines", "stringify_lines"],
+149:        "list",
+151:            "map",
+152:            "length",
+153:            "filter",
+154:            "reduce",
+155:            "sort",
+156:            "reverse",
+157:            "zip",
+158:            "enumerate",
+162:        "math",
+164:            "abs",
+165:            "floor",
+166:            "ceil",
+167:            "round",
+168:            "sqrt",
+169:            "pow",
+170:            "sin",
+171:            "cos",
+172:            "tan",
+173:            "log",
+174:            "exp",
+175:            "mean",
+176:            "median",
+177:            "mode",
+178:            "variance",
+179:            "standard_deviation",
+180:            "percentile",
+181:            "correlation",
+185:        "decimal",
+186:        &["from_text", "from_number", "to_text", "to_number", "sum"],
+189:        "matrix",
+191:            "zeros",
+192:            "ones",
+193:            "identity",
+194:            "from_lists",
+195:            "to_lists",
+196:            "shape",
+197:            "add",
+198:            "subtract",
+199:            "multiply",
+200:            "divide",
+201:            "scale",
+202:            "matmul",
+203:            "transpose",
+204:            "sum",
+205:            "mean",
+206:            "min",
+207:            "max",
+208:            "at",
+209:            "row",
+210:            "column",
+213:    ("network", &["get", "post"]),
+215:        "path",
+217:            "join",
+218:            "parent",
+219:            "filename",
+220:            "stem",
+221:            "extension",
+222:            "is_absolute",
+223:            "resolve",
+224:            "normalize",
+225:            "list",
+229:        "regex",
+230:        &["match", "is_match", "capture", "replace", "split"],
+232:    ("sys", &["argv", "parse"]),
+234:        "text",
+236:            "uppercase",
+237:            "lowercase",
+238:            "trim",
+239:            "split",
+240:            "join",
+241:            "contains",
+242:            "starts_with",
+243:            "ends_with",
+244:            "replace",
+245:            "wrap",
+246:            "diff",
+247:            "dedent",
+248:            "template",
+249:            "pad",
+250:            "align",
+251:            "slice",
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/guard_test2.rb <<'EOF'
+set __rb_bundle_flags to []
+if not contains(__rb_bundle_flags, "A") then
+    append("__rb_bundle_flags", "A")
+    module A
+        to foo()
+            give back 1
+        end
+        export all
+    end
+end
+import A
+if not contains(__rb_bundle_flags, "A") then
+    append("__rb_bundle_flags", "A")
+    module A
+        to foo()
+            give back 2
+        end
+        export all
+    end
+end
+import A
+say A.foo()
+say __rb_bundle_flags
+EOF
+target/debug/rb run /tmp/guard_test2.rb
+1
+[A]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/guard_test3.rb <<'EOF'
+set __rb_flags to []
+if not contains(__rb_flags, "A") then
+append("__rb_flags", "A")
+module A
+to foo()
+give back 1
+end
+export all
+end
+end
+import A
+say A.foo()
+EOF
+target/debug/rb run /tmp/guard_test3.rb
+1
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "contains\|is in\| in list\|member" SPEC.md | head -30
+411:if "hello" is in words then
+442:`is in` tests **list membership**: the right side must be a `list`, and the
+444:is no substring form — `x is in "abc"` is a runtime error
+446:write `if not (x is in haystack)`.
+605:leaves that loop. A module body is in it for the same reason an `object` body is:
+638:  it, so a `break` there is in no loop even when the call was made from one. The
+641:  function body, so it is in no loop either.
+1272:`<module>_<member>` in the registry, and those two are not. `console.log` is the
+1356:set holds to text.contains("abc", "b")  // yes
+1387:error. Both dotted spellings are module members, so both are written
+1443:They are spelled as module members only — `text.slice("abc", 1, 2)` and so on —
+1446:These ten are spelled as module members only — `text.wrap`, `text.diff` and the rest — so a
+1512:`PI` and `E` are globals, not module members: a module has functions, so
+1522:set one to random_choice(xs)    // one member of a list
+1523:set mixed to random_shuffle(xs) // the same members, in a seeded order
+1535:member. A range may be written with two arguments, with one — which is the high
+1542:refuses an empty list, since it has no member to choose.
+1552:The module spells its members `decimal.from_text(text)`,
+1676:`map`, `filter` and `reduce` are higher-order builtins, and each is a member
+1693:same call as `map(xs, f)`. The other higher-order members keep their `list`
+1800:`csv.stringify` writes a row of text cells and quotes a cell when it contains a
+2398:`language <low> to <high>` is inclusive at both ends: a package declaring
+2408:zero; that older spelling is intentionally invalidated. A directory under
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/guard_test4.rb <<'EOF'
+set __rb_flags to {}
+if __rb_flags.A is nothing then
+    set __rb_flags.A to true
+    module A
+        to foo()
+            give back 1
+        end
+        export all
+    end
+end
+import A
+if __rb_flags.A is nothing then
+    set __rb_flags.A to true
+    module A
+        to foo()
+            give back 2
+        end
+        export all
+    end
+end
+import A
+say A.foo()
+EOF
+target/debug/rb run /tmp/guard_test4.rb
+Error: AnalyzerError: Unknown variable 'true'
+Unknown variable 'true'
+  --> /tmp/guard_test4.rb:3:25
+3 |     set __rb_flags.A to true
+  |                         ^^^^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/guard_test5.rb <<'EOF'
+set __rb_flags to {}
+module Outer
+    if __rb_flags.A is nothing then
+        set __rb_flags.A to true
+        module A
+            to foo()
+                give back 1
+            end
+            export all
+        end
+    end
+    import A
+    to use()
+        give back A.foo()
+    end
+    export all
+end
+if __rb_flags.A is nothing then
+    set __rb_flags.A to true
+    module A
+        to foo()
+            give back 2
+        end
+        export all
+    end
+end
+import A
+say Outer.use()
+say A.foo()
+say __rb_flags
+EOF
+target/debug/rb run /tmp/guard_test5.rb
+Error: AnalyzerError: Unknown variable 'true'
+Unknown variable 'true'
+  --> /tmp/guard_test5.rb:4:29
+4 |         set __rb_flags.A to true
+  |                             ^^^^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "to true\|to false\|is true\|is false\|to yes\|to no" tests/*.rs | head -20
+tests/agent_permissions_test.rs:445:        format!("`agent.{name}` is not declared: --agent {name} resolves to nothing here")
+tests/bootstrap_selfhost_test.rs:203:            "to nothing_at_all()\n    give back\nend\nsay nothing_at_all()\n",
+tests/bootstrap_selfhost_test.rs:416:        "to nothing_at_all()\n    give back nothing\nend\nsay nothing_at_all()\n",
+tests/bootstrap_selfhost_test.rs:440:        "set xs to [1, 2, 3]\nsay length of xs\nset n to nothing\nsay xs at n\n",
+tests/bootstrap_selfhost_test.rs:869:    // unusual except that there is nothing of it to notice a lost patch by, so
+tests/bootstrap_ship_test.rs:278:        "an empty program encodes to nothing, so there is no artifact to compare"
+tests/bytecode_test.rs:114:            "examples/{name} compiled to no instructions at all"
+tests/bytecode_vm_test.rs:317:        "set n to nothing\nsay n is nothing\nsay n is 0\n".to_string(),
+tests/bytecode_vm_test.rs:541:        "set caught to no\ntry\n    say 1 / 0\ncatch error\n    set caught to yes\nend\nsay 2 + 2\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:603:        "set caught to no\ntry\n    for each x in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:626:        "to nothing_at_all()\n    set x to 1\nend\nsay nothing_at_all() is nothing\n".to_string(),
+tests/bytecode_vm_test.rs:834:        "set caught to no\ntry\n    repeat 3 times\n        try\n            break\n        finally\n            set bad to 1 + \"one\"\n        end\n    end\ncatch error\n    set caught to yes\nend\nset n to 0\nrepeat 3 times\n    set n to n + 1\nend\nsay caught\nsay n\n".to_string(),
+tests/bytecode_vm_test.rs:863:        "set caught to no\ntry\n    for each i in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:867:        "set caught to no\ntry\n    for each i in \"not a list\"\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:970:        "to escape()\n    test \"a test inside a function inside a loop\"\n        break\n    end\nend\nset caught to no\nset n to 0\nrepeat 2 times\n    set n to n + 1\n    try\n        escape()\n    catch error\n        set caught to yes\n    end\nend\nsay n\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:1005:        "set log to \"\"\nset declared to no\nfor each x in [\"a\", \"b\", \"c\"]\n    if declared is no then\n        set declared to yes\n        object Once\n            has a\n            if x is \"a\" then\n                skip\n            end\n            set log to log + \"o\"\n        end\n    end\n    set log to log + x\nend\nsay log\n".to_string(),
+tests/bytecode_vm_test.rs:1066:        "set caught to no\ntry\n    for each x in nothing\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:1070:        "set caught to no\ntry\n    for each x in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
+tests/bytecode_vm_test.rs:1320:        "set flag to yes\nif flag then\n    say \"on\"\nend\n".to_string(),
+tests/bytecode_vm_test.rs:1812:        "to add(x)\n    set total to 0\n    try\n        set bad to 1 + \"one\"\n    catch error\n        set caught to yes\n    end\n    set total to total + x\n    give back total\nend\nsay add(7)\n".to_string(),
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -i 's/to true/to yes/g' /tmp/guard_test4.rb /tmp/guard_test5.rb && target/debug/rb run /tmp/guard_test4.rb && echo '---' && target/debug/rb run /tmp/guard_test5.rb
+1
+---
+Error: RuntimeError: Module 'A' is already declared
+  --> /tmp/guard_test5.rb:20:5
+20 |     module A
+   |     ^
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/guard_test6.rb <<'EOF'
+set __rb_flags to []
+module Outer
+    if not ("A" is in __rb_flags) then
+        append("__rb_flags", "A")
+        module A
+            to foo()
+                give back 1
+            end
+            export all
+        end
+    end
+    import A
+    to use()
+        give back A.foo()
+    end
+    export all
+end
+if not ("A" is in __rb_flags) then
+    append("__rb_flags", "A")
+    module A
+        to foo()
+            give back 2
+        end
+        export all
+    end
+end
+import A
+say Outer.use()
+say A.foo()
+say __rb_flags
+EOF
+target/debug/rb run /tmp/guard_test6.rb
+1
+1
+[A]
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn load_module\|fn module_body\|fn record_declared_module" src/interpreter.rs && sed -n '2040,2140p' src/interpreter.rs
+1643:    fn load_module(&mut self, path: &str, name: &str) -> Result<()> {
+2167:    fn record_declared_module(&mut self, name: &str) {
+    /// The entries of an inner import stay in the log while an outer one is
+    /// still running: if the outer import later fails, its rollback has to undo
+    /// the inner import too. Once no import is running the log is emptied.
+    fn commit_import(&mut self) {
+        let Some(mark) = self.import_marks.pop() else {
+            return;
+        };
+        if self.import_marks.is_empty() {
+            self.import_undo_log.truncate(mark);
+        }
+    }
+
+    /// Puts back every table an import wrote, newest write first.
+    fn rollback_import(&mut self) {
+        let Some(mark) = self.import_marks.pop() else {
+            return;
+        };
+        while self.import_undo_log.len() > mark {
+            let Some(undo) = self.import_undo_log.pop() else {
+                break;
+            };
+            match undo {
+                ImportUndo::Global { name, previous } => match previous {
+                    Some(value) => {
+                        self.globals.insert(name, value);
+                    }
+                    None => {
+                        self.globals.remove(&name);
+                    }
+                },
+                ImportUndo::Constant { name, was_bound } => {
+                    if was_bound {
+                        self.constants.insert(name);
+                    } else {
+                        self.constants.remove(&name);
+                    }
+                }
+                ImportUndo::Module { name, previous } => match previous {
+                    Some(program) => {
+                        self.context.modules.insert(name, program);
+                    }
+                    None => {
+                        self.context.modules.remove(&name);
+                    }
+                },
+                ImportUndo::ModuleAlias { name, previous } => match previous {
+                    Some(alias) => {
+                        self.context.module_aliases.insert(name, alias);
+                    }
+                    None => {
+                        self.context.module_aliases.remove(&name);
+                    }
+                },
+                ImportUndo::DeclaredModule { name, previous } => match previous {
+                    Some(module) => {
+                        self.context.declared_modules.insert(name, module);
+                    }
+                    None => {
+                        self.context.declared_modules.remove(&name);
+                    }
+                },
+                ImportUndo::QualifiedMember {
+                    name,
+                    was_published,
+                } => {
+                    if was_published {
+                        self.context.qualified_members.insert(name);
+                    } else {
+                        self.context.qualified_members.remove(&name);
+                    }
+                }
+                ImportUndo::Object { name, previous } => match previous {
+                    Some(object) => {
+                        self.context.objects.insert(name, object);
+                    }
+                    None => {
+                        self.context.objects.remove(&name);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Records the value `name` had before a write lands on it.
+    ///
+    /// A no-op outside an import, so an ordinary `set` pays one empty check and
+    /// no allocation.
+    fn record_global(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::Global {
+            name: name.to_string(),
+            previous: self.globals.get(name).cloned(),
+        });
+    }
+
+    fn set_global(&mut self, name: String, value: Value) {
+        self.record_global(&name);
+        self.globals.insert(name, value);
+    }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1600,1705p' src/interpreter.rs
+///
+    /// What a REPL's `:inspect` and `:vars` read, and neither of them could
+    /// answer from its own bookkeeping: a `set`, a `to` and an `import` all bind
+    /// here, not in the REPL's own map, so `:inspect <session-name>` reported
+    /// "not found" for every name a session had actually bound.
+    pub fn user_value(&self, name: &str) -> Option<&Value> {
+        self.get_var_ref(name)
+    }
+
+    /// The names in [`Vm::user_names`] that hold a callable the program
+    /// declared, sorted.
+    ///
+    /// `:funcs` is a listing, so it reads this rather than printing a sentence
+    /// about where functions are stored: "User-defined functions are stored in
+    /// the VM" told the user nothing they could not already see from the same
+    /// line, and named none of the functions they had just written. A builtin is
+    /// a [`Value::Builtin`] and is already excluded from [`Vm::user_names`], so
+    /// what is left is what a `to` declared.
+    ///
+    /// A module's functions are not listed. They are reached as
+    /// `MathUtils.circle_area(..)`, and [`Vm::user_names`] deliberately holds the
+    /// published `MathUtils_circle_area` back rather than showing a name the user
+    /// cannot type; the module's own name is one of the session's names, so it is
+    /// still offered and inspectable.
+    pub fn user_functions(&self) -> Vec<String> {
+        self.user_names()
+            .into_iter()
+            .filter(|name| matches!(self.user_value(name), Some(Value::Function(_))))
+            .collect()
+    }
+
+    /// Runs a module's declarations into this VM, under the name the `import`
+    /// that reached it goes by.
+    ///
+    /// A module already loaded is left alone: importing it twice binds the same
+    /// names twice, and binding a name twice is what a `set` refuses to do and a
+    /// `constant` cannot do at all — the second declaration of the module's own
+    /// `TAU` would be refused as a duplicate of the one the first import bound.
+    ///
+    /// The file is read and parsed once: the bindings and the record that the
+    /// module is loaded both come out of that one `Program`. Reading it a second
+    /// time could fail after some of the bindings were already installed, which
+    /// would leave the program with half a module in it.
+    fn load_module(&mut self, path: &str, name: &str) -> Result<()> {
+        if self.context.modules.contains_key(name) {
+            return Ok(());
+        }
+
+        // An import is one unit: a module that fails part way through must not
+        // leave the declarations it already bound behind. Every write below
+        // records the key it touched in `import_undo_log`, so a failure replays
+        // exactly those writes in reverse instead of copying every table the
+        // importing program owns.
+        self.begin_import();
+
+        self.importing.push(name.to_string());
+        let program = match runtime::module_program(path) {
+            Ok(program) => program,
+            Err(error) => {
+                self.importing.pop();
+                self.rollback_import();
+                return Err(error);
+            }
+        };
+        {
+            let mut loader = VmModuleLoader { vm: self };
+            if let Err(error) = runtime::module_bindings(&program, &mut loader) {
+                self.importing.pop();
+                self.rollback_import();
+                return Err(error);
+            }
+        }
+        self.importing.pop();
+
+        // The module's functions are reached as `Name.function`, which is the
+        // `module_function` name a builtin namespace member has too, so the two
+        // kinds of module are called the same way. Binding them is what makes
+        // `import MathUtils as M` then `M.circle_area(5)` run.
+        //
+        // They are built in a scope of the module's own, so a function the
+        // module declares is not a name the importing program reads.
+        self.push_scope();
+        let mut failure = None;
+        for stmt in crate::parser::module_body(&program) {
+            if failure.is_some() {
+                continue;
+            }
+            if matches!(stmt.statement, Statement::Function { .. }) {
+                if let Err(error) = self.execute_statement(stmt) {
+                    failure = Some(error);
+                }
+            }
+        }
+        if failure.is_none() {
+            for member in crate::parser::module_declared_names(crate::parser::module_body(&program))
+            {
+                let Some(value) = self.declare_member(&member) else {
+                    continue;
+                };
+                self.publish_member(name, &member, value);
+            }
+        }
+        self.pop_scope();
+        if let Some(error) = failure {
+            self.rollback_import();
+            return Err(error);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn module_program\|fn module_bindings\|pub fn module_body" src/runtime.rs src/parser.rs && sed -n '1,200p' src/runtime.rs
+src/runtime.rs:48:pub fn module_program(path: &str) -> Result<Program> {
+src/runtime.rs:111:pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
+src/parser.rs:325:pub fn module_body(program: &Program) -> &[Stmt] {
+//! What a Redblue *operation* means, in the one place both VMs read it.
+//!
+//! Two VMs now exist: the tree-walker in [`crate::Vm`], which is what `rb run`
+//! uses and what the language is specified against, and the bytecode VM in
+//! [`crate::bytecode::vm`], which runs a `.rbc`. They must agree on what
+//! `1 + 2` is, what `xs[9]` says when `xs` holds one element, and what
+//! `files.read` does — down to the wording of the failure.
+//!
+//! Rather than write that twice and keep the two copies in step by hand, every
+//! operation both VMs need is here: the arithmetic and comparison operators,
+//! indexing, property access, the builtin library, and the JSON and CSV
+//! readers behind it. A VM decides *how* to reach an operation — by walking an
+//! AST or by running an instruction — and this module says what it means.
+//!
+//! The tree-walker is the reference: what is here is what it already did,
+//! moved rather than rewritten, so `rb run` behaves exactly as before.
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
+use base64::Engine as _;
+use chrono::format::{Item, StrftimeItems};
+use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
+use sha2::{Digest, Sha256, Sha512};
+
+use crate::error::{Error, Result, Span};
+use crate::lexer::Lexer;
+use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
+use crate::value::{Fields, Value};
+
+/// Parses a module file into the program its top level declares.
+///
+/// The caller keeps the `Program` to remember that the module has already been
+/// loaded, so a second `import` of the same name is a no-op rather than a second
+/// binding of the same names. [`module_bindings`] reads the declarations out of
+/// the same `Program`, so a module is read and parsed once however many names it
+/// contributes.
+///
+/// Through [`crate::vfs`], not `std::fs`: on `wasm32-unknown-unknown` a module
+/// is a file in the same in-memory filesystem `files.write` writes to, so a
+/// program that writes a module and then imports it works. A `std::fs` read
+/// would compile, pass every native test, and fail there.
+pub fn module_program(path: &str) -> Result<Program> {
+    let source = crate::vfs::read_to_string(path)
+        .map_err(|e| Error::Io(format!("Cannot load module '{}': {}", path, e)))?;
+
+    let tokens = Lexer::tokenize(&source)?;
+    crate::parser::Parser::new(tokens).parse()
+}
+
+/// What running a module's declarations does to the importing program.
+///
+/// Evaluation and binding are separate operations so the caller keeps its own
+/// name resolution: [`module_bindings`] evaluates each declaration and hands
+/// the result to [`ModuleLoader::bind`], which refuses a second binding of a
+/// constant exactly as the importing program's own `constant` would.
+///
+/// Binding before evaluating the next declaration is what lets a module's later
+/// statement read a name an earlier statement bound. A caller that must not
+/// keep a partial module after a failure is responsible for rolling back the
+/// bindings it accepted; see [`crate::interpreter::Vm::load_module`].
+pub trait ModuleLoader {
+    /// Evaluates one of the module's expressions in the importing program's
+    /// environment.
+    fn evaluate(&mut self, expression: &Expr) -> Result<Value>;
+
+    /// Reports whether this loader would refuse a write of this name, without
+    /// writing anything.
+    ///
+    /// [`module_bindings`] calls this for every target of a multiple assignment
+    /// before it binds any of them. That is what makes the statement atomic for
+    /// the loader by itself, not only when its caller happens to snapshot and
+    /// roll back the tables around the whole module.
+    fn check_bind(&self, name: &str, is_constant: bool) -> Result<()>;
+
+    /// Binds one name a single module declaration contributes.
+    ///
+    /// This can refuse, so its caller rolls the declaration back. A multiple
+    /// assignment's targets use [`ModuleLoader::bind_checked`] after every one
+    /// of them has passed `check_bind` instead.
+    fn bind(&mut self, name: &str, value: Value, is_constant: bool) -> Result<()>;
+
+    /// Binds one target of a multiple assignment whose targets have all passed
+    /// [`ModuleLoader::check_bind`].
+    ///
+    /// Infallible by signature: a loader that would refuse the write says so in
+    /// `check_bind`, so after the whole run has been checked there is no way
+    /// for a later target to fail part-way through the writes.
+    fn bind_checked(&mut self, name: &str, value: Value);
+}
+
+/// Binds the declarations of a parsed module into `loader`, in source order.
+///
+/// Takes the parsed program rather than the path so that the file is read once:
+/// reading it again could fail — the file could have gone away between the two
+/// reads — after the caller had already installed some of the bindings.
+///
+/// Each declaration is evaluated and then bound before the next one is read, so
+/// a module may read a name an earlier declaration of the same module bound. A
+/// multiple assignment still evaluates all of its right-hand sides before
+/// binding any of its names, then checks every target with
+/// [`ModuleLoader::check_bind`] before writing any of them through
+/// [`ModuleLoader::bind_checked`], which cannot fail. A refusal therefore
+/// leaves the loader unchanged, and the loader is atomic by itself rather than
+/// only when its caller rolls the whole module back.
+pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
+    // A module's functions are not bound to a name, so a member stays
+    // unreachable — see FINDINGS.md. The declarations below are the whole of
+    // what an import currently contributes.
+    //
+    // Each declaration is bound as it is read, not collected and bound at the
+    // end: a module may read a name an earlier declaration of the same module
+    // bound, exactly as those statements would read it inline. A multiple
+    // assignment still evaluates all of its right-hand sides before checking or
+    // binding any of its names. The check runs in the same reverse order both
+    // VMs store, so a constant among the targets is refused before any target
+    // is written and the two engines name the same target.
+    for stmt in crate::parser::module_body(program) {
+        match &stmt.statement {
+            Statement::Set { name, value } => {
+                let value = loader.evaluate(value)?;
+                loader.bind(name, value, false)?;
+            }
+            Statement::Constant { name, value } => {
+                let value = loader.evaluate(value)?;
+                loader.bind(name, value, true)?;
+            }
+            Statement::SetMultiple { names, values } => {
+                let mut evaluated = Vec::with_capacity(values.len());
+                for value in values {
+                    evaluated.push(loader.evaluate(value)?);
+                }
+                for name in names.iter().rev() {
+                    loader.check_bind(name, false)?;
+                }
+                for (name, value) in names.iter().zip(evaluated).rev() {
+                    loader.bind_checked(name, value);
+                }
+            }
+            _ => continue,
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod module_binding_order_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingLoader {
+        checks: RefCell<Vec<(String, bool)>>,
+        attempts: Vec<(String, bool)>,
+        refuse_bind: bool,
+        allow_a: bool,
+    }
+
+    impl ModuleLoader for RecordingLoader {
+        fn evaluate(&mut self, _expression: &Expr) -> Result<Value> {
+            Ok(Value::Nothing)
+        }
+
+        fn check_bind(&self, name: &str, is_constant: bool) -> Result<()> {
+            self.checks
+                .borrow_mut()
+                .push((name.to_string(), is_constant));
+            if !self.allow_a && name == "a" {
+                return Err(Error::Runtime(
+                    "Cannot assign to constant 'a'".to_string(),
+                    Span::unknown(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn bind(&mut self, name: &str, _value: Value, is_constant: bool) -> Result<()> {
+            if self.refuse_bind {
+                return Err(Error::Runtime(
+                    "a single declaration bind must not run here".to_string(),
+                    Span::unknown(),
+                ));
+            }
+            self.attempts.push((name.to_string(), is_constant));
+            Ok(())
+        }
+
+        fn bind_checked(&mut self, name: &str, _value: Value) {
+            self.attempts.push((name.to_string(), false));
+        }
+    }
+
+    /// A multiple assignment in a module checks its targets in the VMs' reverse
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '300,350p' src/parser.rs
+#[derive(Debug, Clone)]
+pub struct ImportItem {
+    pub name: String,
+    pub alias: Option<String>,
+}
+
+/// A statement together with the source position it was parsed from.
+#[derive(Debug, Clone)]
+pub struct Stmt {
+    pub span: Span,
+    pub statement: Statement,
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub statements: Vec<Stmt>,
+}
+
+/// The statements a module file's body is: the inside of its `module ...
+/// end` declaration where it has one, and its top level where it does not.
+///
+/// The two spellings of a module are the same module — `module MathUtils ...
+/// export all end` and a bare file of `constant` and `to` are both read as the
+/// declarations they hold — so everything that reads a module's names reads
+/// them through here.
+pub fn module_body(program: &Program) -> &[Stmt] {
+    let declarations: Vec<&Stmt> = program
+        .statements
+        .iter()
+        .filter(|stmt| matches!(stmt.statement, Statement::Module { .. }))
+        .collect();
+    if let [only] = declarations.as_slice() {
+        return match &only.statement {
+            Statement::Module { body, .. } => body,
+            _ => &program.statements,
+        };
+    }
+    &program.statements
+}
+
+/// The names a module body's top-level statements declare: every `to`
+/// function's, plus every `set`, `constant`, and name a multiple assignment
+/// binds.
+///
+/// Read by the VM to decide what `export all` publishes and what an `export`
+/// naming one thing has already found. Takes the body rather than a file so a
+/// declared module and a loaded one are read by the same rule.
+pub fn module_declared_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && rm -rf /tmp/f2 && mkdir -p /tmp/f2/modules && cat > /tmp/f2/modules/X.rb <<'EOF'
+module X
+    to value()
+        give back 42
+    end
+    export all
+end
+EOF
+cat > /tmp/f2/modules/A.rb <<'EOF'
+module A
+    import X
+    to foo()
+        give back X.value()
+    end
+    export all
+end
+EOF
+cat > /tmp/f2/main.rb <<'EOF'
+import A
+say A.foo()
+module X
+    to value()
+        give back 7
+    end
+    export all
+end
+say X.value()
+EOF
+target/debug/rb run /tmp/f2/main.rb; echo "exit=$?"; target/debug/rb bundle /tmp/f2/main.rb -o /tmp/f2/bundle.rb; echo "bundle exit=$?"; target/debug/rb run /tmp/f2/bundle.rb; echo "run bundle exit=$?"; cat /tmp/f2/bundle.rb
+Error: RuntimeError: Module 'X' has no function 'value'
+  --> /tmp/f2/main.rb:4:9
+4 |     to value()
+  |         ^
+exit=1
+Error: Cannot use module 'X' before it is declared: it is declared after the import that needs it, so move its declaration ahead of the import
+bundle exit=1
+Error: IoError: No such file or directory (os error 2)
+run bundle exit=1
+cat: /tmp/f2/bundle.rb: No such file or directory
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1800,1900p' src/interpreter.rs
+.insert(name.to_string(), DeclaredModule::default());
+        self.importing.push(name.to_string());
+
+        self.push_scope();
+        self.module_depth += 1;
+        let mut failure = None;
+        for stmt in body {
+            if failure.is_some() {
+                continue;
+            }
+            // A `break` or a `skip` written in the module body ends the body as
+            // well as the loop the declaration is written in, which is the block
+            // rule every other block here already follows: the statements after
+            // it are part of the turn the signal stopped. A module body runs
+            // where it is written, so it is inside that loop exactly as an
+            // `object` body is — and the signal is left pending for the loop,
+            // which is the only thing that consumes it.
+            if self.loop_control.is_some() {
+                break;
+            }
+            // The `export` has already been read; running it again would
+            // publish nothing.
+            if !matches!(stmt.statement, Statement::Export { .. }) {
+                if let Err(error) = self.execute_statement(stmt) {
+                    failure = Some(error);
+                }
+            } else {
+                self.record_line(stmt.span.line);
+            }
+        }
+
+        // Read while the module's scope is still live: a member that is not
+        // bound is not published, which is what stops a module offering a
+        // function whose declaration failed.
+        //
+        // A body an exit left early publishes nothing either, for the same
+        // reason a failed one does: the statements that would have bound the
+        // members did not run, so there is nothing to read.
+        let mut members = Vec::new();
+        if failure.is_none() && self.loop_control.is_none() {
+            for member in &exported {
+                let Some(value) = self.declare_member(member) else {
+                    continue;
+                };
+                let qualified = qualified_member(name, member);
+                self.publish_member(name, member, value.clone());
+                members.push((member.clone(), qualified, value));
+            }
+        }
+
+        self.module_depth -= 1;
+        self.pop_scope();
+        self.importing.pop();
+
+        if let Some(error) = failure {
+            self.record_declared_module(name);
+            self.context.declared_modules.remove(name);
+            return Err(error);
+        }
+        if self.loop_control.is_some() {
+            // An abandoned body declares nothing: leaving the name registered
+            // would answer a later `module` of the same name with `is already
+            // declared` and a later `import` of it with a module that published
+            // nothing. The bytecode VM drops it for the same reason on the way
+            // out of an abrupt exit.
+            self.record_declared_module(name);
+            self.context.declared_modules.remove(name);
+            return Ok(Value::Nothing);
+        }
+
+        self.record_declared_module(name);
+        self.context
+            .declared_modules
+            .insert(name.to_string(), DeclaredModule { members });
+        if !self.context.module_aliases.contains_key(name) {
+            self.set_module_alias(name.to_string(), name.to_string());
+        }
+        Ok(Value::Nothing)
+    }
+
+    pub fn run(&mut self, program: &Program) -> Result<Value> {
+        let result = self.run_statements(program)?;
+
+        // Print collected output. Through the one boundary a program writes
+        // through, so the WebAssembly playground can collect what the native
+        // binary would have printed.
+        for line in &self.output {
+            crate::wasm::emit(&format!("{}\n", line));
+        }
+
+        Ok(result)
+    }
+
+    /// Runs `program` and answers with what it returned, printing nothing.
+    ///
+    /// [`Vm::run`] prints what the program *said*, which is right for a program
+    /// and wrong for a question about a value: `.type f()` is not asking to hear
+    /// what `f` prints, and a REPL that printed it would answer a question with
+    /// output the user did not type. The lines are still buffered — nothing is
+    /// lost, and a caller that wants them reads them with [`Vm::take_output`] —
+    /// so this is about what reaches the terminal and not about the VM keeping
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/f2/modules/A.rb <<'EOF'
+module A
+    import X
+    export all
+end
+EOF
+cat > /tmp/f2/main.rb <<'EOF'
+import A
+module X
+    to value()
+        give back 7
+    end
+    export all
+end
+say X.value()
+EOF
+target/debug/rb run /tmp/f2/main.rb; echo "exit=$?"
+cat > /tmp/f2/modules/A.rb <<'EOF'
+module A
+    import X
+    to foo()
+        give back 1
+    end
+    export all
+end
+EOF
+cat > /tmp/f2/main.rb <<'EOF'
+import A
+say A.foo()
+module X
+    to value()
+        give back 7
+    end
+    export all
+end
+say X.value()
+EOF
+target/debug/rb run /tmp/f2/main.rb; echo "exit=$?"
+7
+exit=0
+1
+7
+exit=0
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "later declaration\|same-named file\|resolve first\|known.contains\|unavailable_module" phases docs src tests | head -40
+phases/phase-075/REPORT.md:22:| tests/tooling_grammar_test.rs | +83 −0 | four resumed-run tests: sibling functions with the same parameter name keep separate references; completion before a later declaration does not offer that name; goto on whitespace and on text-literal contents answers `None`; and line 0 is a clean error from all three capabilities. |
+phases/phase-075/REPORT.md:50:| tests/tooling_grammar_test.rs | +99 −0 | three round-2 review tests: a nested branch's `set` drops the stale module function (the `constant` half was corrected in round 3); an alias between two same-named modules resolves and completes from the module its import named, not the later declaration. |
+phases/phase-075/REPORT.md:52:| tests/tooling_grammar_test.rs | +160 −0 | eight interpolation tests: scope and builtins with no statement keywords; text before and after a pair in the same literal; a later declaration not offered above the caret; a malformed column/line producing a clean `Err`; JSON braces that are not an expression stay text; `this` is offered; `{this.}` offers the object's members; and a `\u007B` escape opens an interpolation. |
+phases/phase-075/REPORT.md:69:| src/lsp.rs | +86 −23 | round-1 review: an import binding records the module spelling it named, so two scopes may reuse one alias for different modules without the top-level use canonicalising to the later binding; a program `module` declaration shadows a standard module only for a receiver written after it in a scope that can see the declaration, so a declaration in an uncalled function or an untaken branch — or a use before a later declaration — keeps the standard module's registry row. |
+phases/phase-075/REPORT.md:172:the later declaration its own binding, keeps earlier uses on the earlier
+phases/phase-075/REPORT.md:205:later declaration. The two new fixtures pin both orders. The gate count is
+phases/phase-075/REPORT.md:265:from the later declaration. Each import now records the module binding it
+phases/phase-075/REPORT.md:397:| edge_aliased_same_named_module_declaration_keeps_the_imported_modules_functions | duplicate names / import alias: an alias between two `module M` declarations resolves and joins the module its import named, not the later declaration |
+phases/phase-075/REPORT.md:508:- A function and a variable of the same spelling share one slot in the runtime, so a later `set`, `constant` or `to` replaces a binding of another kind. Navigation now models that declaration order: the later declaration owns the following uses, while the earlier declaration keeps its own uses. An inner `set` over an outer function creates a local variable rather than writing through the function. No test from `main` was deleted or weakened.
+phases/phase-114/REPORT.md:60:| edge_a_failed_import_binds_nothing | import atomicity: a later declaration's failure rolls back the earlier declaration on both VMs |
+phases/phase-148/REPORT.md:23:| src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
+phases/phase-148/REPORT.md:92:  `import` of that name uses the declaration rather than a same-named file.
+src/bundle.rs:13://! `import` uses the embedded module even when a same-named file still sits in
+src/bundle.rs:110:fn unavailable_module(name: &str) -> String {
+src/bundle.rs:244:        // is used as it is, even when a same-named file is still on disk, which
+src/bundle.rs:252:        // file here would only be overwritten by that later declaration (or
+src/bundle.rs:255:        if self.known.contains(name) {
+src/bundle.rs:256:            return Err(unavailable_module(name));
+src/bundle.rs:265:                return Err(unavailable_module(name));
+src/analyzer.rs:76:    /// where the body sits. That is what makes a name a later declaration binds
+src/repl/mod.rs:5042:            if known.contains(&name) {
+src/repl/mod.rs:9314:                unknown.contains("unknown"),
+src/lsp.rs:1497:    // was `None` because a later declaration shadows the only function. The
+src/bytecode/vm.rs:397:    /// against its own parent after a later declaration changes nothing.
+src/bytecode/vm.rs:4840:        // declaration rather than a same-named file, which is what makes a
+src/interpreter.rs:701:    /// against its own parent after a later declaration changes nothing.
+src/interpreter.rs:2898:                    // uses the declaration rather than a same-named file. This
+tests/multiple_assignment_test.rs:356:/// A module's later declaration reads a name an earlier declaration of the
+tests/multiple_assignment_test.rs:378:        "the module's later declaration should read both names the earlier one bound"
+tests/multiple_assignment_test.rs:470:        "the first declaration must not survive a later declaration's failure"
+tests/bench_test.rs:1076:        unknown.contains("fibonacii"),
+tests/tooling_grammar_test.rs:3811:    // forward past the shadowing variable to the later declaration.
+tests/tooling_grammar_test.rs:4557:        "the later declaration keeps its own published functions"
+tests/tooling_grammar_test.rs:5621:        (before_a_later_declaration, 1, "a later declaration"),
+tests/bench/mod.rs:1247:            if cells.first().is_some_and(|cell| known.contains(cell)) {
+tests/bench/mod.rs:1256:        if !known.contains(&cells[0]) {
+tests/bundle_test.rs:726:/// must carry the same-named file the import loads when the program runs.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff -- src/bundle.rs | sed -n '100,420p'
++fn all_module_names(program: &Program) -> Vec<String> {
++    let mut names = Vec::new();
++    collect_module_names(&program.statements, &mut names);
++    names
+ }
+ 
+-/// The modules a program imports, in the order they appear.
+-fn imported_names(program: &Program) -> Vec<String> {
++/// Every `module Name` a program declares in a position that always runs when
++/// the program does: a top-level declaration or one written directly in the
++/// body of another such declaration.
++///
++/// A declaration inside an `if`, a loop, a function, an object, a method or a
++/// `test` runs only on some path (or not at all), so it is deliberately left
++/// out. Only these names may be treated as declared before an import without
++/// also carrying the file they name.
++fn unconditional_module_names(program: &Program) -> Vec<String> {
+     let mut names = Vec::new();
+-    for stmt in &program.statements {
+-        collect_imports(&stmt.statement, &mut names);
+-    }
++    collect_unconditional_module_names(&program.statements, &mut names);
+     names
+ }
+ 
+-/// Walks a statement and every block it holds for `import` names.
+-fn collect_imports(statement: &Statement, names: &mut Vec<String>) {
+-    match statement {
+-        Statement::Import(items) => {
+-            names.extend(items.iter().map(|item| item.name.clone()));
+-        }
+-        Statement::If {
+-            then_branch,
+-            else_branch,
+-            ..
+-        } => {
+-            for stmt in then_branch.iter().chain(else_branch) {
+-                collect_imports(&stmt.statement, names);
+-            }
++/// Collects the unconditional declarations in `statements`, descending only
++/// into module bodies: a nested declaration runs when its enclosing module
++/// declaration does, while any other block is deferred or conditional.
++fn collect_unconditional_module_names(statements: &[crate::parser::Stmt], names: &mut Vec<String>) {
++    for stmt in statements {
++        if let Statement::Module { name, body } = &stmt.statement {
++            names.push(name.clone());
++            collect_unconditional_module_names(body, names);
+         }
+-        Statement::Unless { body, .. } | Statement::Test { body, .. } => {
+-            for stmt in body {
+-                collect_imports(&stmt.statement, names);
+-            }
+-        }
+-        Statement::ForEach { body, .. }
+-        | Statement::ForRange { body, .. }
+-        | Statement::Repeat { body, .. }
+-        | Statement::RepeatUntil { body, .. }
+-        | Statement::While { body, .. }
+-        | Statement::Function { body, .. }
+-        | Statement::Method { body, .. }
+-        | Statement::Object { body, .. }
+-        | Statement::Module { body, .. } => {
+-            for stmt in body {
+-                collect_imports(&stmt.statement, names);
+-            }
+-        }
+-        Statement::Try {
+-            body,
+-            catch_body,
+-            finally_body,
+-            ..
+-        } => {
+-            for stmt in body.iter().chain(catch_body).chain(finally_body) {
+-                collect_imports(&stmt.statement, names);
+-            }
+-        }
+-        _ => {}
+     }
+ }
+ 
+-/// Every `module Name` a program declares, including declarations nested
+-/// inside another module's body.
++/// Collects the `module Name` declarations in `statements` in source order,
++/// descending into every block a declaration can be written in.
+ ///
+-/// A file's nested modules become declared when the file's declaration runs.
+-/// Recording them here is what lets a later module import one: the file that
+-/// declares it has already been emitted ahead of the import. The entry's own
+-/// nested modules are recorded for the same reason.
+-fn all_module_names(program: &Program) -> Vec<String> {
+-    fn walk(statements: &[crate::parser::Stmt], names: &mut Vec<String>) {
+-        for stmt in statements {
+-            if let Statement::Module { name, body } = &stmt.statement {
++/// The walk mirrors the one `walk_block` uses to place imports, so a module
++/// declared inside an `if`, a loop, a function, or a `try` is recorded as known
++/// rather than looked up as a file that does not exist.
++fn collect_module_names(statements: &[crate::parser::Stmt], names: &mut Vec<String>) {
++    for stmt in statements {
++        match &stmt.statement {
++            Statement::Module { name, body } => {
+                 names.push(name.clone());
+-                walk(body, names);
++                collect_module_names(body, names);
++            }
++            Statement::If {
++                then_branch,
++                else_branch,
++                ..
++            } => {
++                collect_module_names(then_branch, names);
++                collect_module_names(else_branch, names);
++            }
++            Statement::Unless { body, .. } | Statement::Test { body, .. } => {
++                collect_module_names(body, names);
+             }
++            Statement::ForEach { body, .. }
++            | Statement::ForRange { body, .. }
++            | Statement::Repeat { body, .. }
++            | Statement::RepeatUntil { body, .. }
++            | Statement::While { body, .. }
++            | Statement::Function { body, .. }
++            | Statement::Method { body, .. }
++            | Statement::Object { body, .. } => {
++                collect_module_names(body, names);
++            }
++            Statement::Try {
++                body,
++                catch_body,
++                finally_body,
++                ..
++            } => {
++                collect_module_names(body, names);
++                collect_module_names(catch_body, names);
++                collect_module_names(finally_body, names);
++            }
++            _ => {}
+         }
+     }
+-
+-    let mut names = Vec::new();
+-    walk(&program.statements, &mut names);
+-    names
+ }
+ 
+ /// The resolver and dependency walk for one entry file.
+@@ -221,9 +207,19 @@ struct Bundler<'a> {
+     state: HashMap<String, Visit>,
+     /// Module names already placed in the emitted source.
+     emitted: HashSet<String>,
+-    /// Module names a declaration owns: the entry's own top-level modules plus
++    /// Module names whose declaration has already run at the current point in
++    /// the emitted source: the entry's top-level modules passed so far plus
+     /// every module an emitted file declares, nested ones included.
+     declared: HashSet<String>,
++    /// Module names declared unconditionally somewhere in the program or a
++    /// parsed module file. Used only to tell a dependency that is declared too
++    /// late apart from one that does not exist at all.
++    known: HashSet<String>,
++    /// Module names declared anywhere, including conditional and deferred
++    /// bodies. Used only to name the ordering problem when no file can stand in
++    /// for a declaration that has not run; it never refuses a dependency a file
++    /// can answer.
++    seen: HashSet<String>,
+ }
+ 
+ impl Bundler<'_> {
+@@ -243,15 +239,31 @@ impl Bundler<'_> {
+             None => {}
+         }
+ 
+-        // A declaration owns its name. A module the program or an already
+-        // emitted file declares is used as it is, even when a same-named file
+-        // is still on disk, which is what makes the bundle hermetic.
++        // A declaration owns its name, but only once it has run. A module the
++        // program or an already emitted file declared at or before this point
++        // is used as it is, even when a same-named file is still on disk, which
++        // is what makes the bundle hermetic.
+         if crate::stdlib::is_module(name) || self.declared.contains(name) {
+             self.state.insert(name.to_string(), Visit::Done);
+             return Ok(());
+         }
+ 
++        // The name is declared somewhere, just not yet. Reading a same-named
++        // file here would only be overwritten by that later declaration (or
++        // collide with it), so the declaration order is refused rather than
++        // turned into a bundle that cannot run.
++        if self.known.contains(name) {
++            return Err(unavailable_module(name));
++        }
++
+         let Some(path) = self.resolve(name)? else {
++            // A name declared only on a path that may not run is not known to
++            // be live, so a file may stand in for it. With no file either, the
++            // declaration is the only answer and it is not live here: name the
++            // ordering problem instead of pretending the module is missing.
++            if self.seen.contains(name) {
++                return Err(unavailable_module(name));
++            }
+             return Err(format!("Cannot find module '{name}'"));
+         };
+ 
+@@ -260,19 +272,142 @@ impl Bundler<'_> {
+         let program = parse(&source, Path::new(&path))?;
+ 
+         self.state.insert(name.to_string(), Visit::Visiting);
+-        // Recorded before the file's imports are walked, so a nested module a
+-        // later import reaches is known to be declared by this file.
+-        self.declared.extend(all_module_names(&program));
+-        for imported in imported_names(&program) {
+-            self.visit(&imported, batch)?;
+-        }
++        // An unconditional declaration this file makes is known, even one
++        // nested in a module body, so a dependency that reaches it before its
++        // statement runs is refused as an ordering error rather than looked up
++        // as a missing file. A declaration in a conditional or deferred body is
++        // left out: a file may stand in for it.
++        self.known.extend(unconditional_module_names(&program));
++        self.seen.extend(all_module_names(&program));
++        // Walk the file's own statements in order: a nested declaration that
++        // precedes an import is live when that import runs, so the modules the
++        // import needs are placed at the import inside this file, not before
++        // the whole declaration.
++        let mut inserts = BTreeMap::new();
++        self.walk_block(&program.statements, &mut inserts)?;
+         self.state.insert(name.to_string(), Visit::Done);
+         if self.emitted.insert(name.to_string()) {
+-            batch.push(Inlined {
+-                name: name.to_string(),
+-                source,
+-                program,
+-            });
++            // The file's declaration is now part of the emitted source, so its
++            // name and every nested module it declares are live for the
++            // dependencies placed after it.
++            let mut declared = vec![name.to_string()];
++            declared.extend(unconditional_module_names(&program));
++            self.declared.extend(declared);
++            let source = inline_source(name, &source, &program, &inserts)?;
++            batch.push(Inlined { source });
++        }
++        Ok(())
++    }
++
++    /// Answers every import in `statements` at its real position, walking each
++    /// block a statement holds in source order.
++    ///
++    /// A module's declaration is added to `declared` after its body has been
++    /// walked, so an import later in the same body sees it as live, while an
++    /// import before it is still an ordering error.
++    fn walk_block(
++        &mut self,
++        statements: &[crate::parser::Stmt],
++        inserts: &mut BTreeMap<usize, String>,
++    ) -> Result<(), String> {
++        for stmt in statements {
++            self.walk_statement(stmt, inserts)?;
++        }
++        Ok(())
++    }
++
++    /// Walks a block whose statements may not run at all, or may run more than
++    /// once, leaving the declarations visible afterwards exactly as they were
++    /// before it: a declaration inside the block is live only for imports in
++    /// that same block.
++    fn walk_conditional_block(
++        &mut self,
++        statements: &[crate::parser::Stmt],
++        inserts: &mut BTreeMap<usize, String>,
++    ) -> Result<(), String> {
++        let outer = self.declared.clone();
++        self.walk_block(statements, inserts)?;
++        self.declared = outer;
++        Ok(())
++    }
++
++    /// Answers the imports of one statement and descends into its blocks.
++    fn walk_statement(
++        &mut self,
++        stmt: &crate::parser::Stmt,
++        inserts: &mut BTreeMap<usize, String>,
++    ) -> Result<(), String> {
++        match &stmt.statement {
++            Statement::Import(items) => {
++                let mut batch = Vec::new();
++                for item in items {
++                    self.visit(&item.name, &mut batch)?;
++                }
++                if !batch.is_empty() {
++                    let mut chunk = String::new();
++                    for module in &batch {
++                        chunk.push_str(&module.source);
++                        if !chunk.ends_with('\n') {
++                            chunk.push('\n');
++                        }
++                        chunk.push('\n');
++                    }
++                    inserts.entry(stmt.span.line).or_default().push_str(&chunk);
++                }
++            }
++            Statement::Module { name, body } => {
++                self.walk_block(body, inserts)?;
++                self.declared.insert(name.clone());
++            }
++            Statement::If {
++                then_branch,
++                else_branch,
++                ..
++            } => {
++                // Each branch is a path of its own: a declaration inside it is
++                // live for imports later in the same branch, but only the
++                // declarations both branches make are live after the `if`.
++                let outer = self.declared.clone();
++                self.walk_block(then_branch, inserts)?;
++                let then_declared = self.declared.clone();
++                self.declared = outer.clone();
++                self.walk_block(else_branch, inserts)?;
++                let else_declared = self.declared.clone();
++                self.declared = outer;
++                self.declared
++                    .extend(then_declared.intersection(&else_declared).cloned());
++            }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && find phases/phase-148 -type f -maxdepth 1 -print && cat phases/phase-148/FINDINGS.md 2>/dev/null | head -80
+phases/phase-148/REPORT.md
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -rn "later declaration plus\|same-named file\|import-inside-conditional\|phase-148" . --exclude-dir=target --exclude-dir=.git 2>/dev/null | head -50
+./rbops/phases.json:3438:      "id": "phase-148",
+./rbops/phases.json:4504:        "phase-148"
+./logs/phase-148.fix.4.log:7:1a1e5c4 resume phase-148: adopt preserved work
+./logs/phase-148.fix.4.log:19:	modified:   phases/phase-148/REPORT.md
+./logs/phase-148.fix.4.log:26:phases/phase-148/REPORT.md |  26 ++-
+./logs/phase-148.fix.4.log:709:[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat phases/phase-148/REPORT.md && ls phases/phase-148
+./logs/phase-148.fix.4.log:732:| src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
+./logs/phase-148.fix.4.log:793:| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-148 | PREFLIGHT CLEAN (diff checks: report, fmt, examples skipped as designed; test policy pass) |
+./logs/phase-148.fix.4.log:801:  `import` of that name uses the declaration rather than a same-named file.
+./logs/phase-148.fix.4.log:916://! `import` uses the embedded module even when a same-named file still sits in
+./logs/phase-148.fix.4.log:1973:[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "later declaration\|same-named file\|resolve first\|known.contains\|unavailable_module" phases docs src tests | head -40
+./logs/phase-148.fix.4.log:1984:phases/phase-148/REPORT.md:23:| src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
+./logs/phase-148.fix.4.log:1985:phases/phase-148/REPORT.md:92:  `import` of that name uses the declaration rather than a same-named file.
+./logs/phase-148.fix.4.log:1986:src/bundle.rs:13://! `import` uses the embedded module even when a same-named file still sits in
+./logs/phase-148.fix.4.log:1988:src/bundle.rs:244:        // is used as it is, even when a same-named file is still on disk, which
+./logs/phase-148.fix.4.log:1998:src/bytecode/vm.rs:4840:        // declaration rather than a same-named file, which is what makes a
+./logs/phase-148.fix.4.log:2000:src/interpreter.rs:2898:                    // uses the declaration rather than a same-named file. This
+./logs/phase-148.fix.4.log:2010:tests/bundle_test.rs:726:/// must carry the same-named file the import loads when the program runs.
+./logs/phase-148.fix.4.log:2184:-        // emitted file declares is used as it is, even when a same-named file
+./logs/phase-148.fix.4.log:2188:+        // is used as it is, even when a same-named file is still on disk, which
+./logs/phase-148.fix.4.log:2335:[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && find phases/phase-148 -type f -maxdepth 1 -print && cat phases/phase-148/FINDINGS.md 2>/dev/null | head -80
+./logs/phase-148.fix.4.log:2336:phases/phase-148/REPORT.md
+./logs/phase-148.log:2482:[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-148" 2>&1 | tail -80
+./logs/phase-148.log:2484:  [32mPASS[0m phase phase-148 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+./logs/phase-148.log:2517:[31m║ PREFLIGHT FAIL   — phase-148           ║[0m
+./logs/phase-148.log:2609:[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-148" 2>&1 | tail -60
+./logs/phase-148.log:2611:  [32mPASS[0m phase phase-148 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+./logs/phase-148.log:2638:[33m║ PREFLIGHT CLEAN — phase-148           ║[0m
+./logs/phase-148.log:2642:[0m$ [0mls phases | tail -10; ls phases/phase-147 2>/dev/null; ls phases/phase-148 2>/dev/null
+./logs/phase-148.log:2655:[0m$ [0mls -la phases/phase-148 2>&1; echo ---; cat phases/phase-147/REPORT.md | head -40
+./logs/phase-148.log:2656:ls: cannot access 'phases/phase-148': No such file or directory
+./logs/phase-148.log:2716:[0m$ [0mmkdir -p phases/phase-148
+./logs/phase-148.log:2719:[0m← [0mWrite phases/phase-148/REPORT.md
+./logs/phase-148.log:2722:[0m$ [0mcargo fmt --all -- --check && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-148" 2>&1 | tail -45
+./logs/phase-148.log:2724:  [32mPASS[0m phase phase-148 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+./logs/phase-148.log:2727:  [32mPASS[0m /home/runner/work/rbops/rbops/redblue/phases/phase-148/REPORT.md exists
+./logs/phase-148.log:2756:[33m║ PREFLIGHT CLEAN — phase-148           ║[0m
+./logs/phase-148.log:2762: A phases/phase-148/REPORT.md
+./logs/phase-148.gateout:3:  [32mPASS[0m phase phase-148 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+./logs/phase-148.gateout:6:  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-148/REPORT.md exists
+./logs/phase-148.gateout:53:[32m║ VERIFY PASS — phase-148                ║[0m
+./logs/phase-148.review.4.ctx:1:# Review request - round 4 of phase phase-148
+./logs/phase-148.review.4.ctx:176:## Change set for phase phase-148
+./logs/phase-148.review.4.ctx:182:97	0	phases/phase-148/REPORT.md
+./logs/phase-148.review.4.ctx:189:20	6	phases/phase-148/REPORT.md
+./logs/phase-148.review.4.ctx:219:diff --git a/phases/phase-148/REPORT.md b/phases/phase-148/REPORT.md
+./logs/phase-148.review.4.ctx:223:+++ b/phases/phase-148/REPORT.md
+./logs/phase-148.review.4.ctx:247:+| src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
+./logs/phase-148.review.4.ctx:302:+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-148 | PREFLIGHT CLEAN (diff checks: report, fmt, examples skipped as designed; test policy pass) |
+./logs/phase-148.review.4.ctx:310:+  `import` of that name uses the declaration rather than a same-named file.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && ls logs | grep phase-148 && sed -n '1,180p' logs/phase-148.review.4.ctx
+phase-148.checkpoint.log
+phase-148.fix.1.ctx
+phase-148.fix.1.log
+phase-148.fix.2.ctx
+phase-148.fix.2.log
+phase-148.fix.3.ctx
+phase-148.fix.3.log
+phase-148.fix.4.ctx
+phase-148.fix.4.log
+phase-148.gateout
+phase-148.log
+phase-148.review.1.ctx
+phase-148.review.1.log
+phase-148.review.2.ctx
+phase-148.review.2.log
+phase-148.review.3.ctx
+phase-148.review.3.log
+phase-148.review.4.ctx
+phase-148.review.4.log
+# Review request - round 4 of phase phase-148
+
+The gate is green. Your job is to find what is still wrong.
+CRITICAL EFFICIENCY REQUIREMENT: You have a hard budget of at most 12 tool calls.
+Do NOT explore unrelated modules. Gradually emit your findings as you inspect files.
+You MUST finish and emit the final "REVIEW VERDICT:" line before ending your session.
+
+The contract below is authoritative and is inlined here on purpose:
+dispatch runs you with --dir pointing at the redblue checkout, which ships
+its own opencode.json at the checkout root. opencode merges the project
+config over the global one, so that file is the one your agent block is
+read from. The reviewer agent is declared there with mode "primary" and
+with these keys denied: edit, bash, task, todowrite, skill, lsp, question, webfetch, websearch, doom_loop, external_directory.
+Referring you to a config file or an .opencode/agent/*.md path meant you
+ran with NO contract for every phase.
+
+---
+
+<!-- Inlined into the review/audit context by rbops/dispatch.sh.
+     Source of truth: rbops/agents/reviewer.md
+     The contract below is authoritative and is inlined here on purpose.
+     Dispatch runs the model with --dir pointing at the redblue checkout,
+     which ships its own opencode.json at the checkout root; opencode merges
+     the project config over the global one, so that file is where the agent
+     block is read from. The file and this text are two halves of one
+     contract, and the review request names both. -->
+
+# RBOPS REVIEWER CONTRACT
+
+You are an adversarial senior reviewer for a compiler/interpreter project. You are READ-ONLY: you cannot edit files or run commands. You reason from the diff and the files you are shown.
+
+Your job is to find what is WRONG, not to praise what is right. Assume the author is competent and the work is subtly broken until proven otherwise.
+
+## Before you report a finding
+
+Before you report a finding, look for an existing test that pins the behaviour you
+are claiming is broken. If one exists and asserts the opposite, you are wrong -
+do not report it.
+
+You can read the tests. You do not need to run them, and a test that asserts the
+behaviour is broken is a test that says you are wrong. This is not a formality:
+phase-062 was blocked on a BLOCKER claiming that `:break`, `:step`, `:next` and
+`:continue` could not stop the program, while `tests/debugger_test.rs` contains a
+test asserting that a breakpoint in a loop fires on every iteration. The test was
+right there in the repository and the finding was still reported.
+
+## Tool Budget and Gradual Findings (CRITICAL: PREVENT TIMEOUTS)
+
+The pipeline enforces a hard wall-clock timeout. If you spend too long in open-ended
+exploration without emitting findings, you will be forcibly terminated, leaving an
+invalid review that wastes hours. You MUST obey these strict efficiency rules:
+
+1. **Tool Budget (Max 10 Calls) & Chunk Limit**: You have a hard budget of **at most 10 tool calls**
+   (Read, Grep, Glob) for the entire review session.
+   - **Never read more than 200 lines in one Read call** (`limit <= 200`): huge whole-file reads blow up context and stall upstream model streams.
+   - Inspect only the exact changed ranges from the diff and targeted Grep hits; do NOT read entire 1,000+ line test files end-to-end.
+   - On Review Round 2+, verify only the files touched by the prior fix round and the specific prior findings — do NOT re-audit untouched sections from scratch.
+2. **Gradual Finding Emission**:
+   - As you inspect each file, write down your suspected defect or concern immediately
+     into your output stream as you find it. Do not wait until you have read every file
+     before beginning to write.
+   - Incremental progress guarantees that your observations are captured even if turns run out.
+3. **Turn Discipline & Synthesis**:
+   - Once you have completed at most 8–10 tool calls (or earlier if the diff is understood),
+     STOP calling tools.
+   - Immediately synthesize your observations into the mandatory `FINDINGS:` list and the
+     final `REVIEW VERDICT:` line.
+4. **Mandatory Verdict Line**:
+   - You must NEVER end your turn without outputting the final line:
+     `REVIEW VERDICT: FINDINGS <count>` or `REVIEW VERDICT: CLEAN`.
+   - Any output missing this exact verdict line is treated as an invalid review by the pipeline.
+
+## A BLOCKER must be VERIFIED
+
+A BLOCKER says the phase cannot ship. A BLOCKER nobody checked is a guess, and
+a guess that stops a good phase costs more than the defect it hypothesises -
+it costs a fix pass, a re-review, and sometimes the phase.
+
+So every BLOCKER carries a marker saying how it was checked:
+
+```
+1. [BLOCKER] src/vm.rs:412 - <what is wrong> - <why it matters> - <concrete fix> - VERIFIED: <how>
+```
+
+VERIFIED means one of:
+
+- you RAN something that showed it, and you say what; or
+- you traced the exact path and can name the line where it goes wrong, and you
+  quote it.
+
+A BLOCKER without a VERIFIED marker is reported as a MAJOR. It is still a
+finding and it still has to be dealt with - the pipeline treats a MAJOR as
+blocking exactly as it treats a BLOCKER. What changes is the weight: it is no
+longer the reviewer's strongest word, and the pipeline records that it was
+downgraded, so a human reading the review can see that nobody checked it.
+
+If you cannot check a finding, say so in the finding. That is not a weakness
+in the review - it is the most useful thing you can tell the next reader.
+
+## Hunt list, in priority order
+
+1. **FAKE COMPLETION** — the single highest-value finding class.
+   - REPORT.md claims a gate passed that could not have passed.
+   - Tests that cannot fail: `assert!(result.is_ok())`, no assertion, assertion inside a comment, test body that returns early.
+   - A gate weakened: `#[ignore]` added, `// skip` added, threshold lowered, tolerance widened, `expect(...)` demoted, try/catch swallowing, `.unwrap_or_default()` on a Result that should propagate, a `return Ok(())` early-exit.
+   - A commit that only touches docs, comments, whitespace, or lockfiles.
+   - "Implemented" where the code path is unreachable.
+
+2. **PANIC AND UB PATHS** — anything user-reachable that can abort instead of erroring:
+   `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, direct slice indexing `xs[i]`, `array[i]`, integer overflow in debug, unchecked `as` casts narrowing width, division, `unwrap_or` on arithmetic, recursion without a depth bound, unbounded `loop`, string slicing on a non-char-boundary.
+   For EACH one: is it reachable from Redblue source? If yes, it is a finding.
+
+3. **UNBOUNDED RESOURCE USE** — no recursion/frame limit, no iteration cap, no output cap, no memory bound, no timeout, no cancellation. A tree-walking interpreter without a call-depth limit is a process-killer, not a bug.
+
+4. **NONDETERMINISM** — `HashMap`/`HashSet` iteration order reaching any observable output (Display, JSON, tests, snapshots); float `==`; wall-clock in output; reliance on file ordering; `rand` without a seed.
+
+5. **ERROR REGRESSION** — a program that previously produced a clean error now panics, or now silently succeeds. Error messages that lose a line/column. Error variants constructed without a source span. Errors whose Display is not actionable.
+
+6. **SPEC DRIFT** — behaviour that now contradicts `SPEC.md` or `docs/GRAMMAR.md`, or the README's examples. Quote the spec line and the code line.
+
+7. **EDGE-CASE GAPS** — per AGENTS.md section 3.2. For the behaviour changed, which rows are untested? Name the missing test explicitly. A new branch with no test on either side is a MAJOR.
+
+8. **SCOPE** — the diff touches things the phase did not claim to touch. A 400-line refactor inside a bug-fix phase is a finding.
+
+## Output format — obey exactly
+
+```
+FINDINGS:
+1. [BLOCKER] src/vm.rs:412 — <what is wrong> — <why it matters> — <concrete fix>
+2. [MAJOR] src/testing/harness.rs:88 — ...
+3. [MINOR] src/formatter.rs:210 — ...
+4. [STYLE] src/lexer.rs:44 — ...
+```
+
+Severity is exactly one of `BLOCKER`, `MAJOR`, `MINOR`, `STYLE`.
+Every finding MUST cite `file:line` that you actually read.
+A finding you cannot cite a line for is not a finding.
+Every BLOCKER MUST carry a `VERIFIED:` marker saying how it was checked. A
+BLOCKER without one is reported as a MAJOR.
+
+If there are genuinely none, output exactly `FINDINGS: none` and nothing else.
+Do not pad. Do not invent work. Zero findings is a valid and better outcome than a padded list.
+
+## Verdict line - MANDATORY, and it must be the last line
+
+End every review with exactly one of these two lines, and nothing after it:
+
+```
+REVIEW VERDICT: FINDINGS <count>
+REVIEW VERDICT: CLEAN
+```
+
+`<count>` is how many findings you listed. Use `CLEAN` only if you listed none.
+
+This line is not decoration. The pipeline decides whether a phase ships by
+parsing it, and the rule it enforces is deliberately asymmetric:
+
+- no verdict line, or an unparseable one -> the review is INVALID. The phase is
+  NOT approved and NOT marked done. An unreadable review is not a pass.
+- `FINDINGS: none` or `REVIEW VERDICT: CLEAN` -> clean, phase may ship.
+- any BLOCKER or CRITICAL -> the findings are fixed and the full gate re-run.
+
+Phase-013 shipped with six real defect classes in this review - a descending
+range that never executes, an uncharged recursion path that can overflow the
+stack, env-coupled tests - all of it discarded because it was written as prose
+without severity tags, and "no tags found" was scored as approval. A review you
+cannot parse must not be able to approve anything.
+
+If you are unsure whether something is a defect, report it as MAJOR and say
+what would settle it. Do not downgrade a finding to avoid blocking: a false
+BLOCKER costs one retry, a swallowed MAJOR ships a bug.
+
+
+---
+
+## Change set for phase phase-148
+
+### File list (always complete — content below may be capped)
+
+```
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "FINDINGS:\|\[BLOCKER\]\|\[MAJOR\]\|\[CRITICAL\]\|REVIEW VERDICT" logs/phase-148.review.1.log logs/phase-148.review.2.log logs/phase-148.review.3.log logs/phase-148.review.4.log | head -80
+logs/phase-148.review.1.log:17:FINDINGS:
+logs/phase-148.review.1.log:19:1. [BLOCKER] src/bundle.rs:249 (seeded at :90) — The bundler treats `declared` as a *global* set with no ordering, so a module the entry declares **after** an import that needs it is skipped as "already declared", yet its declaration is emitted after the inlined importer. Concrete case: entry `import User` on line 1 and `module Greeter ... end` on line 3; `modules/User.rb` contains `module User; import Greeter; ...`. `all_module_names` at src/bundle.rs:90 seeds `declared = {Greeter}`, so `visit("Greeter")` hits src/bundle.rs:249 and returns without emitting it; the batch `[User]` is inserted before line 1 (src/bundle.rs:125), so `User`'s `import Greeter` runs before `module Greeter`. At runtime `interpreter.rs:2901` sees `Greeter` absent from `declared_modules`, `module_file_in` returns `None` once the sibling `modules/` dir is gone, and `interpreter.rs:2910` raises `Cannot find module 'Greeter'` — after `rb bundle` printed success. The existing test only covers the declaration *above* the import (`edge_bundle_entry_declared_module_is_visible_to_a_module_file`), so this ordering is untested. — VERIFIED: traced bundle.rs:90 → bundle.rs:249 → bundle.rs:125 → interpreter.rs:2901/2910; no run needed, the emission order is fixed by the line-keyed insert. — Fix: make "declared" positional (only a declaration emitted before the import's insertion point counts), or hoist/reorder entry module declarations ahead of any insert, or refuse with a named ordering error.
+logs/phase-148.review.1.log:21:2. [MAJOR] src/bundle.rs:265 — Same root cause applied to nested declarations: `declared.extend(all_module_names(&program))` records a module file's nested modules *before* walking that file's own imports, so a dependency of the outer module is told the nested module is already available and is emitted first. Example: `Outer.rb` = `module Outer; import Helper; module Inner ... end; export all; end`, `Helper.rb` imports `Inner`. Visiting `Outer` adds `{Outer,Inner}` (line 265), then `visit("Helper")` skips `Inner` (line 249) and pushes `Helper` before `Outer` (lines 270–275). The resulting bundle runs `Helper`'s `import Inner` before `Outer` declares `Inner`, failing at run time with the sibling `modules/` removed. — Fix: same positional-declared fix; nested modules are not available until the enclosing declaration has been emitted/executed.
+logs/phase-148.review.1.log:25:4. [MAJOR] tests/bundle_test.rs:427 — `edge_bundle_empty_module_file_is_wrapped` is a 14th integration test that is absent from REPORT.md's "Tests added" inventory, while the Gates table records `cargo test --test bundle_test | 13 passed`. The prose also says "14 CLI/end-to-end tests". The gate count therefore does not match the shipped test set (14 `#[test]` fns in this file), indicating the gate result predates the final test file. This is a fake-completion/traceability gap. — Settle by rerunning `cargo test --test bundle_test` against the current tree and pasting the actual count; report as MAJOR until then.
+logs/phase-148.review.1.log:27:REVIEW VERDICT: FINDINGS 4
+logs/phase-148.review.2.log:14:FINDINGS:
+logs/phase-148.review.2.log:15:1. [MAJOR] src/bundle.rs:307 — A module file's nested `module` names are added to `known` before the file's imports are walked, but added to `declared` only after the whole file is emitted (lines 315–321). So any import reached while walking that file's imports that resolves to one of that file's own nested modules is rejected by the `known` check at line 290 with `unavailable_module`, even when the nested `module` statement executes before the import at run time (`src/interpreter.rs:1806-1823` runs a module body in source order). Concretely, `Outer.rb` = `module Outer / module Inner ... end / import Helper ... end` with `Helper.rb` importing `Inner` runs under `rb run` (Inner is declared before Helper loads) but `rb bundle` refuses it. The same flaw applies to the entry's own top-level module, because the loop visits a statement's imports before extending `declared` with that statement's declarations (src/bundle.rs:106-136). Why it matters: the bundler rejects valid, runnable programs, contradicting the REPORT's claim that it only refuses when the declaration "has not run". Fix: track intra-file ordering (walk body statements in order, adding each nested name to `declared` as its `module` statement is passed and visiting imports at their real position), or make the refusal message state the actual limitation. VERIFIED: traced `visit` at src/bundle.rs:302-321 together with interpreter module-body execution at src/interpreter.rs:1797-1829; no test exercises the nested-before-import order — the closest, `edge_bundle_nested_module_is_not_live_before_its_outer_module_runs` (tests/bundle_test.rs:601), uses the opposite order.
+logs/phase-148.review.2.log:17:2. [MAJOR] src/bundle.rs:234 — `collect_module_names` recurses only into `Statement::Module` bodies, while `collect_imports` (lines 178-214) descends into `If`, `Unless`, loops, `Function`, `Object`, and `Try`. A `module` declared inside any of those blocks is therefore never added to `known` or `declared`, so a later `import` of it either fails with `Cannot find module 'X'` (line 295) even though the declaration ran, or inlines a same-named file that then collides with the conditional declaration at run time (`Module 'X' is already declared`). Why it matters: the bundler can emit an artifact that cannot run, or reject a program that runs, for any module declared outside a module body. Fix: descend into all block-bearing statements in `collect_module_names`, or explicitly refuse a module declaration in a position the bundler cannot model. Not independently run; a test with `if true then module X ... end end` followed by `import X` would settle it.
+logs/phase-148.review.2.log:19:REVIEW VERDICT: FINDINGS 2
+logs/phase-148.review.3.log:20:FINDINGS:
+logs/phase-148.review.3.log:22:1. [BLOCKER] src/bundle.rs:313-315 — Module declarations inside `unless`, `if`/`else`, loops, functions, methods, objects and `test` bodies are treated as unconditionally live. `walk_statement` calls `walk_block` on every branch and body regardless of whether it can execute; `Statement::Module` then does `self.declared.insert(name.clone())` (src/bundle.rs:301-304), and `visit` short-circuits on `self.declared.contains(name)` (src/bundle.rs:214-217) without ever resolving/emitting the real module. Consequence: for a program whose module is declared only in a branch that does not run (or a function that is never called) while a same-named file exists under `modules/`, `rb run` loads the file and succeeds, but `rb bundle` reports `Bundled …` while dropping that file; the emitted artifact then fails at run time with `Cannot find module`. Even without a sibling file the bundler silently emits a non-runnable artifact instead of the named ordering error it promises elsewhere. Fix: only mark a declaration live when it is unconditionally executed in source order (top level, and module bodies already emitted); for conditional/deferred bodies either emit the resolved file as well or refuse with a named error rather than assuming it ran. VERIFIED: traced `walk_statement` `Unless`/`Test` (src/bundle.rs:313-315) → `Module` (src/bundle.rs:301-304) → `visit` early return (src/bundle.rs:214-217); the only conditional test uses `if 1 is 1` (tests/bundle_test.rs:695), so the unexecuted branch is never exercised.
+logs/phase-148.review.3.log:24:2. [MAJOR] src/bundle.rs:223-224,239 — The `known` set is populated from `all_module_names(program)`, which descends into function/loop/conditional/`test` bodies. A module name declared only inside a body that never runs is therefore treated as “declared somewhere,” so an `import Name` that `rb run` would satisfy by loading `modules/Name.rb` is refused at bundle time as an ordering error. This is a behaviour regression/false refusal on programs that run fine unbundled, from the same over-broad block walk. Fix: do not add declarations from non-unconditionally-executed blocks to `known`; only use them for diagnostics, or re-derive liveness from the same executed-position model used for `declared`.
+logs/phase-148.review.3.log:26:3. [MAJOR] tests/bundle_test.rs:690-723 — `edge_bundle_module_declared_inside_a_conditional_is_importable` only covers `if 1 is 1` (always true) with no same-named module file, so it cannot catch findings 1–2. Missing rows: declaration in the `else` branch that is not taken, declaration in an `unless`/loop that is skipped, declaration in a function that is never called, and each of those alongside a real `modules/<Name>.rb`. Fix: add tests asserting the bundle either inlines the file or fails with a named ordering error in these cases.
+logs/phase-148.review.3.log:28:REVIEW VERDICT: FINDINGS 3
+logs/phase-148.review.4.log:16:FINDINGS:
+logs/phase-148.review.4.log:17:1. [BLOCKER] src/bundle.rs:231 — An `import` that first runs inside a conditional/deferred block marks the module globally `emitted`, so a later unconditional `import` of the same module emits nothing. `visit` returns early at lines 231-233 when `self.emitted.contains(name)`, but `walk_conditional_block` (src/bundle.rs:323-332) restores only `declared`, never `emitted`/`state`, even though the module declaration was inserted inside the untaken branch. Repro: with `modules/A.rb` present and entry `if 1 is 2 then\n    import A\nend\nimport A\nsay A.foo()` , bundling puts `module A` only inside the `if`; removing `modules/` then running yields "Cannot find module 'A'", while the unbundled program (branch false, later import loads the file) works. This breaks a working program and contradicts the untaken-branch semantics the tests at tests/bundle_test.rs:727-899 rely on. Fix: make `emitted`/`state` position-aware like `declared` — do not let an emission inside a conditional/deferred block satisfy an import outside it (save/restore or re-emit at the first unconditional reach), and add an import-inside-conditional test. — VERIFIED: traced `walk_statement` Import -> `visit` (lines 231-233, 289-297) and `walk_conditional_block` (323-332); no existing test imports the same module both inside and after a conditional.
+logs/phase-148.review.4.log:19:2. [MAJOR] src/bundle.rs:255 — `known` is tested before `resolve`, so an unconditional `module X` declared *later* in the entry makes bundling refuse an import of `X` even when `modules/X.rb` exists and would be what `rb run` loads at that point. For entry `import A` / `module X ... end` where `A` imports `X`: the non-bundled run loads the file inside `A` (the declaration has not run yet), but `visit` errors with `unavailable_module` at line 256 before ever calling `resolve`. This is inconsistent with the conditional-declaration path, which explicitly lets a file stand in when a declaration is not live (comment at lines 259-266), and it rejects programs `rb run` accepts. Fix: attempt `resolve` first and, when a file exists, inline it; only report the ordering error when no file exists. Add a test with a later declaration plus a same-named file. — VERIFIED: traced `unconditional_module_names` (lines 145-152, collects later declarations regardless of order) and `visit` lines 255-268 (`known` check precedes `resolve`); no test exercises a later declaration with a file present.
+logs/phase-148.review.4.log:21:REVIEW VERDICT: FINDINGS 2
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat > /tmp/collide.rb <<'EOF'
+module A
+    module X
+        to value()
+            give back 42
+        end
+        export all
+    end
+    import X
+    to foo()
+        give back X.value()
+    end
+    export all
+end
+import A
+say A.foo()
+module X
+    to value()
+        give back 7
+    end
+    export all
+end
+say X.value()
+EOF
+target/debug/rb run /tmp/collide.rb; echo exit=$?
+Error: RuntimeError: Module 'X' is already declared
+  --> /tmp/collide.rb:16:1
+16 | module X
+   | ^
+exit=1
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "\.visit(" src | head
+src/bundle.rs:344:                    self.visit(&item.name, &mut batch)?;
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -31,8 +31,18 @@
+ struct Inlined {
+     source: String,
+ }
+ 
++/// The source changes a walk collects for one file: declarations to insert
++/// before a line, and import lines to rewrite when a module file has to be
++/// emitted under a fresh name to keep it from colliding with a declaration that
++/// runs later.
++#[derive(Default)]
++struct Edits {
++    inserts: BTreeMap<usize, String>,
++    replacements: BTreeMap<usize, String>,
++}
++
+ /// How far a module has been walked in the dependency graph.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum Visit {
+     Visiting,
+
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -96,19 +96,37 @@
+         emitted: HashSet::new(),
+         declared: HashSet::new(),
+         known: unconditional_module_names(&program).into_iter().collect(),
+         seen: all_module_names(&program).into_iter().collect(),
++        file_instances: HashMap::new(),
++        conditionally_emitted: HashSet::new(),
++        conditional_depth: 0,
++        guard_used: false,
++        next_fresh: 0,
+     };
+ 
+     // Each import is answered by module declarations inserted immediately
+     // before it, at the import's real position. Walking the entry's statements
+     // in source order is what lets a declaration a module body makes earlier in
+     // the body satisfy an import later in that same body: the declaration is
+     // live by the time the import runs, so it must be live while its importer
+     // is resolved too.
+-    let mut inserts: BTreeMap<usize, String> = BTreeMap::new();
+-    bundler.walk_block(&program.statements, &mut inserts)?;
+-    Ok(apply_inserts(&text, &inserts).0)
++    let mut edits = Edits::default();
++    bundler.walk_block(&program.statements, &mut edits)?;
++
++    // A module first reached on a path that may not run (or may run twice) is
++    // emitted behind a runtime guard, so a later unconditional import adds a
++    // second declaration without a second module body running. The guard reads
++    // one list, created before any statement so every block — module bodies
++    // included — can reach it.
++    if bundler.guard_used {
++        edits
++            .inserts
++            .entry(1)
++            .or_default()
++            .insert_str(0, "set __rb_bundle_loaded_modules to []\n");
++    }
++    Ok(apply_edits(&text, &edits).0)
+ }
+ 
+ /// The error for a module that is declared somewhere but not before the import
+ /// that reaches it.
+
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -247,8 +247,24 @@
+     /// bodies. Used only to name the ordering problem when no file can stand in
+     /// for a declaration that has not run; it never refuses a dependency a file
+     /// can answer.
+     seen: HashSet<String>,
++    /// The fresh declaration name a file-loaded module is emitted under while a
++    /// same-named declaration still has not run. Loading a module file and
++    /// declaring a module of the same name are two namespaces, so the bundle
++    /// keeps them apart instead of letting the later declaration collide.
++    file_instances: HashMap<String, String>,
++    /// Emitted names whose declaration has appeared behind a runtime guard.
++    /// A later unconditional emission of one of these must be guarded too, or
++    /// the branch that already ran the body would declare it twice.
++    conditionally_emitted: HashSet<String>,
++    /// How many blocks surrounding the current statement may not run, or may
++    /// run more than once.
++    conditional_depth: usize,
++    /// Whether any emission needed the shared runtime guard list.
++    guard_used: bool,
++    /// The next suffix used for a fresh file-instance module name.
++    next_fresh: u64,
+ }
+ 
+ impl Bundler<'_> {
+     /// Resolves `name` and folds it, and everything it imports, into `batch`.
+
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -270,53 +270,74 @@
+ /// Resolves `name` and folds it, and everything it imports, into `batch`.
+ ///
+ /// `batch` is the modules to emit before the statement being processed, in
+ /// dependency order. A module already emitted earlier is left out.
+-fn visit(&mut self, name: &str, batch: &mut Vec<Inlined>) -> Result<(), String> {
+-    if self.emitted.contains(name) {
+-        return Ok(());
+-    }
+-    match self.state.get(name) {
+-        Some(Visit::Done) => return Ok(()),
+-        Some(Visit::Visiting) => {
+-            return Err(format!("Circular import of module '{name}'"));
+-        }
+-        None => {}
+-    }
+-
++fn visit(&mut self, name: &str, batch: &mut Vec<Inlined>) -> Result<String, String> {
+     // A declaration owns its name, but only once it has run. A module the
+     // program or an already emitted file declared at or before this point
+     // is used as it is, even when a same-named file is still on disk, which
+     // is what makes the bundle hermetic.
+     if crate::stdlib::is_module(name) || self.declared.contains(name) {
+         self.state.insert(name.to_string(), Visit::Done);
+-        return Ok(());
++        return Ok(name.to_string());
+     }
+ 
+-    // The name is declared somewhere, just not yet. Reading a same-named
+-    // file here would only be overwritten by that later declaration (or
+-    // collide with it), so the declaration order is refused rather than
+-    // turned into a bundle that cannot run.
+-    if self.known.contains(name) {
+-        return Err(unavailable_module(name));
++    // A file this import already resolved is reused while its declaration
++    // is live. Once the later same-named declaration has run, the check
++    // above returns that declaration instead.
++    if let Some(instance) = self.file_instances.get(name).cloned() {
++        if self.emitted.contains(&instance) || self.declared.contains(&instance) {
++            return Ok(instance);
++        }
+     }
+ 
+     let Some(path) = self.resolve(name)? else {
+         // A name declared only on a path that may not run is not known to
+         // be live, so a file may stand in for it. With no file either, the
+         // declaration is the only answer and it is not live here: name the
+         // ordering problem instead of pretending the module is missing.
+-        if self.seen.contains(name) {
++        if self.known.contains(name) || self.seen.contains(name) {
+             return Err(unavailable_module(name));
+         }
+         return Err(format!("Cannot find module '{name}'"));
+     };
+ 
++    // A same-named declaration that has not run yet is a different
++    // namespace from the file `rb run` loads at this point. Emitting the
++    // file under its own name would collide with that later declaration,
++    // so the file gets a fresh name and the import that reaches it is
++    // rewritten to alias it back. A declaration that is live has already
++    // returned above; when no file exists, the ordering error below names
++    // the real problem.
++    let emitted_name = if self.known.contains(name) {
++        self.file_instances
++            .get(name)
++            .cloned()
++            .unwrap_or_else(|| self.fresh_module_name(name))
++    } else {
++        name.to_string()
++    };
++    if emitted_name != name {
++        self.file_instances
++            .insert(name.to_string(), emitted_name.clone());
++    }
++
++    if self.emitted.contains(&emitted_name) {
++        return Ok(emitted_name);
++    }
++    match self.state.get(&emitted_name) {
++        Some(Visit::Done) => return Ok(emitted_name),
++        Some(Visit::Visiting) => {
++            return Err(format!("Circular import of module '{name}'"));
++        }
++        None => {}
++    }
++
+     let source = vfs::read_to_string(&path)
+         .map_err(|error| format!("Cannot load module '{path}': {error}"))?;
+     let program = parse(&source, Path::new(&path))?;
+ 
+-    self.state.insert(name.to_string(), Visit::Visiting);
++    self.state.insert(emitted_name.clone(), Visit::Visiting);
+     // An unconditional declaration this file makes is known, even one
+     // nested in a module body, so a dependency that reaches it before its
+     // statement runs is refused as an ordering error rather than looked up
+     // as a missing file. A declaration in a conditional or deferred body is
+@@ -326,24 +347,51 @@
+     // Walk the file's own statements in order: a nested declaration that
+     // precedes an import is live when that import runs, so the modules the
+     // import needs are placed at the import inside this file, not before
+     // the whole declaration.
+-    let mut inserts = BTreeMap::new();
+-    self.walk_block(&program.statements, &mut inserts)?;
+-    self.state.insert(name.to_string(), Visit::Done);
+-    if self.emitted.insert(name.to_string()) {
++    let mut edits = Edits::default();
++    self.walk_block(&program.statements, &mut edits)?;
++    self.state.insert(emitted_name.clone(), Visit::Done);
++    if self.emitted.insert(emitted_name.clone()) {
+         // The file's declaration is now part of the emitted source, so its
+         // name and every nested module it declares are live for the
+-        // dependencies placed after it.
+-        let mut declared = vec![name.to_string()];
+-        declared.extend(unconditional_module_names(&program));
++        // dependencies placed after it. A renamed file's own declaration
++        // belongs to the fresh name, not the later original one.
++        let mut declared = vec![emitted_name.clone()];
++        let mut nested = unconditional_module_names(&program);
++        if emitted_name != name {
++            nested.retain(|declared| declared != name);
++        }
++        declared.extend(nested);
+         self.declared.extend(declared);
+-        let source = inline_source(name, &source, &program, &inserts)?;
++        let mut source = inline_source(name, &emitted_name, &source, &program, &edits)?;
++        if self.conditional_depth > 0 || self.conditionally_emitted.contains(&emitted_name) {
++            self.conditionally_emitted.insert(emitted_name.clone());
++            self.guard_used = true;
++            source = guard_source(&emitted_name, &source);
++        }
+         batch.push(Inlined { source });
+     }
+-    Ok(())
++    Ok(emitted_name)
+ }
+ 
++/// A declaration name no other module uses, for a file emitted beside a
++/// later same-named declaration.
++fn fresh_module_name(&mut self, name: &str) -> String {
++    loop {
++        self.next_fresh += 1;
++        let fresh = format!("__rb_bundle_file_{}_{}", self.next_fresh, name);
++        if !self.known.contains(&fresh)
++            && !self.seen.contains(&fresh)
++            && !self.declared.contains(&fresh)
++            && !self.emitted.contains(&fresh)
++            && !self.file_instances.values().any(|used| used == &fresh)
++        {
++            return fresh;
++        }
++    }
++}
++
+ /// Answers every import in `statements` at its real position, walking each
+ /// block a statement holds in source order.
+ ///
+ /// A module's declaration is added to `declared` after its body has been
+
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -399,42 +399,55 @@
+ /// import before it is still an ordering error.
+ fn walk_block(
+     &mut self,
+     statements: &[crate::parser::Stmt],
+-    inserts: &mut BTreeMap<usize, String>,
++    edits: &mut Edits,
+ ) -> Result<(), String> {
+     for stmt in statements {
+-        self.walk_statement(stmt, inserts)?;
++        self.walk_statement(stmt, edits)?;
+     }
+     Ok(())
+ }
+ 
+ /// Walks a block whose statements may not run at all, or may run more than
+-/// once, leaving the declarations visible afterwards exactly as they were
+-/// before it: a declaration inside the block is live only for imports in
+-/// that same block.
++/// once, leaving what is visible afterwards exactly as it was before it: a
++/// declaration inside the block is live only for imports in that same
++/// block, and an emission inside it does not satisfy a later import outside
++/// it.
+ fn walk_conditional_block(
+     &mut self,
+     statements: &[crate::parser::Stmt],
+-    inserts: &mut BTreeMap<usize, String>,
++    edits: &mut Edits,
+ ) -> Result<(), String> {
+-    let outer = self.declared.clone();
+-    self.walk_block(statements, inserts)?;
+-    self.declared = outer;
+-    Ok(())
++    let outer_declared = self.declared.clone();
++    let outer_emitted = self.emitted.clone();
++    let outer_state = self.state.clone();
++    self.conditional_depth += 1;
++    let walked = self.walk_block(statements, edits);
++    self.conditional_depth -= 1;
++    self.declared = outer_declared;
++    self.emitted = outer_emitted;
++    self.state = outer_state;
++    walked
+ }
+ 
+ /// Answers the imports of one statement and descends into its blocks.
+ fn walk_statement(
+     &mut self,
+     stmt: &crate::parser::Stmt,
+-    inserts: &mut BTreeMap<usize, String>,
++    edits: &mut Edits,
+ ) -> Result<(), String> {
+     match &stmt.statement {
+         Statement::Import(items) => {
+             let mut batch = Vec::new();
++            let mut bindings = Vec::new();
++            let mut rewritten = false;
+             for item in items {
+-                self.visit(&item.name, &mut batch)?;
++                let emitted = self.visit(&item.name, &mut batch)?;
++                if emitted != item.name {
++                    rewritten = true;
++                }
++                bindings.push((item, emitted));
+             }
+             if !batch.is_empty() {
+                 let mut chunk = String::new();
+                 for module in &batch {
+@@ -443,13 +456,34 @@
+                         chunk.push('\n');
+                     }
+                     chunk.push('\n');
+                 }
+-                inserts.entry(stmt.span.line).or_default().push_str(&chunk);
++                edits.inserts.entry(stmt.span.line).or_default().push_str(&chunk);
+             }
++            if rewritten {
++                let mut line = String::from("import ");
++                for (index, (item, emitted)) in bindings.iter().enumerate() {
++                    if index > 0 {
++                        line.push_str(", ");
++                    }
++                    line.push_str(emitted);
++                    let alias = item.alias.clone().or_else(|| {
++                        if emitted != &item.name {
++                            Some(item.name.clone())
++                        } else {
++                            None
++                        }
++                    });
++                    if let Some(alias) = alias {
++                        line.push_str(" as ");
++                        line.push_str(&alias);
++                    }
++                }
++                edits.replacements.insert(stmt.span.line, line);
++            }
+         }
+         Statement::Module { name, body } => {
+-            self.walk_block(body, inserts)?;
++            self.walk_block(body, edits)?;
+             self.declared.insert(name.clone());
+         }
+         Statement::If {
+             then_branch,
+@@ -458,20 +492,28 @@
+         } => {
+             // Each branch is a path of its own: a declaration inside it is
+             // live for imports later in the same branch, but only the
+             // declarations both branches make are live after the `if`.
+-            let outer = self.declared.clone();
+-            self.walk_block(then_branch, inserts)?;
++            let outer_declared = self.declared.clone();
++            let outer_emitted = self.emitted.clone();
++            let outer_state = self.state.clone();
++            self.conditional_depth += 1;
++            self.walk_block(then_branch, edits)?;
+             let then_declared = self.declared.clone();
+-            self.declared = outer.clone();
+-            self.walk_block(else_branch, inserts)?;
++            self.declared = outer_declared.clone();
++            self.emitted = outer_emitted.clone();
++            self.state = outer_state.clone();
++            self.walk_block(else_branch, edits)?;
+             let else_declared = self.declared.clone();
+-            self.declared = outer;
++            self.conditional_depth -= 1;
++            self.declared = outer_declared;
+             self.declared
+                 .extend(then_declared.intersection(&else_declared).cloned());
++            self.emitted = outer_emitted;
++            self.state = outer_state;
+         }
+         Statement::Unless { body, .. } | Statement::Test { body, .. } => {
+-            self.walk_conditional_block(body, inserts)?;
++            self.walk_conditional_block(body, edits)?;
+         }
+         Statement::ForEach { body, .. }
+         | Statement::ForRange { body, .. }
+         | Statement::Repeat { body, .. }
+@@ -479,9 +521,9 @@
+         | Statement::While { body, .. }
+         | Statement::Function { body, .. }
+         | Statement::Method { body, .. }
+         | Statement::Object { body, .. } => {
+-            self.walk_conditional_block(body, inserts)?;
++            self.walk_conditional_block(body, edits)?;
+         }
+         Statement::Try {
+             body,
+             catch_body,
+@@ -490,15 +532,11 @@
+         } => {
+             // A declaration in the body or the handler may not have run
+             // when control leaves the `try`. Only the `finally` body always
+             // runs, so only its declarations are live afterwards.
+-            self.walk_conditional_block(body, inserts)?;
+-            self.walk_conditional_block(catch_body, inserts)?;
+-            let outer = self.declared.clone();
+-            self.walk_block(finally_body, inserts)?;
+-            let finally_declared = self.declared.clone();
+-            self.declared = outer;
+-            self.declared.extend(finally_declared);
++            self.walk_conditional_block(body, edits)?;
++            self.walk_conditional_block(catch_body, edits)?;
++            self.walk_block(finally_body, edits)?;
+         }
+         _ => {}
+     }
+     Ok(())
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn inline_source\|fn apply_inserts\|fn force_export_all\|fn wrap_module\|inline_source(\|apply_inserts(" src/bundle.rs
+366:            let mut source = inline_source(name, &emitted_name, &source, &program, &edits)?;
+573:fn inline_source(
+579:    let (rewritten, line_map) = apply_inserts(source, inserts);
+615:fn apply_inserts(source: &str, inserts: &BTreeMap<usize, String>) -> (String, Vec<usize>) {
+634:fn wrap_module(name: &str, source: &str) -> String {
+648:fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> String {
+[0m
+[0m→ [0mRead src/bundle.rs[90m [offset=555, limit=100][0m
+[0m
+[0m← [0mEdit src/bundle.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bundle.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bundle.rs
+@@ -561,35 +561,45 @@
+             .find(|path| vfs::is_file(path)))
+     }
+ }
+ 
+-/// The source that declares module `name` in a bundle.
++/// The source that declares module `emitted_name` in a bundle.
+ ///
+-/// A module file that already declares the module under its own name is kept,
+-/// with its `export` widened to `export all`: loading a module file publishes
+-/// every name it declares, whatever its `export` says, so a subset export would
+-/// make the bundle offer fewer members than `rb run` did. A bare file — the
+-/// other spelling `module_body` accepts — is wrapped for the same reason, with
+-/// the same `export all`.
++/// `name` is the import spelling: a file that already declares the module under
++/// it is kept, with its `export` widened to `export all`, so loading it
++/// publishes every name it declares whatever its own `export` says. A bare file
++/// — the other spelling `module_body` accepts — is wrapped for the same reason.
++///
++/// When `emitted_name` differs, the file is sitting beside a same-named
++/// declaration that has not run yet. The declaration is renamed to the fresh
++/// name so the two namespaces do not collide; the import that reaches the file
++/// was rewritten to alias the fresh name back to `name`.
+ fn inline_source(
+     name: &str,
++    emitted_name: &str,
+     source: &str,
+     program: &Program,
+-    inserts: &BTreeMap<usize, String>,
++    edits: &Edits,
+ ) -> Result<String, String> {
+-    let (rewritten, line_map) = apply_inserts(source, inserts);
++    let (mut rewritten, line_map) = apply_edits(source, edits);
+     match program.statements.as_slice() {
+-        [] => Ok(wrap_module(name, &rewritten)),
++        [] => Ok(wrap_module(emitted_name, &rewritten)),
+         [stmt] => match &stmt.statement {
+             Statement::Module {
+                 name: declared, ..
+-            } if declared == name => Ok(force_export_all(&rewritten, program, &line_map)),
++            } if declared == name => {
++                if emitted_name != name {
++                    rewritten =
++                        rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
++                }
++                Ok(force_export_all(&rewritten, program, &line_map))
++            }
+             Statement::Module {
+                 name: declared, ..
+             } => Err(format!(
+                 "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
+             )),
+-            _ => Ok(wrap_module(name, &rewritten)),
++            _ => Ok(wrap_module(emitted_name, &rewritten)),
+         },
+         _ => {
+             let declares_module = program
+                 .statements
+@@ -599,38 +609,95 @@
+                 Err(format!(
+                     "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
+                 ))
+             } else {
+-                Ok(wrap_module(name, &rewritten))
++                Ok(wrap_module(emitted_name, &rewritten))
+             }
+         }
+     }
+ }
+ 
+-/// Places each `inserts` chunk immediately before its original one-based line,
+-/// following the source's line order.
++/// Places each insertion immediately before its original one-based line, and
++/// replaces a line an import rewrite chose, following the source's line order.
+ ///
+ /// Also returns, for each original line, the one-based line it ends up on after
+-/// the insertions, so a later rewrite that knows an original line (an
+-/// `export`) can still find it in the shifted text.
+-fn apply_inserts(source: &str, inserts: &BTreeMap<usize, String>) -> (String, Vec<usize>) {
++/// the insertions, so a later rewrite that knows an original line (an `export`
++/// or a module declaration) can still find it in the shifted text.
++fn apply_edits(source: &str, edits: &Edits) -> (String, Vec<usize>) {
+     let mut rewritten = String::new();
+     let mut line_map = Vec::new();
+     let mut next_line = 1usize;
+     for (index, line) in source.lines().enumerate() {
+         let original = index + 1;
+-        if let Some(chunk) = inserts.get(&original) {
++        if let Some(chunk) = edits.inserts.get(&original) {
+             next_line += chunk.matches('\n').count();
+             rewritten.push_str(chunk);
+         }
+         line_map.push(next_line);
+-        rewritten.push_str(line);
+-        rewritten.push('\n');
++        if let Some(replacement) = edits.replacements.get(&original) {
++            let indent: String = line
++                .chars()
++                .take_while(|character| character.is_whitespace())
++                .collect();
++            rewritten.push_str(&indent);
++            rewritten.push_str(replacement);
++            rewritten.push('\n');
++        } else {
++            rewritten.push_str(line);
++            rewritten.push('\n');
++        }
+         next_line += 1;
+     }
+     (rewritten, line_map)
+ }
+ 
++/// Rewrites a module declaration's keyword line to the fresh name a file is
++/// emitted under.
++fn rename_module_declaration(
++    source: &str,
++    line_map: &[usize],
++    original_line: usize,
++    emitted_name: &str,
++) -> String {
++    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
++    let line = line_map
++        .get(original_line.saturating_sub(1))
++        .copied()
++        .unwrap_or(original_line);
++    if let Some(index) = line.checked_sub(1) {
++        if index < lines.len() {
++            let indent: String = lines[index]
++                .chars()
++                .take_while(|character| character.is_whitespace())
++                .collect();
++            lines[index] = format!("{indent}module {emitted_name}");
++        }
++    }
++    let mut text = lines.join("\n");
++    text.push('\n');
++    text
++}
++
++/// Wraps a module whose declaration may run on a path that is not taken, or
++/// more than once, so its body runs exactly once even when a later import adds
++/// another copy of the declaration.
++fn guard_source(emitted_name: &str, source: &str) -> String {
++    let key = emitted_name.replace('\\', "\\\\").replace('"', "\\\"");
++    let mut guarded = String::new();
++    guarded.push_str("if not (\"");
++    guarded.push_str(&key);
++    guarded.push_str("\" is in __rb_bundle_loaded_modules) then\n");
++    guarded.push_str("append(\"__rb_bundle_loaded_modules\", \"");
++    guarded.push_str(&key);
++    guarded.push_str("\")\n");
++    guarded.push_str(source);
++    if !guarded.ends_with('\n') {
++        guarded.push('\n');
++    }
++    guarded.push_str("end\n");
++    guarded
++}
++
+ /// Wraps a bare module file's declarations in `module name ... export all end`.
+ fn wrap_module(name: &str, source: &str) -> String {
+     format!(
+         "module {name}\n{}\n    export all\nend\n",
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "apply_inserts\|inline_source(\|BTreeMap<usize, String>" src/bundle.rs
+41:    inserts: BTreeMap<usize, String>,
+42:    replacements: BTreeMap<usize, String>,
+366:            let mut source = inline_source(name, &emitted_name, &source, &program, &edits)?;
+576:fn inline_source(
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo build --bin rb 2>&1 | tail -60
+[1m[92m   Compiling[0m redblue v0.8.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 4.77s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && rm -rf /tmp/f1 && mkdir -p /tmp/f1/modules && cat > /tmp/f1/modules/A.rb <<'EOF'
+module A
+    to foo()
+        give back 5
+    end
+    export all
+end
+EOF
+cat > /tmp/f1/main.rb <<'EOF'
+if 1 is 2 then
+    import A
+end
+import A
+say A.foo()
+EOF
+target/debug/rb bundle /tmp/f1/main.rb -o /tmp/f1/bundle.rb && rm -rf /tmp/f1/modules && target/debug/rb run /tmp/f1/bundle.rb; echo "exit=$?"; echo "--- bundle ---"; cat /tmp/f1/bundle.rb
+cat > /tmp/f1/main2.rb <<'EOF'
+if 1 is 1 then
+    import A
+end
+import A
+say A.foo()
+EOF
+cat > /tmp/f1/modules/A.rb <<'EOF'
+module A
+    to foo()
+        give back 5
+    end
+    export all
+end
+EOF
+target/debug/rb bundle /tmp/f1/main2.rb -o /tmp/f1/bundle2.rb && rm -rf /tmp/f1/modules && target/debug/rb run /tmp/f1/bundle2.rb; echo "exit2=$?"; echo "--- bundle2 ---"; cat /tmp/f1/bundle2.rb
+Bundled /tmp/f1/main.rb -> /tmp/f1/bundle.rb
+5
+exit=0
+--- bundle ---
+set __rb_bundle_loaded_modules to []
+if 1 is 2 then
+if not ("A" is in __rb_bundle_loaded_modules) then
+append("__rb_bundle_loaded_modules", "A")
+module A
+    to foo()
+        give back 5
+    end
+    export all
+end
+end
+
+    import A
+end
+module __rb_bundle_file_1_A
+    to foo()
+        give back 5
+    end
+    export all
+end
+
+import __rb_bundle_file_1_A as A
+say A.foo()
+/bin/bash: line 24: /tmp/f1/modules/A.rb: No such file or directory
+Error: Cannot find module 'A'
+cat: /tmp/f1/bundle2.rb: No such file or directory
+exit2=1
+--- bundle2 ---
+[0m
+timestamp=2026-12-05T08:19:17.108Z level=ERROR run=7c5c717e message="stream error" providerID=opencode modelID=deepseek-v4.1-flash-free session.id=ses_dbac14434ffebMSAYYt72hAGHX small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"
+[0m
+> build · big-pickle
+[0m
+timestamp=2026-12-05T08:39:26.762Z level=ERROR run=1d46375f message="stream error" providerID=opencode modelID=big-pickle session.id=ses_dbaa454c4ffepG85bJfiBInsaN small=false agent=build mode=primary error.error="AI_APICallError: Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"
+timestamp=2026-12-05T08:59:45.664Z level=ERROR run=562d8d45 message="share subscriber failed" type=message.updated cause="Cause([Fail(ProviderModelNotFoundError: Model not found: opencode/glm-5.3-flash-free. Did you mean: deepseek-v4.1-flash-free, glm-5.3-flash, hy4-flash-free?)])"
+timestamp=2026-12-05T08:59:45.680Z level=ERROR run=562d8d45 message=failed ref=err_220634f4 error="ProviderModelNotFoundError: Model not found: opencode/glm-5.3-flash-free. Did you mean: deepseek-v4.1-flash-free, glm-5.3-flash, hy4-flash-free?" cause="ProviderModelNotFoundError: Model not found: opencode/glm-5.3-flash-free. Did you mean: deepseek-v4.1-flash-free, glm-5.3-flash, hy4-flash-free?\n    at <anonymous> (/$bunfs/root/chunk-263hs7e1.js:439:94601)\n    at SessionPrompt.getModel (/$bunfs/root/chunk-1tgfzv4s.js:1142:11505)\n    at SessionPrompt.getModel (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:908)\n    at SessionPrompt.run (/$bunfs/root/chunk-1tgfzv4s.js:1142:15339)\n    at SessionPrompt.run (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:10503)\n    at SessionRunState.ensureRunning (/$bunfs/root/chunk-1tgfzv4s.js:1142:15308)\n    at SessionRunState.ensureRunning (definition) (/$bunfs/root/chunk-1tgfzv4s.js:2:8188)\n    at SessionPrompt.loop (/$bunfs/root/chunk-1tgfzv4s.js:1142:10225)\n    at SessionPrompt.loop (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:15244)\n    at SessionPrompt.prompt (/$bunfs/root/chunk-931pm90j.js:4:13297)\n    at SessionPrompt.prompt (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:9844)"
+[91m[1mError: [0m{
+  "name": "UnknownError",
+  "data": {
+    "message": "Unexpected server error. Check server logs for details.",
+    "ref": "err_220634f4"
+  }
+}
+timestamp=2026-12-05T09:00:01.206Z level=ERROR run=5a32fd51 message="share subscriber failed" type=message.updated cause="Cause([Fail(ProviderModelNotFoundError: Model not found: opencode/beam-free. Did you mean: deepseek-v4.1-flash-free, flint-40b-free, hy4-flash-free?)])"
+timestamp=2026-12-05T09:00:01.220Z level=ERROR run=5a32fd51 message=failed ref=err_63750f07 error="ProviderModelNotFoundError: Model not found: opencode/beam-free. Did you mean: deepseek-v4.1-flash-free, flint-40b-free, hy4-flash-free?" cause="ProviderModelNotFoundError: Model not found: opencode/beam-free. Did you mean: deepseek-v4.1-flash-free, flint-40b-free, hy4-flash-free?\n    at <anonymous> (/$bunfs/root/chunk-263hs7e1.js:439:94601)\n    at SessionPrompt.getModel (/$bunfs/root/chunk-1tgfzv4s.js:1142:11505)\n    at SessionPrompt.getModel (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:908)\n    at SessionPrompt.run (/$bunfs/root/chunk-1tgfzv4s.js:1142:15339)\n    at SessionPrompt.run (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:10503)\n    at SessionRunState.ensureRunning (/$bunfs/root/chunk-1tgfzv4s.js:1142:15308)\n    at SessionRunState.ensureRunning (definition) (/$bunfs/root/chunk-1tgfzv4s.js:2:8188)\n    at SessionPrompt.loop (/$bunfs/root/chunk-1tgfzv4s.js:1142:10225)\n    at SessionPrompt.loop (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:15244)\n    at SessionPrompt.prompt (/$bunfs/root/chunk-931pm90j.js:4:13297)\n    at SessionPrompt.prompt (definition) (/$bunfs/root/chunk-1tgfzv4s.js:1142:9844)"
+[91m[1mError: [0m{
+  "name": "UnknownError",
+  "data": {
+    "message": "Unexpected server error. Check server logs for details.",
+    "ref": "err_63750f07"
+  }
+}
