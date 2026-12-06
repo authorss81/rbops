@@ -1,25 +1,34 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m→ [0mRead tests/phase_149_value_size_test.rs[90m [limit=200][0m
-[0m✱ [0mGrep "pub enum Value|Box<|struct ObjectValue|impl PartialEq for Value|impl Hash for Value|fn type_name"[90m in src/value.rs · 30 matches[0m
+[0m→ [0mRead tests/phase_149_value_size_test.rs
 [0m→ [0mRead src/value.rs[90m [offset=400, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=600, limit=200][0m
-[0m→ [0mRead tests/phase_088_value_contract_test.rs[90m [limit=200][0m
-[0m→ [0mRead tests/numeric_edge_test.rs[90m [limit=200][0m
-[0m✱ [0mGrep "Value::Date|Value::Duration|Value::Decimal|Value::Object|Value::Builtin|Value::Text|Box::new"[90m in src/runtime.rs · 100 matches[0m
-[0m✱ [0mGrep "unwrap_or_default|\.unwrap\(\)|panic!\(|unreachable!|todo!|unimplemented!"[90m in src · 100 matches[0m
-[0m✱ [0mGrep "#\[ignore\]|// skip|assert!\(result\.is_ok\(\)\)|size_of::<Value>\(\) <= 16|size_of::<Value>\(\) == 8"[90m in tests · 11 matches[0m
-[0m✱ [0mGrep "fn json_stringify|Value::Decimal\(|Value::Date\(|Value::Duration\("[90m in src · 100 matches[0m
-[0m→ [0mRead src/runtime.rs[90m [limit=90, offset=2280][0m
-[0m→ [0mRead src/runtime.rs[90m [limit=60, offset=3360][0m
-[0m→ [0mRead src/repl/weight.rs[90m [limit=200][0m
-[0m→ [0mRead src/runtime.rs[90m [limit=60, offset=360][0m
+I'll inspect the actual code rather than trust the REPORT. Let me start with the size test and the `Value` definition.
+[0m✱ [0mGrep "16 B|112 B|7\.0\\times|Representation Size"[90m in docs/PERFORMANCE_HISTORY.md · 3 matches[0m
+[0m→ [0mRead tests/time_builtin_test.rs[90m [offset=175, limit=80][0m
+The size acceptance is genuinely pinned. Now let me check the performance documentation inconsistency and the rewritten time tests.
+[0m✱ [0mGrep "phase-088|phase_088|088"[90m in . · 0 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=120, offset=600][0m
+[0m→ [0mRead docs/PERFORMANCE_HISTORY.md[90m [limit=45, offset=18][0m
+[0m✱ [0mGrep "kinds\(|\.kinds\("[90m in src · 50 matches[0m
+[0m→ [0mRead src/repl/weight.rs[90m [limit=70, offset=1][0m
+The size acceptance is real, but the shipped layout allocates on every primitive. Let me check the risky `kinds()` slice-pattern helper and whether it can misalign with the original slice.
+[0m→ [0mRead src/bytecode/format.rs[90m [limit=55, offset=778][0m
+[0m→ [0mRead src/value.rs[90m [limit=100, offset=716][0m
+Now let me verify the native-backend study test and the `Display`/`type_name` delegation for correctness.
+[0m→ [0mRead src/value.rs[90m [limit=67, offset=809][0m
+[0m✱ [0mGrep "Value::Number\("[90m in src · 100 matches[0m
+[0m✱ [0mGrep "impl Clone for Value\b|impl Clone for ValueKind|fn clone\("[90m in src · 0 matches[0m
+[0m✱ [0mGrep "\.clone\(\)|Value: Clone"[90m in src · 100 matches[0m
+A key issue: `Value` derives `Clone` over `Box<ValueKind>`, which deep-clones. Let me confirm there is no manual `Clone` override.
 FINDINGS:
-1. [BLOCKER] src/value.rs:412 — `Value` is still 16 bytes (one inline payload word + discriminant), not the 8-byte authoritative acceptance; the phase's own `ACCEPTANCE_STATUS.md` and `REPORT.md` admit "NOT MET — phase remains open" — a green `verify.sh` does not read the manifest `accept`, so this incomplete phase must not be marked done — implement the 8-byte manual-tagged `struct Value(u64)` (tracked as phase-149b) or have the pipeline formally re-scope the manifest acceptance; a markdown file cannot waive it — VERIFIED: read `src/value.rs:412-434` (widest inline payload is `f64`/`Box`, so 8-byte payload + discriminant = 16) and `tests/phase_149_value_size_test.rs:19-22`, which asserts only `size_of::<Value>() <= 16`.
 
-2. [MAJOR] tests/phase_149_value_size_test.rs:20 — the only size test asserts `<= 16`, so it stays green even if the 8-byte target is never implemented; it cannot police the acceptance and a future green gate will look like proof of completion — change it (or add a sibling test) to assert `size_of::<Value>() == 8` so the unmet target fails loudly, or teach `verify.sh` to enforce the manifest `accept` field.
+1. [BLOCKER] src/value.rs:450-451 (with `ValueKind` at src/value.rs:418) — `Value` is `#[derive(Clone)] pub struct Value(Box<ValueKind>)`, and `ValueKind` also derives `Clone`. `derive(Clone)` on a `Box<T>` deep-clones `T` and allocates a new box, so **every** `Value::clone()` now performs a heap allocation (and for `Text(Box<String>)` also clones the inner string buffer). The value-model comment at src/value.rs:541-548 states "Every value a program binds is copied when it is read — a variable read, an argument, a returned value"; there are many such clones in the hot paths (e.g. src/interpreter.rs:1453,1505,2618,3386). Previously (`Value` as an inline enum) cloning a `Number`/`YesNo`/`Nothing` was a plain copy with no allocation, so this change adds an allocation to the most common operation in the interpreter/VM. That is the opposite of what a Phase-149 "compression/optimization" is supposed to do, and the only benchmark recorded for the phase was taken on the *earlier* payload-boxing layout (see finding 2), so this cost is unmeasured. Concrete fix: back the handle with `Arc<ValueKind>` (cheap refcount clone, `Arc::make_mut` for the few `kind_mut`/`append` writers) or write a manual `Clone` that shares rather than deep-copies, then re-benchmark. VERIFIED: traced `Value(Box<ValueKind>)` at 451 + `#[derive(Clone)]` at 450/418 → `Box<T>: Clone` clones `T` and allocates; confirmed no manual `impl Clone for Value` exists (grep returned none) and constructors allocate via `from_kind` → `Box::new` at 586-588.
 
-3. [MINOR] src/repl/weight.rs:52 — `Date` and `Duration` are now `Box`-allocated payloads but the `.mem` walk still charges them 0 bytes, while `Decimal` (line 59-61) is charged `size_of::<Decimal>()`; the memory report therefore under-reports the heap allocations this phase introduced — add `size_of::<NaiveDateTime>()` / `size_of::<TimeDelta>()` in that arm.
+2. [MAJOR] docs/PERFORMANCE_HISTORY.md:23 — the Phase-149 row advertises a `1.15×` speedup and "3,748 tests identical" as the phase result, but the §3 "Timing caveat" in this same file states the wall-clock table "was measured during the payload-boxing step, before the final one-word handle landed ... those numbers are not presented as the final layout's timings." So the numbers published for the shipped artifact are for a superseded layout, and the final 8-byte handle was never measured. AGENTS.md's mandatory Performance Protocol requires measuring the actual change before/after on the same machine. (The test count also disagrees with the REPORT's "3752 passed".) Concrete fix: run the back-to-back `rb-bench` comparison against the shipped handle and record it, or explicitly label the row as the superseded intermediate and add a real §3 entry for the shipped code. VERIFIED: read line 23 and the §3 timing caveat quoted in the change set.
 
-REVIEW VERDICT: FINDINGS 3
+3. [MINOR] docs/PERFORMANCE_HISTORY.md:38 — the "Representation Size Ladder" row reports Phase 149 as `After 16 B` / `7.0× (85.7% smaller)`, which contradicts the authoritative acceptance, `src/value.rs:443-451`, and this file's own §3 ("after: `size_of::<Value>() = 8`"). For 112 B → 8 B the correct figures are `14×` / `92.9% smaller`. Concrete fix: correct the row to 8 B / 14×. VERIFIED: read line 38 and the enum/handle docs.
+
+4. [MINOR] src/value.rs:810-815 vs tests/phase_149_value_size_test.rs:152-159 — the doc comment claims `Value::number(n, span)` is "the one door every computed number goes through, so NaN, infinity and -infinity cannot enter `Value::Number` silently", yet `Value::Number(f64)` is a public unguarded constructor used directly throughout `runtime.rs`/`stdlib.rs`, and this phase's new test `edge_numeric_boundaries_survive_the_handle` explicitly stores `f64::INFINITY`/`NEG_INFINITY` through it and asserts they round-trip. Either the invariant statement is false or the constructor should reject non-finite values. Concrete fix: correct the comment (the guarded door is `Value::number`) and, if the invariant is intended, add a refusal test using `Value::number`. VERIFIED: read value.rs:810-818 and the test at 150-176.
+
+REVIEW VERDICT: FINDINGS 4
