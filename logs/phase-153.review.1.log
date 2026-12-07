@@ -1,0 +1,33 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m
+[0m✱ [0mGrep "collect_cycles|collect_then|CycleCell|CycleRegistry|force_insert"[90m 37 matches[0m
+[0m✱ [0mGrep "fn (kind|collect_cycles|collect_then|register|trial|clear_edges|outgoing|children|edges)"[90m in src/value.rs · 15 matches[0m
+I'll inspect the core collector implementation and its tests, focusing on correctness and safety of the trial-deletion logic.
+[0m→ [0mRead src/value.rs[90m [offset=1440, limit=200][0m
+Reading the collector implementation in value.rs (the heart of this phase).
+[0m→ [0mRead src/value.rs[90m [limit=140, offset=1640][0m
+[0m→ [0mRead src/value.rs[90m [limit=70, offset=1260][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=200][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=200, limit=41][0m
+[0m✱ [0mGrep "fn identity|struct SmallList|impl SmallList"[90m in src/value.rs · 4 matches[0m
+[0m✱ [0mGrep "run_statements"[90m 3 matches[0m
+Reading remaining tests plus `SmallList::identity` and `run_statements` call sites to check integration and frequency.
+[0m→ [0mRead src/value.rs[90m [limit=175, offset=940][0m
+[0m✱ [0mGrep "impl Drop for Value|pub fn record\(|pub fn list\(|pub fn list_with|type Shared"[90m in src/value.rs · 7 matches[0m
+[0m→ [0mRead src/interpreter.rs[90m [limit=60, offset=1865][0m
+Checking constructors and whether a `Drop` impl prunes the registry, plus the interpreter entry points.
+[0m→ [0mRead src/value.rs[90m [limit=24, offset=1378][0m
+FINDINGS:
+
+1. [BLOCKER] src/value.rs:1546 — The cycle registry grows without bound for the entire duration of a run: `register_cycle_node` unconditionally `push`es a `Weak` for every list/record/object/closure created (via `Value::from_kind`, src/value.rs:1301-1304), there is no `Drop for Value` that removes an entry (none exists), and the only pruning is `collect_cycles`'s `mem::take` (src/value.rs:1633, 1719-1724). But `collect_cycles` runs only once at the end of a top-level run (src/interpreter.rs:1951, src/bytecode/vm.rs:1363). So a program that creates many cycle-capable values in a loop accumulates 16-byte dead `Weak` entries (spilling into the `Vec` after 1,024) proportionally to *total allocations*, even though almost all are freed by reference counting immediately. This is a new, user-reachable memory leak/OOM regression and makes end-of-run collection O(total-ever-created), directly contradicting the "bounded" claim. Concrete fix: compact the registry (`retain(|w| w.strong_count() > 0)`) when the spill grows or on a cadence, or remove a node's entry on drop. VERIFIED: traced `from_kind`→`register_cycle_node` (value.rs:1301-1304, 1546-1549), `CycleNodes::push` (1500-1507, no removal), absence of any `Drop for Value` (grep returned none), and the sole call sites (interpreter.rs:1951, vm.rs:1363).
+
+2. [MAJOR] tests/phase_153_cycle_collector_test.rs:103 — The "deep cycle" test does not actually build a cycle, so it does not exercise the deep-cycle work-list path it claims to. At line 103 the closing node is built as `Value::Record(top_fields)`, sharing the *same* `Arc<Fields>` as the bottom node. When `cursor.set_field` then calls `kind_mut` and `Shared::make_mut(fields)` (src/value.rs:1282-1288, `Shared = Arc` at 576), `Arc::make_mut` sees the >1 count and clones the map for the bottom node, so the new closing node gets the old *empty* map and becomes a leaf. The chain stays acyclic and reference counting alone frees it on `drop(root)`, meaning this test passes even with no collector. This is precisely a "test that cannot fail" for the claimed behavior, and the REPORT's "5,000-link cyclic chain collected by the work list" coverage is false. Fix: construct the closing edge so it targets the existing bottom node (e.g. reuse the bottom `Value`, or use the same force-insert/`Arc::get_mut` bypass as the two-record test) and assert the watch stays alive until `collect_cycles`, then dies. This would also settle it: confirm whether `set_field` uses `Shared::make_mut` (I could not read its body within budget); if it mutates the shared map in place, the test *is* a self-cycle and this finding is void.
+
+3. [MAJOR] src/interpreter.rs:1951 — The new integration branches (this line and src/bytecode/vm.rs:1363) have no test. Every test in `tests/phase_153_cycle_collector_test.rs` calls `collect_cycles()` directly (lines 130, 144, 162, 181, 189, 204, 211, 224, 237) and never observes a real language-level `run` reclaiming a cycle. Core wiring is therefore untested: nothing pins that the returned value is held as a root across `collect_then`, that the interpreter's globals stay alive at that point, or that `collect_then` is actually reached. A regression there would pass the whole phase suite. Fix: add a test that builds a cycle through the interpreter, drops it, runs to completion, and asserts the `Weak<Fields>` can no longer upgrade.
+
+4. [MINOR] src/interpreter.rs:1948 — Collection is skipped on the error path: `result = self.execute_statement(statement)?` returns early from `run_statements` before the `collect_then` at line 1951, and the bytecode side `result.map(...)` (vm.rs:1363) likewise skips collection on `Err`. A run that fails after allocating unreachable cycles leaves them leaked until some later host call. Fix: run collection on both `Ok` and `Err` (e.g. wrap the whole `run_statements`/`run` result in `collect_then`).
+
+5. [MINOR] src/value.rs:1282 — `kind_mut` only calls `register_cycle_node` in the copy branch (line 1286). When `Arc::strong_count == 1` it mutates in place without re-registering, so a public-API host that starts from a non-cycle kind (e.g. `Value::Nothing()`) and assigns `ValueKind::Record(...)`/`List(...)` through `kind_mut` creates a cycle-capable node that the collector will never see. Unlikely from the current language surface, but it is a public method and breaks the stated "every candidate is registered" invariant. Fix: after mutating, register whenever `is_cycle_node` is true.
+
+REVIEW VERDICT: FINDINGS 5
