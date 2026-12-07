@@ -1,32 +1,24 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m✱ [0mGrep "collect_cycles|collect_then|CycleCell|CYCLE_NODES|is_cycle_node"[90m 32 matches[0m
-[0m✱ [0mGrep "fn collect_cycles|fn collect_then|struct CycleCell|CYCLE_NODES|fn is_cycle_node|thread_local"[90m 11 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1440, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=1590, limit=260][0m
-[0m✱ [0mGrep "enum ValueKind|struct Object|pub struct FunctionValue|fn identity|struct SmallList|impl SmallList|pub enum Object|struct ObjectValue"[90m 7 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=400, limit=120][0m
-[0m→ [0mRead src/value.rs[90m [offset=60, limit=120][0m
-[0m→ [0mRead src/value.rs[90m [offset=905, limit=210][0m
-[0m→ [0mRead src/value.rs[90m [offset=1255, limit=190][0m
-[0m→ [0mRead src/interpreter.rs[90m [offset=1870, limit=125][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=1, limit=200][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=200, limit=200][0m
-[0m✱ [0mGrep "struct Chunk|pub constants|constants:|fn push_constant|ValueKind::Function\("[90m 13 matches[0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=399, limit=128][0m
-[0m→ [0mRead src/bytecode/format.rs[90m [offset=230, limit=90][0m
-[0m→ [0mRead tests/memory_model_test.rs[90m [offset=1, limit=200][0m
+[0m✱ [0mGrep "fn collect_cycles|fn collect_then|struct CycleCell|struct CycleNodes|unsafe|CycleCell<|fn clear_cycle_edges|fn edges|thread_local|static |MAX_INLINE|1024"[90m 64 matches[0m
+[0m✱ [0mGrep "collect_then|entries"[90m 32 matches[0m
+[0m✱ [0mGrep "collect_then|collect_cycles"[90m 1 match[0m
+[0m→ [0mRead src/value.rs[90m [offset=1460, limit=210][0m
+[0m→ [0mRead src/value.rs[90m [offset=1860, limit=210][0m
+[0m✱ [0mGrep "CycleCell::new|fn record|fn list|fn function|fn object|fn from_kind|fn new_kind|register_cycle_node"[90m 9 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=195, offset=1670][0m
+[0m→ [0mRead src/value.rs[90m [limit=145, offset=1280][0m
+[0m→ [0mRead src/value.rs[90m [limit=60, offset=1388][0m
+[0m✱ [0mGrep "fn identity|fn heap_strong_count|fn is_inline|struct SmallList|SMALL_LIST_CAPACITY"[90m 19 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=70, offset=1055][0m
+[0m→ [0mRead src/value.rs[90m [limit=100, offset=30][0m
 FINDINGS:
 
-1. [MAJOR] src/value.rs:1642 — `visit_cycle_edges` adds a `ValueKind::Object` edge branch (and `clear_cycle_edges` clears object fields at :1695), but no test builds an object cycle; the suite only exercises records, lists, and closure captures. A regression deleting the object branch would pass every phase-153 test. Add an object self/mutual-cycle test that asserts `Weak<Fields>` no longer upgrades after `collect_cycles()`. What would settle it: a passing test that constructs an `ObjectValue` cycle and observes reclamation.
+1. [MAJOR] src/value.rs:1908 — `collect_cycles()` is an O(live) full snapshot + trial-deletion pass and it runs synchronously at the end of **every** `run` (src/interpreter.rs:1986, src/bytecode/vm.rs:1363 via `collect_then`). A REPL or a host that calls `run` repeatedly over a program holding a large acyclic live graph pays a full heap scan per run, making repeated execution quadratic in live data; the prior behaviour was O(1) teardown per run. The REPORT lists this under "Known gaps", but it is still a real regression against the previous "no collector" semantics, not a neutral deferral — the cost is paid even by programs that never build a cycle. Concrete fix: only run the pass when a back-edge was actually recorded (increment a global `cycle_candidates` counter under the registry lock) or restrict automatic collection to process shutdown / an explicit host call, and add a perf guard test. — this is verified by reading value.rs:1903-1907 (the explicit "O(live) … acyclic included" contract) and the two call sites.
 
-2. [MAJOR] src/value.rs:1667 — the function-cache edge walk (and the cache reset at :1699) is untested, even though the doc comment says ignoring the cache would leave a memoised cycle permanently unreclaimable. No test attaches an `lru_cache`, memoises an answer that closes a cycle, and collects. Add such a test and assert the cache storage is freed; otherwise the branch is unverified and could be deleted silently.
+2. [MAJOR] src/value.rs:1660-1663 — `register_cycle_node` takes the process-wide `CYCLE_NODES` mutex on **every** list/record/object/function construction, and `CycleNodes::push`/`compact` (src/value.rs:1562-1601) can perform an O(live) compaction while that global lock is held. Since the design deliberately made the registry process-wide (REPORT round 5) and the Vm is moved onto interpreter threads, two independent interpreters (e.g. parallel hosts or the test harness) now serialise all cycle-node allocation through one mutex, and one thread crossing the compaction threshold stalls every other thread's value construction for an O(live) pass. Concrete fix: per-thread registries merged only at collection, or a lock-free append with compaction moved off the construction path. (Unverified as a measured stall — no benchmark was run — but the lock is unconditionally on the hot path by inspection.)
 
-3. [MAJOR] src/value.rs:1686 — `clear_cycle_edges` promises that `Shared::make_mut` "leaves a copy-on-write clone alone if a live node still shares the storage," but both shared-container tests keep *both* sharers garbage. The dangerous case — a garbage node sharing a field map/list `Vec` with a *live* node — would corrupt the live value if the clear were in-place, and nothing pins it. Add a test with a live `Value::Record(shared.clone())` beside a garbage node over the same map, collect, and assert the live node's fields are intact.
+3. [MINOR] src/value.rs:1908 — the public API is the free function `collect_cycles()` (`pub fn collect_cycles()`), but MEMORY.md's new section and the REPORT describe it as `Value::collect_cycles()`. A reader following the memory model doc will try a method that does not exist. Concrete fix: say `redblue::collect_cycles()` consistently (the MEMORY.md re-export paragraph already uses the correct free-function form, so this is an internal doc inconsistency).
 
-4. [MINOR] tests/memory_model_test.rs:82 — the test named `a_weak_handle_is_what_would_be_required_and_redblue_has_none` now contradicts the shipped code: `src/value.rs:1509,1588` use `Weak<CycleCell<ValueKind>>`, and MEMORY.md's "no `Weak` anywhere" claim was removed. It passes only because it exercises the `Rc` scaffolding, so its name asserts a false runtime property. Rename it and drop the "Redblue has none" claim.
-
-5. [MINOR] phases/phase-153/REPORT.md — the "What changed" row reports `src/value.rs +375 / -7`, but the change set is `426 / 7`, and the claim that the `lib.rs`/`interpreter.rs`/`bytecode/vm.rs` edits were "line-count-neutral" is false (they add lines). The pinned citations survive only because every addition sits after the cited line; state the actual counts rather than a neutrality claim that is not true.
-
-REVIEW VERDICT: FINDINGS 5
+REVIEW VERDICT: FINDINGS 3
