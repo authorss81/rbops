@@ -7,7 +7,7 @@
 | src/lib.rs | +1 | Declares the `tui` module |
 | src/stdlib.rs | +60 | Registers `tui` in MODULES/MODULE_MEMBERS/builtins/BUILTIN_NAMES/signatures and dispatches it from the shared builtin resolver |
 | src/bytecode/format.rs | +8 −8 | Re-anchors citation line numbers shifted by the new module declaration |
-| tests/tui_module_test.rs | +308 | 17 tests across both engines, including 10 `edge_*` failure tests |
+| tests/tui_module_test.rs | +317 | 19 tests across both engines, including 12 `edge_*` failure tests |
 | tests/stdlib_module_docs_test.rs | +35 | Seven answerable-builtin rows for the `tui` members |
 | tests/stdlib_module_names_test.rs | +5 | Documented-call row for `tui` |
 | tests/doc_blocks_runs.txt | +3 −2 | Classifies the new SPEC.md block and re-anchors the two shifted blocks |
@@ -32,6 +32,8 @@
 | edge_tui_select_refuses_empty_options_and_bad_keys | empty, out of bounds, type mismatch, malformed input |
 | edge_tui_hsplit_refuses_a_negative_gap_and_pads_short_blocks | out of bounds, singleton |
 | edge_tui_hsplit_refuses_rendering_past_the_output_ceiling | resource limit (output-size amplification) |
+| edge_tui_vsplit_refuses_non_text_blocks | type mismatch |
+| edge_tui_vsplit_refuses_rendering_past_the_output_ceiling | resource limit (byte-sum output ceiling) |
 | edge_tui_poll_key_refuses_a_non_list_and_a_non_text_event | type mismatch, malformed event past index 0 |
 | edge_tui_list_and_select_accept_an_index_past_the_dimension_ceiling | resource boundary, long list |
 | edge_tui_truncates_a_unicode_title_by_display_columns | unicode, display-column truncation |
@@ -48,21 +50,26 @@
 - nesting_recursion — N/A: these are pure renderers with no closures, user calls, or recursion.
 - duplicate_missing_keys — N/A: the module accepts no records.
 - malformed_input — covered by a multi-line or carriage-return list option, a multi-line frame title, a carriage-return select option, a non-text polled event at index 0, and a non-text event past index 0.
-- resource_limit — covered by the 1024-column/row dimension ceiling, the 4 MiB split-output ceiling (checked from row count times block widths), and a list selection index that may exceed 1024 when the list is longer.
+- resource_limit — covered by the 1024-column/row dimension ceiling, the 4 MiB split-output ceiling (`hsplit` checks row count times block widths, while `vsplit` checks the sum of both block lengths), and a list selection index that may exceed 1024 when the list is longer.
 
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo fmt --check | pass |
+| cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test | 3735 passed, 0 failed |
 | cargo test --lib | 804 passed, 0 failed |
-| cargo test --test tui_module_test | 17 passed, 0 failed |
+| cargo test --test tui_module_test | 19 passed, 0 failed |
 | cargo test --test stdlib_module_docs_test | 90 passed, 0 failed |
 | cargo test --test stdlib_module_names_test | 22 passed, 0 failed |
 | cargo test --test stdlib_gap_survey_test | 6 passed, 0 failed |
+| cargo test --test bytecode_docs_test | 21 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
-| rbops/verify.sh | PREFLIGHT CLEAN (diff-based checks; full build gate run by dispatcher) |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-142 | PREFLIGHT CLEAN (diff-based checks; full build gate run by dispatcher) |
+
+The full `cargo test --all-targets` suite was deliberately not run locally per
+the resume instructions; the dispatcher runs the full `verify.sh` gate next.
+The merge with newer `main` also adapted `src/tui.rs` to the new
+`Value`/`ValueKind` split and re-anchored the `NATIVE.md`/`SURVEY.md` citations.
 
 ## Invariants touched
 - None. The `.rb` extension, `say`, `set`, `end`-terminated blocks, the `Value`
