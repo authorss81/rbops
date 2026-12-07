@@ -1,0 +1,3458 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0msed -n '3290,3400p' bootstrap/compiler.rb
+to fold_num_bin(op, left, right_expr)
+    set fold_num_bin_right to fold_num(right_expr)
+    set fold_num_bin_out to ["none", 0]
+    if left[0] is "num" then
+        if fold_num_bin_right[0] is "num" then
+            set fold_num_bin_arithmetic to no
+            if op is "add" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "sub" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mul" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "div" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mod" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if fold_num_bin_arithmetic is yes then
+                set fold_num_bin_value to 0
+                set fold_num_bin_ok to yes
+                // Division and remainder by zero stay run-time operations, as
+                // they do in the Rust folder. The `try` below still protects the
+                // arithmetic, but the decision must not depend on which failures
+                // it happens to catch.
+                if op is "div" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if op is "mod" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    try
+                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
+                    catch error fold_num_bin_failure
+                        set fold_num_bin_ok to no
+                    end
+                end
+                // Overflow is an infinity, which `value * 0` turns into NaN
+                // while every finite value turns it into zero. This is the
+                // explicit counterpart of the Rust folder's `value.is_finite()`.
+                if fold_num_bin_ok is yes then
+                    if fold_num_bin_value * 0 is not 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    set fold_num_bin_out to ["num", fold_num_bin_value]
+                end
+            end
+        end
+    end
+    give back fold_num_bin_out
+end
+
+to fold_num_apply(op, left, right)
+    if op is "add" then
+        give back left + right
+    end
+    if op is "sub" then
+        give back left - right
+    end
+    if op is "mul" then
+        give back left * right
+    end
+    if op is "div" then
+        give back left / right
+    end
+    give back left mod right
+end
+
+to compile_expr(expr, line)
+    set compile_expr_folded to fold_num(expr)
+    if compile_expr_folded[0] is "num" then
+        emit_const(1, number_bytes(compile_expr_folded[1]), line)
+    end
+    if compile_expr_folded[0] is not "num" then
+    if expr.k is "num" then
+        emit_const(1, number_bytes(expr.v), line)
+    end
+    if expr.k is "text" then
+        emit_const(3, expr.b, line)
+    end
+    if expr.k is "interp" then
+        for each each_part in expr.parts
+            compile_expr(each_part, line)
+        end
+        emit(12, length(expr.parts), 0, line)
+    end
+    if expr.k is "yes" then
+        emit_const(2, [1], line)
+    end
+    if expr.k is "no" then
+        emit_const(2, [0], line)
+    end
+    if expr.k is "nothing" then
+        emit_nothing(line)
+    end
+    if expr.k is "var" then
+        emit_name(3, expr.n, 0, line)
+    end
+    if expr.k is "bin" then
+        compile_expr(expr.l, line)
+[0m
+[0m$ [0msed -n '1,200p' tests/phase_150_opt_test.rs
+//! Phase 150: constant folding, dead literal branches and the peephole that
+//! turns a run of literal arithmetic into the value the tree-walker would have
+//! computed.
+//!
+//! Every test here compiles with the public frontend and reads the emitted
+//! instructions, so it pins the *compiler's* behaviour rather than only the
+//! value a program happens to print.
+
+use redblue::bytecode::vm::BytecodeVm;
+use redblue::bytecode::Constant;
+use redblue::{compile_source, Chunk, Opcode};
+
+fn run(chunk: &Chunk) -> (Vec<String>, Result<(), String>) {
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let result = vm.run(chunk).map(|_| ()).map_err(|error| error.to_string());
+    (vm.take_output(), result)
+}
+
+fn has_constant(chunk: &Chunk, wanted: &Constant) -> bool {
+    chunk.constants.iter().any(|constant| constant == wanted)
+}
+
+fn count(chunk: &Chunk, opcode: Opcode) -> usize {
+    chunk
+        .main
+        .code
+        .iter()
+        .filter(|instruction| instruction.opcode == opcode)
+        .count()
+}
+
+#[test]
+fn constant_expressions_fold_at_compile_time() {
+    let chunk = compile_source("say 2 + 3\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Add),
+        0,
+        "`2 + 3` must be folded, so the file carries no ADD"
+    );
+    assert!(
+        has_constant(&chunk, &Constant::Number(5.0)),
+        "the folded result 5 must be in the constant pool: {:?}",
+        chunk.constants
+    );
+    assert_eq!(
+        run(&chunk).0,
+        vec!["5".to_string()],
+        "the folded program must print what the tree-walker prints"
+    );
+}
+
+#[test]
+fn a_chain_of_literal_arithmetic_folds_to_one_value() {
+    let chunk = compile_source("say 1 + 2 - 3 * 4 / 5 mod 6\n").expect("the program compiles");
+
+    for opcode in [
+        Opcode::Add,
+        Opcode::Sub,
+        Opcode::Mul,
+        Opcode::Div,
+        Opcode::Mod,
+    ] {
+        assert_eq!(
+            count(&chunk, opcode),
+            0,
+            "a fully literal chain must leave no {opcode:?}"
+        );
+    }
+    let expected = 1.0 + 2.0 - 3.0 * 4.0 / 5.0 % 6.0;
+    assert!(
+        has_constant(&chunk, &Constant::Number(expected)),
+        "the whole chain must fold to {expected}: {:?}",
+        chunk.constants
+    );
+}
+
+#[test]
+fn folded_remainders_agree_with_the_vm_on_negative_and_fractional_operands() {
+    // `mod` takes the dividend's sign (SPEC.md:224). The folder uses the same
+    // `%` as the run-time operator, so a folded constant must be exactly what
+    // the VM would have computed for a negative or fractional operand.
+    for (source, expected) in [
+        ("say (0 - 7) mod 3\n", -7.0f64 % 3.0),
+        ("say 7 mod (0 - 3)\n", 7.0f64 % -3.0),
+        ("say (0 - 7.5) mod 2\n", -7.5f64 % 2.0),
+    ] {
+        let chunk = compile_source(source).expect("the program compiles");
+        assert_eq!(
+            count(&chunk, Opcode::Mod),
+            0,
+            "{source:?} must fold to a constant"
+        );
+        assert!(
+            has_constant(&chunk, &Constant::Number(expected)),
+            "{source:?} must fold to {expected}: {:?}",
+            chunk.constants
+        );
+        assert_eq!(
+            run(&chunk).0,
+            vec![redblue::Value::Number(expected).to_string()],
+            "{source:?} must print the folded remainder"
+        );
+    }
+}
+
+#[test]
+fn a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles() {
+    // The failing division sits at the bottom of the left spine, so every
+    // ancestor's fold walk reaches it. The parser's `MAX_NESTING_DEPTH` caps a
+    // binary chain at 64, so this uses the longest chain a program can write.
+    let mut source = String::from("say 1 / 0");
+    for _ in 0..60 {
+        source.push_str(" + 1");
+    }
+    source.push('\n');
+
+    let chunk = compile_source(&source).expect("the program compiles");
+
+    assert_eq!(count(&chunk, Opcode::Div), 1, "`1 / 0` must stay a DIV");
+    assert_eq!(
+        count(&chunk, Opcode::Add),
+        60,
+        "the additions must stay run-time operations"
+    );
+}
+
+#[test]
+fn unreachable_literal_if_branches_are_pruned() {
+    let false_then = compile_source("if no then say \"dead\" else say \"live\" end\n")
+        .expect("the program compiles");
+    assert_eq!(
+        count(&false_then, Opcode::Jump) + count(&false_then, Opcode::JumpIfFalse),
+        0,
+        "an `if no` must leave no jump behind"
+    );
+    assert!(
+        !has_constant(&false_then, &Constant::Text("dead".to_string())),
+        "the unreachable then-branch must not be compiled: {:?}",
+        false_then.constants
+    );
+    assert_eq!(run(&false_then).0, vec!["live".to_string()]);
+
+    let true_else = compile_source("if yes then say \"live\" else say \"dead\" end\n")
+        .expect("the program compiles");
+    assert_eq!(
+        count(&true_else, Opcode::Jump) + count(&true_else, Opcode::JumpIfFalse),
+        0,
+        "an `if yes` must leave no jump behind"
+    );
+    assert!(
+        !has_constant(&true_else, &Constant::Text("dead".to_string())),
+        "the unreachable else-branch must not be compiled: {:?}",
+        true_else.constants
+    );
+    assert_eq!(run(&true_else).0, vec!["live".to_string()]);
+}
+
+#[test]
+fn edge_division_by_zero_is_left_for_the_runtime() {
+    let chunk = compile_source("say 1 / 0\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Div),
+        1,
+        "`1 / 0` must stay a DIV instruction, or the runtime refusal disappears"
+    );
+    let (output, result) = run(&chunk);
+    assert!(
+        result.is_err(),
+        "running `1 / 0` must fail; it printed {output:?} instead"
+    );
+    assert!(
+        result.unwrap_err().contains("Division by zero"),
+        "the failure must be the tree-walker's division-by-zero refusal"
+    );
+}
+
+#[test]
+fn edge_zero_dividends_fold_while_a_zero_divisor_does_not() {
+    let folded = compile_source("say 0 - 0\n").expect("the program compiles");
+    assert_eq!(count(&folded, Opcode::Sub), 0);
+    assert!(has_constant(&folded, &Constant::Number(0.0)));
+    assert_eq!(run(&folded).0, vec!["0".to_string()]);
+
+    for source in ["say 0 / 0\n", "say 1 mod 0\n"] {
+        let chunk = compile_source(source).expect("the program compiles");
+        assert!(
+            count(&chunk, Opcode::Div) + count(&chunk, Opcode::Mod) == 1,
+            "{source:?} must keep its run-time operation"
+        );
+        assert!(run(&chunk).1.is_err(), "{source:?} must fail at run time");
+    }
+}
+
+#[test]
+fn edge_side_effecting_conditions_are_not_pruned() {
+    let source = "to f()\n    give back yes\nend\nif f() then\n    say \"yes\"\nend\n";
+    let chunk = compile_source(source).expect("the program compiles");
+[0m
+[0m$ [0mls phases/ | tail -20; find phases -maxdepth 2 -iname '*150*' -o -maxdepth 1 -iname '*150*' | head -50
+phase-131
+phase-132
+phase-133
+phase-134
+phase-135
+phase-136
+phase-137
+phase-138
+phase-139
+phase-140
+phase-141
+phase-142
+phase-143
+phase-144
+phase-145
+phase-146
+phase-147
+phase-148
+phase-149
+phase-150
+phases/phase-150
+[0m
+[0m$ [0msed -n '200,400p' tests/phase_150_opt_test.rs; echo "=== LS phase-150 ==="; ls -la phases/phase-150/
+let chunk = compile_source(source).expect("the program compiles");
+
+    assert_eq!(count(&chunk, Opcode::Call), 1, "the call must stay");
+    assert_eq!(
+        count(&chunk, Opcode::JumpIfFalse),
+        1,
+        "a non-literal condition keeps its jump"
+    );
+    assert_eq!(run(&chunk).0, vec!["yes".to_string()]);
+}
+
+#[test]
+fn edge_overflowing_literal_arithmetic_stays_a_runtime_failure() {
+    let chunk = compile_source("say 1e308 * 10\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Mul),
+        1,
+        "an infinite result must not be folded into a constant"
+    );
+    let (output, result) = run(&chunk);
+    assert!(
+        result.is_err(),
+        "overflow must fail at run time; it printed {output:?} instead"
+    );
+}
+=== LS phase-150 ===
+total 16
+drwxr-xr-x   2 runner runner 4096 Dec  7 02:08 .
+drwxr-xr-x 139 runner runner 4096 Dec  7 02:08 ..
+-rw-r--r--   1 runner runner 6223 Dec  7 02:59 REPORT.md
+[0m
+[0m$ [0mgrep -rn "fold_num\|is_finite\|MAX_NESTING_DEPTH\|fold_num_bin" src/ bootstrap/ --include='*.rs' --include='*.rb' | head -80
+src/matrix.rs:41:            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= usize::MAX as f64 =>
+src/matrix.rs:109:        ValueKind::Number(n) if n.is_finite() => Ok(*n),
+src/matrix.rs:177:        if !number.is_finite() {
+src/matrix.rs:197:        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+src/matrix.rs:201:        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+src/matrix.rs:272:    if !n.is_finite() || n.fract() != 0.0 {
+src/matrix.rs:317:        if !next.is_finite() {
+src/matrix.rs:328:    total.is_finite().then_some(total)
+src/matrix.rs:357:    if restored.is_finite() {
+src/formatter.rs:741:                if n.is_finite() {
+src/cli.rs:490:    token.parse::<f64>().is_ok_and(|number| number.is_finite())
+src/runtime.rs:930:        *slot = if seconds.is_finite() && seconds >= 0.0 {
+src/runtime.rs:1006:    if !timestamp.is_finite() {
+src/runtime.rs:1542:    if !seconds.is_finite() {
+src/runtime.rs:1584:    if !n.is_finite() || n.fract() != 0.0 {
+src/runtime.rs:1671:    if !seconds.is_finite() {
+src/runtime.rs:1851:    if !width.is_finite() {
+src/runtime.rs:2078:    if !count.is_finite() {
+src/runtime.rs:2462:            if number.is_finite() && *number >= 0.0 && number.fract() == 0.0 =>
+src/runtime.rs:2793:    if !size.is_finite() || *size < 1.0 || size.fract() != 0.0 || *size > usize::MAX as f64 {
+src/runtime.rs:3153:                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+src/runtime.rs:3998:            if !seed.is_finite() {
+src/runtime.rs:4810:                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+src/runtime.rs:4851:                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+src/runtime.rs:5471:            if !n.is_finite() {
+src/formats.rs:682:            if !number.is_finite() {
+src/repl/render.rs:41:/// ([`crate::parser::MAX_NESTING_DEPTH`]): a value deeper than that can only
+src/repl/mod.rs:11635:            assert!(value.is_finite(), "{} must be finite: {}", what, value);
+src/value.rs:269:    if n.is_finite() {
+src/value.rs:285:    if n.is_finite() {
+src/value.rs:302:    if n.is_finite() {
+src/tui.rs:56:    if !number.is_finite() || number.fract() != 0.0 {
+src/tui.rs:332:    if !ratio.is_finite() || !(0.0..=1.0).contains(&ratio) {
+src/decimal.rs:133:        if !number.is_finite() {
+src/statistics.rs:150:        if !next.is_finite() {
+src/statistics.rs:161:    total.is_finite().then_some(total)
+src/statistics.rs:182:    if restored.is_finite() {
+src/statistics.rs:251:    if !rank.is_finite() || !(0.0..=100.0).contains(&rank) {
+src/statistics.rs:307:    if !numerator.is_finite() || !left_squares.is_finite() || !right_squares.is_finite() {
+src/statistics.rs:323:    if !denominator.is_finite() {
+src/parser.rs:400:pub const MAX_NESTING_DEPTH: usize = 64;
+src/parser.rs:408:/// [`MAX_NESTING_DEPTH`] is used, because the same 2 MiB stack has to hold it.
+src/parser.rs:505:    /// [`MAX_NESTING_DEPTH`], so a pathological source line is a diagnostic
+src/parser.rs:509:        if self.depth > MAX_NESTING_DEPTH {
+src/parser.rs:511:                format!("Expression nests more than {MAX_NESTING_DEPTH} levels deep"),
+src/parser.rs:1509:                }) if value.is_finite()
+src/parser.rs:3327:        if level >= MAX_NESTING_DEPTH {
+src/parser.rs:3367:            Err(_) if self.interp_depth.get() >= MAX_NESTING_DEPTH => {
+src/parser.rs:3382:            format!("Interpolated expressions nest more than {MAX_NESTING_DEPTH} levels deep"),
+src/parser.rs:4026:        outer.interp_depth.set(MAX_NESTING_DEPTH - 1);
+src/parser.rs:4038:            MAX_NESTING_DEPTH - 1,
+src/parser.rs:4044:        outer.interp_depth.set(MAX_NESTING_DEPTH);
+src/parser.rs:4048:                    message.contains(&MAX_NESTING_DEPTH.to_string()),
+src/parser.rs:4060:            MAX_NESTING_DEPTH,
+src/parser.rs:4065:    /// A source cannot reach [`MAX_NESTING_DEPTH`] — every level of nesting
+src/bytecode/codegen.rs:816:                if let Some(value) = self.fold_numeric(op, left, right) {
+src/bytecode/codegen.rs:1027:    fn fold_numeric(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> Option<f64> {
+src/bytecode/codegen.rs:1048:        if value.is_finite() {
+src/bytecode/codegen.rs:1063:            Expr::Binary { op, left, right } => self.fold_numeric(op, left, right),
+src/bytecode/vm.rs:3555:            if !capacity.is_finite() || *capacity < 1.0 || capacity.fract() != 0.0 {
+src/bytecode/vm.rs:3604:            if !capacity.is_finite() || *capacity < 1.0 || capacity.fract() != 0.0 {
+src/stdlib.rs:1065:                if root.is_finite() {
+src/stdlib.rs:1080:                if result.is_finite() {
+src/stdlib.rs:1098:                if result.is_finite() {
+src/stdlib.rs:1558:            if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 =>
+src/stdlib.rs:1621:            if number.is_finite()
+src/stdlib.rs:2136:            if !group.is_finite() || group.fract() != 0.0 || group < 0.0 {
+src/stdlib.rs:3546:                if result.is_finite() {
+bootstrap/compiler.rb:815:// `parser::MAX_BLOCK_DEPTH` and `MAX_NESTING_DEPTH` use.
+bootstrap/compiler.rb:3281:to fold_num(expr)
+bootstrap/compiler.rb:3286:        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
+bootstrap/compiler.rb:3291:to fold_num_bin(op, left, right_expr)
+bootstrap/compiler.rb:3292:    set fold_num_bin_right to fold_num(right_expr)
+bootstrap/compiler.rb:3293:    set fold_num_bin_out to ["none", 0]
+bootstrap/compiler.rb:3295:        if fold_num_bin_right[0] is "num" then
+bootstrap/compiler.rb:3296:            set fold_num_bin_arithmetic to no
+bootstrap/compiler.rb:3298:                set fold_num_bin_arithmetic to yes
+bootstrap/compiler.rb:3301:                set fold_num_bin_arithmetic to yes
+bootstrap/compiler.rb:3304:                set fold_num_bin_arithmetic to yes
+bootstrap/compiler.rb:3307:                set fold_num_bin_arithmetic to yes
+[0m
+[0m$ [0msed -n '790,840p' src/bytecode/codegen.rs; sed -n '1010,1075p' src/bytecode/codegen.rs
+}
+            Expr::YesNo(b) => {
+                let index = self.constant(Constant::YesNo(*b));
+                emit(code, Opcode::PushConst, index, 0, line);
+            }
+            Expr::Nothing => {
+                let index = self.constant(Constant::Nothing);
+                emit(code, Opcode::PushConst, index, 0, line);
+            }
+            Expr::Variable(name, _) => {
+                let name = self.text(name);
+                emit(code, Opcode::Load, name, 0, line);
+            }
+            Expr::Binary { op, left, right } => {
+                // A binary expression whose two sides are both numeric
+                // literals is worth a constant, not two pushes and an
+                // instruction. The result is folded here rather than at run
+                // time, so the file already holds the answer and a `2 + 3`
+                // costs one `PUSH_CONST` instead of three instructions.
+                //
+                // Only the five arithmetic operators `+`, `-`, `*`, `/` and
+                // `mod` are folded. A division or remainder by zero is left in
+                // the file, because the tree-walking VM refuses it at run time
+                // and folding it would either turn an error into a value or
+                // move the error to compile time; a result that is not finite
+                // is left in the file for the same reason.
+                if let Some(value) = self.fold_numeric(op, left, right) {
+                    let index = self.constant(Constant::Number(value));
+                    emit(code, Opcode::PushConst, index, 0, line);
+                } else {
+                    self.expr(left, code, blocks, depth, line)?;
+                    self.expr(right, code, blocks, depth, line)?;
+                    emit(code, binary_opcode(op), 0, 0, line);
+                }
+            }
+            Expr::Unary { op, expr: inner } => {
+                self.expr(inner, code, blocks, depth, line)?;
+                emit(
+                    code,
+                    match op {
+                        UnaryOp::Neg => Opcode::Neg,
+                        UnaryOp::Not => Opcode::Not,
+                    },
+                    0,
+                    0,
+                    line,
+                );
+            }
+            Expr::Call { name, args } => {
+                for arg in args {
+                    self.expr(arg, code, blocks, depth, line)?;
+    /// [`crate::bytecode::vm::BytecodeVm::call_method`].
+    fn method_name(&mut self, receiver: &Expr, method: &str) -> u32 {
+        match receiver {
+            Expr::Variable(name, _) => self.text(&format!("{name}.{method}")),
+            _ => self.text(method),
+        }
+    }
+
+    /// The value of a binary arithmetic expression whose two sides are both
+    /// numeric constants, or `None` when it must stay a run-time operation.
+    ///
+    /// Only `+`, `-`, `*`, `/` and `mod` over numbers are folded. Division and
+    /// remainder by zero are refused at run time by the tree-walking VM, so they
+    /// are not folded here; neither is a result the `Value::number` constructor
+    /// would refuse for being infinite or NaN. The recursive calls mean a chain
+    /// like `1 + 2 - 3 * 4` folds to one constant without the parser having to
+    /// flatten it.
+    fn fold_numeric(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> Option<f64> {
+        let left = self.numeric_constant(left)?;
+        let right = self.numeric_constant(right)?;
+        let value = match op {
+            BinaryOp::Add => left + right,
+            BinaryOp::Sub => left - right,
+            BinaryOp::Mul => left * right,
+            BinaryOp::Div => {
+                if right == 0.0 {
+                    return None;
+                }
+                left / right
+            }
+            BinaryOp::Mod => {
+                if right == 0.0 {
+                    return None;
+                }
+                left % right
+            }
+            _ => return None,
+        };
+        if value.is_finite() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// The number an expression is already worth, if it is one.
+    fn numeric_constant(&mut self, expr: &Expr) -> Option<f64> {
+        let key = expr as *const Expr;
+        if let Some(cached) = self.fold_cache.get(&key) {
+            return *cached;
+        }
+        let value = match expr {
+            Expr::Number(value) => Some(*value),
+            Expr::Binary { op, left, right } => self.fold_numeric(op, left, right),
+            _ => None,
+        };
+        self.fold_cache.insert(key, value);
+        value
+    }
+}
+
+fn binary_opcode(op: &BinaryOp) -> Opcode {
+    match op {
+        BinaryOp::Add => Opcode::Add,
+        BinaryOp::Sub => Opcode::Sub,
+        BinaryOp::Mul => Opcode::Mul,
+[0m
+[0m$ [0mcat phases/phase-150/REPORT.md
+# Phase 150 — Add Bytecode Peephole Optimizer & Constant Folding Passes
+
+## Reproduction (before the change)
+
+`rb compile` on a literal expression emitted the arithmetic as run-time
+instructions. The smallest reproduction was:
+
+```sh
+printf 'say 2 + 3\n' > target/tmp/fold_repro.rb
+cargo run --quiet --bin rb -- compile target/tmp/fold_repro.rb -o target/tmp/fold_repro.rbc
+cargo run --quiet --bin rb -- dis target/tmp/fold_repro.rbc
+```
+
+The disassembly held `PUSH_CONST 2`, `PUSH_CONST 3`, `ADD`; the constant pool
+had no `5`. An `if no then ... else ... end` also emitted the dead branch and a
+`JUMP_IF_FALSE`, even though the condition was a literal.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/bytecode/codegen.rs | +113 −22 | Added memoized `fold_numeric`/`numeric_constant`; a numeric literal expression is lowered to one `PUSH_CONST`; a literal `if yes`/`if no` compiles only the branch that runs. Division/remainder by zero and non-finite results stay run-time operations. |
+| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact, with explicit zero-divisor and non-finite guards. |
+| tests/phase_150_opt_test.rs | +225 | New targeted suite: folding, chains, dead branches, zero divisors, negative/fractional remainders, depth, side-effecting conditions, overflow. |
+| tests/bootstrap_selfhost_test.rs | +8 | Adds an unfoldable-literal corpus program so stage 1 and stage 2 agree on division/remainder by zero and overflow. |
+| tests/bytecode_test.rs | +19 −25 | Three existing expected instruction sequences updated to the folded forms they now deliberately emit (no assertion weakened). |
+
+The peephole is the sequence `PUSH_CONST a; PUSH_CONST b; ADD` collapsing to one
+`PUSH_CONST (a op b)`. No opcode or `.rbc` format change was made, so the
+format version stays `6` and every existing file still decodes.
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| constant_expressions_fold_at_compile_time | happy path: `2 + 3` emits one constant and no `ADD`, and prints `5` |
+| a_chain_of_literal_arithmetic_folds_to_one_value | nesting: an entire literal chain leaves no arithmetic opcode |
+| folded_remainders_agree_with_the_vm_on_negative_and_fractional_operands | numeric boundary: folded `mod` matches the VM for `-7`, `7 mod -3` and `-7.5` operands |
+| a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles | resource / nesting: the longest allowed left-deep chain with an unfoldable leaf still compiles |
+| unreachable_literal_if_branches_are_pruned | boundary: both `if yes` and `if no` remove the dead branch and leave no jump |
+| edge_division_by_zero_is_left_for_the_runtime | failure / numeric boundary: `1 / 0` keeps `DIV` and fails with `Division by zero` |
+| edge_zero_dividends_fold_while_a_zero_divisor_does_not | zero / numeric boundary: `0 - 0` folds; `0 / 0` and `1 mod 0` stay run-time failures |
+| edge_side_effecting_conditions_are_not_pruned | side effects: `if f() then` keeps its `CALL` and `JUMP_IF_FALSE` |
+| edge_overflowing_literal_arithmetic_stays_a_runtime_failure | numeric boundary: `1e308 * 10` is not folded and still fails at run time |
+
+Edge-case matrix:
+
+| Row | Status |
+|---|---|
+| empty | N/A — the change is arithmetic on literals; empty text/list/record expressions have no literal arithmetic to fold |
+| singleton | covered by `constant_expressions_fold_at_compile_time` (one binary expression) |
+| boundary | covered by `unreachable_literal_if_branches_are_pruned` and the zero-divisor test |
+| out_of_bounds | N/A — no indexing or jump-target growth is introduced; pruning emits fewer instructions and no dangling jumps |
+| type_mismatch | N/A — only numeric-literal pairs are folded, so no mixed-type operation is turned into a constant |
+| numeric_boundary | covered by division/modulo by zero and overflowed/non-finite results |
+| unicode | N/A — text arithmetic is intentionally not folded |
+| nesting_recursion | covered by `a_chain_of_literal_arithmetic_folds_to_one_value` |
+| duplicate_missing_keys | N/A — no record or constant-pool key path changes |
+| malformed_input | N/A — the frontend rejects malformed source before codegen; the corpus-family self-host test still passes |
+| resource_limit | N/A — folding emits fewer instructions and creates no new recursion or loop |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --all-targets | 3790 passed, 0 failed |
+| cargo test --lib | 804 passed, 0 failed |
+| cargo test --test phase_150_opt_test | 9 passed, 0 failed |
+| cargo test --test bytecode_test | 51 passed, 0 failed |
+| cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+| cargo test --test differential_test | 85 passed, 0 failed |
+| cargo test --test bootstrap_selfhost_test | 50 passed, 0 failed (includes self-compilation fixed point) |
+| cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
+| cargo test --test disasm_cli_test | 11 passed, 0 failed |
+| cargo test --test bytecode_docs_test | 21 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-150` | see the verify output recorded by the pipeline |
+
+## Invariants touched
+
+- None. `.rbc` format version 6 is unchanged, no opcode was added or renumbered,
+  and `bootstrap/compiler.rb` still produces byte-identical output to the Rust
+  compiler (verified by `edge_the_self_hosted_compiler_compiles_itself_byte_identically`).
+
+## Known gaps / follow-ups
+
+- Only numeric literal arithmetic is folded. Text concatenation, boolean
+  literals, comparisons and unary `not`/`neg` are left as runtime operations, so
+  their exact tree-walker error/short-circuit behaviour is unchanged.
+- No new super-instruction opcode (`ADD_VAR` etc.) was added. That would require
+  a `.rbc` format bump, a VM/disassembler arm and a second stage-2 implementation
+  for the fixed point; the phase's safe peephole is the literal-arithmetic
+  collapse above.
+- Division/remainder by zero and non-finite results are deliberately not folded:
+  they remain run-time refusals, which the tests pin.
+[0m
+[0m$ [0msed -n '250,320p' src/value.rs; sed -n '420,470p' src/runtime.rs
+}
+}
+
+/// `2^53`, the largest magnitude at which every whole number is still held
+/// exactly by an `f64`.
+///
+/// A Redblue `number` is an `f64`, so a wider integer is rounded on the way
+/// in: `9007199254740993` reads as `9007199254740992`. Printing such a value
+/// through the `i64` path would state a whole number the program never held, so
+/// the display of a whole number outside this range uses the full `f64` form
+/// instead.
+pub const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
+
+/// The words `say` prints for the three numbers that are not finite.
+///
+/// No Redblue program can produce one — `Value::number` rejects them — but
+/// `Value::Number` is a public variant, so a Rust caller can build
+/// `Value::Number(f64::NAN)` and the display still has to be defined.
+pub fn non_finite_display(n: f64) -> Option<&'static str> {
+    if n.is_finite() {
+        None
+    } else if n.is_nan() {
+        Some("not a number")
+    } else if n > 0.0 {
+        Some("infinity")
+    } else {
+        Some("negative infinity")
+    }
+}
+
+/// The short name of a number that is not finite, for error messages.
+///
+/// Only meaningful where `non_finite_display` would return `Some`: a finite
+/// number has no such name and gives the empty string.
+pub fn non_finite_name(n: f64) -> &'static str {
+    if n.is_finite() {
+        ""
+    } else if n.is_nan() {
+        "NaN"
+    } else if n > 0.0 {
+        "infinity"
+    } else {
+        "-infinity"
+    }
+}
+
+/// The same policy as [`Value::number`], for a number that stays a number.
+///
+/// A loop counter is an `f64` and not a `Value`, but it is computed, so it is
+/// held to the same rule: a step that overflows the counter fails rather than
+/// leaving an infinity in it.
+pub fn finite_number(n: f64, span: Span) -> Result<f64> {
+    if n.is_finite() {
+        Ok(n)
+    } else {
+        Err(Error::Runtime(
+            format!("{} is not a finite number", non_finite_name(n)),
+            span,
+        ))
+    }
+}
+
+/// The bound of a `for each x from <argument> ...` loop, refused when it is
+/// not a number.
+///
+/// `from`, `to` and `by` are all bounds of the same arithmetic, so all three
+/// are named in the failure. Silently skipping a loop whose bounds are text
+/// would leave the reader with a program that runs and does nothing.
+pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<f64> {
+    match value.kind() {
+        ValueKind::Number(n) => Ok(*n),
+                .map(|d| Value::Duration(Box::new(d)))
+                .ok_or_else(|| Error::Runtime("The duration is too large".to_string(), span)),
+            (ValueKind::Duration(_), ValueKind::Date(_)) => Err(Error::Runtime(
+                "Cannot subtract a date from a duration".to_string(),
+                span,
+            )),
+            _ => Err(Error::Runtime(
+                "Cannot subtract non-numbers".to_string(),
+                span,
+            )),
+        },
+        BinaryOp::Mul => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a * b, span),
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .product(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::Decimal(_), other) => Err(decimal_mixed(
+                span,
+                "multiply",
+                "a decimal",
+                other.type_name(),
+            )),
+            (other, ValueKind::Decimal(_)) => Err(decimal_mixed(
+                span,
+                "multiply",
+                other.type_name(),
+                "a decimal",
+            )),
+            _ => Err(Error::Runtime(
+                "Cannot multiply non-numbers".to_string(),
+                span,
+            )),
+        },
+        BinaryOp::Div => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => {
+                if b == 0.0 {
+                    Err(Error::Runtime("Division by zero".to_string(), span))
+                } else {
+                    Value::number(a / b, span)
+                }
+            }
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .quotient(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::Decimal(_), other) => Err(decimal_mixed(
+                span,
+                "divide",
+                "a decimal",
+                other.type_name(),
+[0m
+[0m$ [0msed -n '295,320p' src/value.rs; grep -n "fn number" src/value.rs
+/// The same policy as [`Value::number`], for a number that stays a number.
+///
+/// A loop counter is an `f64` and not a `Value`, but it is computed, so it is
+/// held to the same rule: a step that overflows the counter fails rather than
+/// leaving an infinity in it.
+pub fn finite_number(n: f64, span: Span) -> Result<f64> {
+    if n.is_finite() {
+        Ok(n)
+    } else {
+        Err(Error::Runtime(
+            format!("{} is not a finite number", non_finite_name(n)),
+            span,
+        ))
+    }
+}
+
+/// The bound of a `for each x from <argument> ...` loop, refused when it is
+/// not a number.
+///
+/// `from`, `to` and `by` are all bounds of the same arithmetic, so all three
+/// are named in the failure. Silently skipping a loop whose bounds are text
+/// would leave the reader with a program that runs and does nothing.
+pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<f64> {
+    match value.kind() {
+        ValueKind::Number(n) => Ok(*n),
+873:    pub fn number(n: f64, span: Span) -> Result<Value> {
+[0m
+[0m$ [0mgrep -n "if yes\|if no\|literal_if\|prune\|JumpIfFalse\|compile_if\|fold_num" bootstrap/compiler.rb | head -60
+2233:    if node.k is "var" then
+2236:    if node.k is "prop" then
+2877:                compile_if_branches(stmt, depth, compile_statement_r)
+3165:// The slot of that `JumpIfFalse` travels to `compile_while_body` as a parameter
+3166:// for the reason `compile_if_branches`'s does: a name a Redblue function
+3180:// `JumpIfFalse` out of the loop, and the jump at the end of the body back to the
+3190:// The two branches of an `if`, once its `JumpIfFalse` has been emitted. `slot`
+3193:to compile_if_branches(stmt, depth, slot)
+3198:        set compile_if_branches_r to emit_jump_at(34, stmt.l)
+3204:        compile_if_else(stmt, depth, compile_if_branches_r)
+3211:to compile_if_else(stmt, depth, end_slot)
+3281:to fold_num(expr)
+3286:        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
+3291:to fold_num_bin(op, left, right_expr)
+3292:    set fold_num_bin_right to fold_num(right_expr)
+3293:    set fold_num_bin_out to ["none", 0]
+3295:        if fold_num_bin_right[0] is "num" then
+3296:            set fold_num_bin_arithmetic to no
+3298:                set fold_num_bin_arithmetic to yes
+3301:                set fold_num_bin_arithmetic to yes
+3304:                set fold_num_bin_arithmetic to yes
+3307:                set fold_num_bin_arithmetic to yes
+3310:                set fold_num_bin_arithmetic to yes
+3312:            if fold_num_bin_arithmetic is yes then
+3313:                set fold_num_bin_value to 0
+3314:                set fold_num_bin_ok to yes
+3320:                    if fold_num_bin_right[1] is 0 then
+3321:                        set fold_num_bin_ok to no
+3325:                    if fold_num_bin_right[1] is 0 then
+3326:                        set fold_num_bin_ok to no
+3329:                if fold_num_bin_ok is yes then
+3331:                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
+3332:                    catch error fold_num_bin_failure
+3333:                        set fold_num_bin_ok to no
+3339:                if fold_num_bin_ok is yes then
+3340:                    if fold_num_bin_value * 0 is not 0 then
+3341:                        set fold_num_bin_ok to no
+3344:                if fold_num_bin_ok is yes then
+3345:                    set fold_num_bin_out to ["num", fold_num_bin_value]
+3350:    give back fold_num_bin_out
+3353:to fold_num_apply(op, left, right)
+3370:    set compile_expr_folded to fold_num(expr)
+[0m
+[0m$ [0mgrep -n "phase_150\|phase-150\|corpus\|unfold\|1e308\|1 / 0\|fold" tests/bootstrap_selfhost_test.rs | head -60; echo ===; sed -n '1,80p' tests/bootstrap_selfhost_test.rs
+28:/// A path under `target/tmp/`. Nothing is ever written to `corpus/` or
+153:/// The statement kinds a corpus family is made of, compiled one per family, so
+207:            "try\n    say 1 / 0\ncatch error\n    say \"caught\"\nend\n",
+214:            "try\n    say 1 / 0\ncatch error problem\n    say problem\nend\n",
+225:            "try\n    say 1 / 0\ncatch error of Runtime problem\n    say problem.kind\nfinally\n    say \"cleanup\"\nend\ntry\n    say 1 / 0\ncatch error of Error\n    say error.kind\nend\n",
+303:        "say 0\nsay -0.0\nsay 1\nsay 0.1\nsay 0.2\nsay 0.3\nsay 1e308\nsay 5e-324\nsay 2.2250738585072014e-308\nsay 9007199254740993\nsay 123456789012345678\nsay 1e-300\nsay 3.14159265358979\n",
+325:    // Constant folding must make the same keep/drop decision in both compilers:
+329:        "edge_unfoldable_literal_arithmetic",
+330:        "say 1 / 0\nsay 1 mod 0\nsay 1e308 * 10\nsay 2 + 3\n",
+347:/// corpus programs that write the form now exercise the single-arm case; these
+395:/// because each engine produced a file, and no corpus program wrote `at nothing`
+398:/// That is why these are named rather than left to the corpus walk. A token the
+648:/// The corpus on disk, walked family by family.
+650:/// `corpus/` is the language's specification by example, so "byte-identical on
+651:/// the corpus" is the ladder's own acceptance gate. The families listed here are
+656:fn stage2_is_byte_identical_on_its_corpus_families() {
+657:    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus");
+680:            .unwrap_or_else(|e| panic!("the corpus is readable: {e}"))
+681:            .map(|entry| entry.expect("a corpus entry").path())
+692:            "corpus family {family} has no programs to compare"
+697:            let source = fs::read_to_string(&path).expect("a corpus program is UTF-8");
+711:    // still passes with six corpus programs deleted, which is the whole claim
+718:        "only {checked} corpus programs were compared; stage 2 is byte-identical on \
+719:         every program of the corpus the frontend accepts, which is 318 of the 324 in \
+732:        "{refused} corpus programs in the families above are refused by the frontend; \
+744:/// The corpus families stage 2 does not compile yet.
+810:/// corpus walk that found it.
+1214:/// The corpus here is a *sample* of each family, so that the shapes a stage-2
+1216:/// `edge_stage3_is_byte_identical_on_every_corpus_program` is the same comparison
+1218:/// over the statement shapes the corpus families do not all reach.
+1221:/// `corpus/` prefix would name a directory under `target/tmp/` that nothing
+1261:/// One program per corpus family, named. A fixed sample rather than a slice, so
+1264:/// `-0001` is the first member of every family — the corpus counts from 1, so a
+1269:    ("arithmetic", "corpus/arithmetic-0001.rb"),
+1270:    ("control-flow", "corpus/control-flow-0001.rb"),
+1271:    ("functions", "corpus/functions-0001.rb"),
+1272:    ("lists", "corpus/lists-0001.rb"),
+1273:    ("loop-forms", "corpus/loop-forms-0001.rb"),
+1274:    ("nesting", "corpus/nesting-0001.rb"),
+1275:    ("numeric-boundary", "corpus/numeric-boundary-0001.rb"),
+1276:    ("objects", "corpus/objects-0001.rb"),
+1277:    ("records", "corpus/records-0001.rb"),
+1278:    ("stdlib", "corpus/stdlib-0001.rb"),
+1279:    ("text-ops", "corpus/text-ops-0001.rb"),
+1280:    ("unicode", "corpus/unicode-0001.rb"),
+1281:    ("value-tails", "corpus/value-tails-0001.rb"),
+1284:/// The S3 fixed point, over one program from every corpus family stage 2
+1300:        let source = fs::read_to_string(&path).expect("a corpus program is UTF-8");
+1332:/// The corpus families above are one program each, and each of them is a handful
+1373:            "to risky()\n    give back 1 / 0\nend\ntry\n    say risky()\ncatch failure\n    say \"caught\"\nfinally\n    say \"done\"\nend\nunless yes then\n    say \"no\"\nend\n",
+1384:            "say 0\nsay -0.0\nsay 1e308\nsay 5e-324\nsay 9007199254740993\nsay 123456789012345678\n",
+1423:/// The S3 comparison over the **whole** corpus, not a sample of it.
+1425:/// `stage2_is_byte_identical_on_its_corpus_families` makes this comparison with
+1431:fn edge_stage3_is_byte_identical_on_every_corpus_program() {
+1432:    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("corpus");
+1437:        .unwrap_or_else(|e| panic!("the corpus is readable: {e}"))
+1438:        .map(|entry| entry.expect("a corpus entry").path())
+1449:    // saw the whole corpus rather than a subset of it.
+1453:        "the corpus holds 324 programs outside `malformed`, and this walk found {total}; \
+1455:         corpus any more"
+===
+//! `bootstrap/compiler.rb` — the compiler written in Redblue (ladder stage S2).
+//!
+//! Stage 1 is the Rust `rb compile`: `src/lexer.rs` -> `src/parser.rs` ->
+//! `src/bytecode/codegen.rs` -> `Chunk::encode`. Stage 2 is
+//! `bootstrap/compiler.rb`: the same four stages, written in Redblue and run by
+//! the Rust `rb`. The ladder's rule is that stage 2 is not a *second* compiler
+//! but the *same* one, and the only evidence that says so is the bytes: for a
+//! program both engines accept, the two must produce one file, byte for byte.
+//!
+//! So every test here compares `fs::read(stage2.rbc)` against
+//! `compile_source(source).encode()` and nothing else. A stage-2 compiler that
+//! runs, emits a plausible file and differs in one byte fails every test here.
+//!
+//! Nothing in `bootstrap/` is reachable from `rb compile`, and nothing in `src/`
+//! special-cases a path: the tests would notice, because a shim would make the
+//! two byte-identical without the Redblue source doing the work.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The self-hosted compiler under test.
+fn compiler() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb")
+}
+
+/// A path under `target/tmp/`. Nothing is ever written to `corpus/` or
+/// `bootstrap/`: a test that rewrote what it is checking proves nothing.
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/bootstrap");
+    fs::create_dir_all(&dir).expect("scratch directory");
+    dir.join(name)
+}
+
+/// What one stage-2 run did.
+struct Stage2 {
+    bytes: Vec<u8>,
+    stderr: String,
+    succeeded: bool,
+}
+
+/// Reads a stage-2 output file, treating *absent* as "wrote nothing" and every
+/// other failure as the failure it is.
+///
+/// A stage 2 that refuses a program writes no file, and "no file" is a result
+/// several tests here assert. But that is the *only* absence these runs are
+/// allowed to have: `unwrap_or_default()` also turned an unreadable path — a
+/// directory where the file should be, a permissions failure, a full disk — into
+/// the same empty `Vec`, so a run whose output could not be read at all was
+/// reported as a compile that wrote nothing. That is the wrong diagnosis for the
+/// wrong cause, and on the byte-equality tests it hid behind a length mismatch
+/// rather than naming the IO error.
+///
+/// So: `NotFound` is the one answer that means "wrote nothing", and everything
+/// else stops the test by naming the file and the cause.
+fn read_output(path: &Path) -> Vec<u8> {
+    match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!(
+            "stage 2's output {} could not be read, so there is nothing to compare: {error}",
+            path.display()
+        ),
+    }
+}
+
+/// Removes a stale output file, so a run that writes nothing cannot be read as a
+/// run that wrote something.
+///
+/// This was `let _ = fs::remove_file(...)`, which discards every failure and not
+/// only the expected one. Several tests below assert "stage 2 wrote no file",
+/// and if the stale file could not be removed then the assertion would be
+/// reading the previous run's bytes and reporting them as this one's.
+///
+/// `NotFound` is the expected answer — there is nothing stale. Anything else is
+/// stopped here, by name and by cause.
+fn clear_output(path: &Path) {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+[0m
+[0m$ [0msed -n '2840,2900p' bootstrap/compiler.rb; echo "=== 3160-3280 ==="; sed -n '3160,3280p' bootstrap/compiler.rb
+if reads_value is no then
+            if stmt.e.k is not "expect" then
+                emit(2, 0, 0, stmt.l)
+            end
+        end
+    end
+    if stmt.s is "set" then
+        compile_expr(stmt.e, stmt.l)
+        emit_name(4, stmt.n, 0, stmt.l)
+    end
+    if stmt.s is "constant" then
+        compile_expr(stmt.e, stmt.l)
+        emit_name(46, stmt.n, 0, stmt.l)
+    end
+    if stmt.s is "setproperty" then
+        emit_name(3, stmt.o, 0, stmt.l)
+        compile_expr(stmt.e, stmt.l)
+        emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l)
+    end
+    if stmt.s is "if" then
+        // A condition written as `yes` or `no` already says which branch runs,
+        // so only that branch is compiled. No jump has been emitted yet, so
+        // pruning one cannot leave a target pointing at an instruction that is
+        // no longer there.
+        if stmt.c.k is "yes" then
+            compile_statements(stmt.t, depth, no, "statements")
+        end
+        if stmt.c.k is "no" then
+            compile_statements(stmt.e, depth, no, "statements")
+        end
+        if stmt.c.k is not "yes" then
+            if stmt.c.k is not "no" then
+                compile_expr(stmt.c, stmt.l)
+                set compile_statement_r to emit_jump_at(35, stmt.l)
+                // The slot travels as a parameter into the branch: a name in a variable
+                // would not survive the nested parse of that branch, because a name a
+                // Redblue function assigns is one program-wide name.
+                compile_if_branches(stmt, depth, compile_statement_r)
+            end
+        end
+    end
+    if stmt.s is "unless" then
+        compile_expr(stmt.c, stmt.l)
+        // There is no `JumpIfTrue`, so the condition is negated and the existing
+        // jump runs the body exactly when it was false.
+        emit(28, 0, 0, stmt.l)
+        set compile_statement_r to emit_jump_at(35, stmt.l)
+        compile_unless_body(stmt, depth, compile_statement_r)
+    end
+    if stmt.s is "foreach" then
+        compile_expr(stmt.e, stmt.l)
+        emit(36, 0, 0, stmt.l)
+        emit_name(4, stmt.v, 0, stmt.l)
+        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+    end
+    if stmt.s is "forrange" then
+        compile_expr(stmt.a, stmt.l)
+        compile_expr(stmt.b, stmt.l)
+        // Only the bounds the range actually has are compiled. A `for each i
+        // from 1 to 3` leaves `step` unset, and stage 1 pushes no step for it
+        // and emits no `POP` to undo one: `GET_RANGE`'s arity is the only thing
+=== 3160-3280 ===
+    end
+
+// `while` compiles its condition first and jumps back to it, so its head is the
+// length of the code before the condition rather than after it.
+//
+// The slot of that `JumpIfFalse` travels to `compile_while_body` as a parameter
+// for the reason `compile_if_branches`'s does: a name a Redblue function
+// assigns is one program-wide name, so a `while` inside this loop's body runs
+// `compile_while` again and would overwrite the slot this loop is holding. It
+// did, and the loop then patched the *inner* loop's jump with the outer one's
+// exit and left its own to default to the end of the block. Only compiling the
+// compiler found it: `lex_text` has a `while` inside a `while`, and every
+// corpus program it reached had one or the other.
+to compile_while(stmt, depth, top)
+    compile_expr(stmt.c, stmt.l)
+    set compile_while_slot to emit_jump_at(35, stmt.l)
+    compile_while_body(stmt, depth, top, compile_while_slot)
+    end
+
+// The body of a `while` and the two patches that close it: the condition's
+// `JumpIfFalse` out of the loop, and the jump at the end of the body back to the
+// condition.
+to compile_while_body(stmt, depth, top, slot)
+    compile_statements(stmt.t, depth, no, "statements")
+    set compile_while_body_back to length(G_CODE)
+    emit(34, top, 0, stmt.l)
+    patch_at(slot, length(G_CODE))
+    patch_at(compile_while_body_back, top)
+    end
+
+// The two branches of an `if`, once its `JumpIfFalse` has been emitted. `slot`
+// is where that jump is, and it is a parameter because the body below it is a
+// nested parse that would otherwise overwrite a name held in a variable.
+to compile_if_branches(stmt, depth, slot)
+    compile_statements(stmt.t, depth, no, "statements")
+    if length(stmt.e) is 0 then
+        patch_at(slot, length(G_CODE))
+    else
+        set compile_if_branches_r to emit_jump_at(34, stmt.l)
+        // The patch that sends the false branch past the `else` is recorded
+        // before the `else` is compiled, and its target is the instruction the
+        // `else` begins at: the one after the jump that skips over it, which is
+        // where the run stands now.
+        patch_at(slot, length(G_CODE))
+        compile_if_else(stmt, depth, compile_if_branches_r)
+    end
+    end
+
+// The `else` branch of an `if`, and the patch that sends the jump over it to
+// the end of the block. `end_slot` is where that jump is: the branch is
+// compiled between finding it and using it, so it travels as a parameter.
+to compile_if_else(stmt, depth, end_slot)
+    compile_statements(stmt.e, depth, no, "statements")
+    patch_at(end_slot, length(G_CODE))
+    end
+
+// The body of an `unless`, and the patch that ends it.
+to compile_unless_body(stmt, depth, slot)
+    compile_statements(stmt.t, depth, no, "statements")
+    patch_at(slot, length(G_CODE))
+    end
+
+// The opcode of a binary operator.
+to binary_opcode(op)
+    set binary_opcode_opcode to 0
+    set binary_opcode_opcode to 0
+    if op is "add" then
+        set binary_opcode_opcode to 13
+    end
+    if op is "sub" then
+        set binary_opcode_opcode to 14
+    end
+    if op is "mul" then
+        set binary_opcode_opcode to 15
+    end
+    if op is "div" then
+        set binary_opcode_opcode to 16
+    end
+    if op is "mod" then
+        set binary_opcode_opcode to 17
+    end
+    if op is "eq" then
+        set binary_opcode_opcode to 18
+    end
+    if op is "ne" then
+        set binary_opcode_opcode to 19
+    end
+    if op is "lt" then
+        set binary_opcode_opcode to 20
+    end
+    if op is "le" then
+        set binary_opcode_opcode to 21
+    end
+    if op is "gt" then
+        set binary_opcode_opcode to 22
+    end
+    if op is "ge" then
+        set binary_opcode_opcode to 23
+    end
+    if op is "and" then
+        set binary_opcode_opcode to 24
+    end
+    if op is "or" then
+        set binary_opcode_opcode to 25
+    end
+    if op is "in" then
+        set binary_opcode_opcode to 26
+    end
+    give back binary_opcode_opcode
+end
+
+// The numeric value an expression already has, when it is a literal or a
+// chain of literal arithmetic. `["none", 0]` says it is not one, and the caller
+// compiles the expression normally.
+//
+// The value travels as a parameter between the two sides because a `set` inside
+// a Redblue function writes a program-wide name: the left side's result would
+// otherwise be overwritten by the recursive call that computes the right side.
+// Arithmetic that the tree-walking VM refuses — a non-finite result, a division
+// or remainder by zero — is caught here and left as instructions, exactly where
+// `src/bytecode/codegen.rs` leaves it.
+[0m
+[0m$ [0msed -n '310,340p' tests/bootstrap_selfhost_test.rs; echo "=== codegen if ==="; grep -n "JumpIfFalse\|Jump\|literal\|YesNo\|Expr::YesNo\|if.*yes\|prune\|branch" src/bytecode/codegen.rs | head -60
+);
+
+    // A record with a repeated key, and a field that is missing.
+    assert_identical(
+        "edge_duplicate_and_missing_keys",
+        "set r to {a: 1, a: 2}\nsay r.a\nsay r.missing\n",
+    );
+
+    // The longest chain of binary operators, which is where two precedence
+    // tables disagree.
+    assert_identical(
+        "edge_operator_chain",
+        "say 1 + 2 * 3 - 4 / 2 mod 3 + 1\nsay 1 < 2 and 3 > 4 or 5 < 6\n",
+    );
+
+    // Constant folding must make the same keep/drop decision in both compilers:
+    // a division or remainder by zero and an overflowed product stay run-time
+    // operations rather than becoming constants.
+    assert_identical(
+        "edge_unfoldable_literal_arithmetic",
+        "say 1 / 0\nsay 1 mod 0\nsay 1e308 * 10\nsay 2 + 3\n",
+    );
+
+    // A line with no trailing newline *inside* a block, and a blank line
+    // between every pair of statements: both are places two statement readers
+    // can disagree about what a statement is.
+    assert_identical(
+        "edge_blank_lines",
+        "if yes then\n\n    say 1\n\n    say 2\n\nend\n",
+    );
+}
+=== codegen if ===
+175:    /// the program's own. An `if` branch, a loop body, a `catch` body, an
+179:    /// Before this was threaded, a branch's last statement left a value behind
+319:                then_branch,
+320:                else_branch,
+323:                // branch runs, so only that branch is compiled. Removing the
+326:                // branch that is kept is compiled in place of the whole `if`.
+329:                // `if f() then` is the reason this is only a literal — so it is
+331:                if let Expr::YesNo(taken) = condition {
+332:                    let branch = if *taken { then_branch } else { else_branch };
+333:                    self.statements(branch, code, blocks, depth, false, BodyKind::Statements)?;
+338:                    let to_else = jump(code, Opcode::JumpIfFalse, line);
+340:                        then_branch,
+347:                    if else_branch.is_empty() {
+350:                        let to_end = jump(code, Opcode::Jump, line);
+354:                            else_branch,
+367:                // There is no `JumpIfTrue`, so the condition is negated and the
+369:                // `end` of a one-branch block is that jump's landing pad.
+371:                let to_end = jump(code, Opcode::JumpIfFalse, line);
+386:                emit(code, Opcode::Jump, top, 0, line);
+409:                emit(code, Opcode::Jump, top, 0, line);
+418:                emit(code, Opcode::Jump, top, 0, line);
+423:                let to_end = jump(code, Opcode::JumpIfFalse, line);
+425:                emit(code, Opcode::Jump, top, 0, line);
+447:                emit(code, Opcode::JumpIfFalse, top, 0, condition_line);
+542:                // rather than only a literal the pool could hold. A field with
+771:    /// an expression can be a *function literal*, which is a declaration that
+791:            Expr::YesNo(b) => {
+792:                let index = self.constant(Constant::YesNo(*b));
+805:                // literals is worth a constant, not two pushes and an
+911:                let over = jump(code, Opcode::Jump, line);
+918:            // A literal is a declaration written where a value goes, so it
+922:            // the statement path is the only thing that pops: a literal has no
+928:            // gives a literal — the one-line `to (x) give back x * 2` and the
+[0m
+[0m$ [0msed -n '305,362p' src/bytecode/codegen.rs
+}
+            Statement::SetProperty {
+                object: object_name,
+                property,
+                value,
+            } => {
+                let object = self.text(object_name);
+                emit(code, Opcode::Load, object, 0, line);
+                self.expr(value, code, blocks, depth, line)?;
+                let target = self.text(&format!("{object_name}.{property}"));
+                emit(code, Opcode::SetProperty, target, 0, line);
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                // A condition written as `yes` or `no` already says which
+                // branch runs, so only that branch is compiled. Removing the
+                // other one cannot leave a jump pointing at an instruction that
+                // is no longer there: no jump has been emitted yet, and the
+                // branch that is kept is compiled in place of the whole `if`.
+                //
+                // Any other condition is a value the program has to compute —
+                // `if f() then` is the reason this is only a literal — so it is
+                // compiled as it was.
+                if let Expr::YesNo(taken) = condition {
+                    let branch = if *taken { then_branch } else { else_branch };
+                    self.statements(branch, code, blocks, depth, false, BodyKind::Statements)?;
+                } else {
+                    self.expr(condition, code, blocks, depth, line)?;
+                    // The `end` of an `if` with no `else` is where a false
+                    // condition lands, so there is one jump either way.
+                    let to_else = jump(code, Opcode::JumpIfFalse, line);
+                    self.statements(
+                        then_branch,
+                        code,
+                        blocks,
+                        depth,
+                        false,
+                        BodyKind::Statements,
+                    )?;
+                    if else_branch.is_empty() {
+                        patch_here(code, to_else);
+                    } else {
+                        let to_end = jump(code, Opcode::Jump, line);
+                        let else_start = code.len() as u32;
+                        patch(code, to_else, else_start);
+                        self.statements(
+                            else_branch,
+                            code,
+                            blocks,
+                            depth,
+                            false,
+                            BodyKind::Statements,
+                        )?;
+                        patch_here(code, to_end);
+                    }
+[0m
+[0m$ [0msed -n '3281,3370p' bootstrap/compiler.rb
+to fold_num(expr)
+    if expr.k is "num" then
+        give back ["num", expr.v]
+    end
+    if expr.k is "bin" then
+        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
+    end
+    give back ["none", 0]
+end
+
+to fold_num_bin(op, left, right_expr)
+    set fold_num_bin_right to fold_num(right_expr)
+    set fold_num_bin_out to ["none", 0]
+    if left[0] is "num" then
+        if fold_num_bin_right[0] is "num" then
+            set fold_num_bin_arithmetic to no
+            if op is "add" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "sub" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mul" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "div" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mod" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if fold_num_bin_arithmetic is yes then
+                set fold_num_bin_value to 0
+                set fold_num_bin_ok to yes
+                // Division and remainder by zero stay run-time operations, as
+                // they do in the Rust folder. The `try` below still protects the
+                // arithmetic, but the decision must not depend on which failures
+                // it happens to catch.
+                if op is "div" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if op is "mod" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    try
+                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
+                    catch error fold_num_bin_failure
+                        set fold_num_bin_ok to no
+                    end
+                end
+                // Overflow is an infinity, which `value * 0` turns into NaN
+                // while every finite value turns it into zero. This is the
+                // explicit counterpart of the Rust folder's `value.is_finite()`.
+                if fold_num_bin_ok is yes then
+                    if fold_num_bin_value * 0 is not 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    set fold_num_bin_out to ["num", fold_num_bin_value]
+                end
+            end
+        end
+    end
+    give back fold_num_bin_out
+end
+
+to fold_num_apply(op, left, right)
+    if op is "add" then
+        give back left + right
+    end
+    if op is "sub" then
+        give back left - right
+    end
+    if op is "mul" then
+        give back left * right
+    end
+    if op is "div" then
+        give back left / right
+    end
+    give back left mod right
+end
+
+to compile_expr(expr, line)
+    set compile_expr_folded to fold_num(expr)
+[0m
+[0m$ [0msed -n '395,420p' src/parser.rs; sed -n '490,520p' src/parser.rs; sed -n '4000,4080p' src/parser.rs
+/// The value is deliberately small. libstd gives a spawned thread a 2 MiB
+/// stack, and a debug build spends roughly 16 KiB of stack per level of nested
+/// brackets (eleven frames of `parse_primary` .. `parse_postfix`). Measured on
+/// this repository, 123 levels is where a 2 MiB test thread dies; 64 leaves
+/// nearly a 2x margin while staying far above anything hand-written.
+pub const MAX_NESTING_DEPTH: usize = 64;
+
+/// The deepest `if` / `for` / `to` / `object` / `try` / `test` blocks may nest
+/// before the parser gives up with a spanned [`Error::Parser`].
+///
+/// A block body is parsed by a recursive call back into `parse_statement`, so
+/// each nested block is a level of parser recursion, and the analyzer and VM
+/// then walk the same tree. The same 64-level budget as
+/// [`MAX_NESTING_DEPTH`] is used, because the same 2 MiB stack has to hold it.
+pub const MAX_BLOCK_DEPTH: usize = 64;
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+    depth: usize,
+    block_depth: usize,
+    /// How many `{…}` levels deep an expression being read out of a text
+    /// literal is.
+    ///
+    /// Shared by every parser in the chain, because each level is read by a
+    /// fresh [`Parser`] over a fresh source: a counter that belonged to a parser
+                    "Expected {} but got {}{}",
+                    expected_token(kind),
+                    found,
+                    suggestion
+                ),
+                token.span(),
+            ));
+        }
+
+        Ok(token)
+    }
+
+    /// Accounts for one more level of expression nesting.
+    ///
+    /// Returns a spanned [`Error::Parser`] once the nesting passes
+    /// [`MAX_NESTING_DEPTH`], so a pathological source line is a diagnostic
+    /// instead of a stack overflow.
+    fn enter_nesting(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(Error::Parser(
+                format!("Expression nests more than {MAX_NESTING_DEPTH} levels deep"),
+                self.span(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Releases `count` nesting levels claimed by [`Parser::enter_nesting`].
+    fn leave_nesting(&mut self, count: usize) {
+        self.depth = self.depth.saturating_sub(count);
+            "a parser starts with the whole budget"
+        );
+
+        assert!(
+            matches!(
+                outer.read_interpolated("x", span),
+                Ok(Some(Expr::Variable(ref name, _))) if name == "x"
+            ),
+            "a name inside the braces is read as an expression"
+        );
+        assert!(
+            outer
+                .read_interpolated("1 +", span)
+                .expect("a brace pair that holds no expression is text, not a failure")
+                .is_none(),
+            "a prefix of a larger expression is not a substitution"
+        );
+        assert_eq!(
+            outer.interp_depth.get(),
+            0,
+            "a read that came back — either way — spends nothing"
+        );
+
+        // The counter belongs to the chain, not to one parser: the fresh parser
+        // a nested read builds reads the same cell, so what the outer spends the
+        // inner sees.
+        outer.interp_depth.set(MAX_NESTING_DEPTH - 1);
+        let mut inner = interp_parser("");
+        inner.interp_depth = Rc::clone(&outer.interp_depth);
+        assert!(
+            matches!(
+                inner.read_interpolated("x", span),
+                Ok(Some(Expr::Variable(ref name, _))) if name == "x"
+            ),
+            "the last level of the budget is still usable"
+        );
+        assert_eq!(
+            outer.interp_depth.get(),
+            MAX_NESTING_DEPTH - 1,
+            "and the chain is back where it started"
+        );
+
+        // One more level is a diagnostic, and it is the chain's — so it is
+        // visible to every parser above it, not just the one that spent it.
+        outer.interp_depth.set(MAX_NESTING_DEPTH);
+        match outer.read_interpolated("x", span) {
+            Err(Error::Parser(message, at)) => {
+                assert!(
+                    message.contains(&MAX_NESTING_DEPTH.to_string()),
+                    "the diagnostic has to name the limit, got: {message}"
+                );
+                assert_eq!(
+                    at, span,
+                    "and it is reported at the string the braces were written in"
+                );
+            }
+            other => panic!("a spent budget is a diagnostic, not an answer: {other:?}"),
+        }
+        assert_eq!(
+            outer.interp_depth.get(),
+            MAX_NESTING_DEPTH,
+            "a spent budget stays spent, so the parser above it sees it too"
+        );
+    }
+
+    /// A source cannot reach [`MAX_NESTING_DEPTH`] — every level of nesting
+    /// costs an escaped copy of the level below it, so the source for *n* levels
+    /// grows like 2ⁿ — but a *few* levels are reachable, and the parser has to
+    /// read them as nesting rather than as text. This is the shape that proves
+    /// it: a text literal written inside an interpolated expression, whose own
+    /// content is a brace pair, which is a third level of substitution.
+    #[test]
+    fn edge_interpolation_nests_through_an_escaped_text_literal() {
+        let source = "set a to \"five\"\nset s to \"{\\\"{\\\"{a}\\\"}\\\"}\\\"\"\nsay s\n";
+        let program = parse(Lexer::tokenize(source).expect("the source should lex"))
+            .expect("the source should parse");
+        crate::analyzer::analyze(&program).expect("the program should analyze");
+        let (mut vm, run) = crate::interpreter::run_isolated(&program);
+        run.expect("the program runs");
+        assert_eq!(
+            vm.take_output(),
+[0m
+[0m$ [0mgrep -n "pub mod parser\|mod parser\|pub use.*parser\|MAX_NESTING" src/lib.rs
+21:pub mod parser;
+[0m
+[0m$ [0mgrep -rn "MAX_NESTING_DEPTH\|left.deep\|left_deep\|64" tests/*.rs | head -40
+tests/assertions_test.rs:46:fn number(n: f64) -> Value {
+tests/assertions_test.rs:241:    fails(assert_number_in_range(f64::NAN, 0.0, 1.0)).unwrap();
+tests/assertions_test.rs:243:        f64::INFINITY,
+tests/assertions_test.rs:244:        f64::NEG_INFINITY,
+tests/bench_test.rs:62:        let size: i64 = cells[1].parse().unwrap_or_else(|_| {
+tests/bench_test.rs:286:        child_sleep.as_millis() as i64,
+tests/bench_test.rs:374:    let error = bench::run_workload("fibonacci", i64::MAX, budget)
+tests/bench_test.rs:388:            assert_eq!(*size, i64::MAX);
+tests/bench_test.rs:409:    let cases: &[(&str, i64)] = &[
+tests/bench_test.rs:410:        ("fibonacci", i64::MAX),
+tests/bench_test.rs:413:        ("lex", i64::MAX),
+tests/bench_test.rs:466:fn edge_fibonacci_is_capped_where_f64_is_exact() {
+tests/bench_test.rs:471:    assert_eq!(row.answer, Value::Number(8_944_394_323_791_464.0));
+tests/bench_test.rs:474:        .expect_err("one past the exact f64 range must be refused");
+tests/bench_test.rs:639:        bench::parse_size(&i64::MAX.to_string()).expect("i64::MAX parses"),
+tests/bench_test.rs:640:        i64::MAX
+tests/bench_test.rs:643:        bench::parse_size("9223372036854775808").expect_err("one past i64::MAX must fail");
+tests/bench_test.rs:683:        let size: i64 = cells[1]
+tests/bench_test.rs:1192:            format!("{:.3} ms", row.elapsed.as_secs_f64() * 1000.0),
+tests/bench_test.rs:1462:            cells.get(1).and_then(|cell| cell.parse::<i64>().ok()),
+tests/bootstrap_selfhost_test.rs:375:    // exactly on the 64-level budget. Stage 2 used to charge the arm's else
+tests/bootstrap_selfhost_test.rs:2242:fn intern_number(stdout: &str, key: &str) -> i64 {
+tests/bootstrap_selfhost_test.rs:2244:        .parse::<i64>()
+tests/bytecode_test.rs:710:        (chunk.constants.len() as u64) < NO_CONST as u64,
+tests/bytecode_test.rs:1657:/// compiler will emit — the parser stops a source file 64 levels earlier, so
+tests/bytecode_vm_test.rs:406:        "numeric/i64-edge",
+tests/bytecode_vm_test.rs:1397:        "numeric/a-number-greater-than-i64",
+tests/bytecode_vm_test.rs:1419:        "numeric/the-largest-i64",
+tests/bytecode_vm_test.rs:1423:        "numeric/the-smallest-positive-i64-negated",
+tests/bytecode_vm_test.rs:2536:            turns as i64,
+tests/bytecode_vm_test.rs:2562:/// A count past `i64` saturates into the largest countable count, and what stops
+tests/bytecode_vm_test.rs:2571:fn edge_both_vms_saturate_a_count_beyond_i64_the_same_way() {
+tests/bytecode_vm_test.rs:2576:            i64::MAX,
+tests/collections_test.rs:516:            depth <= 64,
+tests/collections_test.rs:574:                Value::Number(current as f64),
+tests/collections_test.rs:686:        0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127,
+tests/collections_test.rs:724:    let expected = ((n as u64 * (n as u64 - 1)) / 2).to_string();
+tests/collections_test.rs:783:            &[deque, Value::Number(item as f64)],
+tests/collections_test.rs:810:            .map(|item| Value::Number(item as f64))
+tests/collections_test.rs:833:            &[deque, Value::Number(item as f64)],
+[0m
+[0m$ [0mgrep -n "enter_nesting\|leave_nesting" src/parser.rs
+507:    fn enter_nesting(&mut self) -> Result<()> {
+518:    /// Releases `count` nesting levels claimed by [`Parser::enter_nesting`].
+519:    fn leave_nesting(&mut self, count: usize) {
+2298:        self.enter_nesting()?;
+2300:        self.leave_nesting(1);
+2348:        self.enter_nesting()?;
+2350:        self.leave_nesting(1);
+2377:            self.enter_nesting()?;
+2385:        self.leave_nesting(chained);
+2402:            self.enter_nesting()?;
+2410:        self.leave_nesting(chained);
+2680:            self.enter_nesting()?;
+2688:        self.leave_nesting(chained);
+2708:                self.enter_nesting()?;
+2719:        self.leave_nesting(chained);
+2740:                self.enter_nesting()?;
+2751:        self.leave_nesting(chained);
+2761:                    self.enter_nesting()?;
+2763:                    self.leave_nesting(1);
+2771:                    self.enter_nesting()?;
+2773:                    self.leave_nesting(1);
+2866:                        self.leave_nesting(chained);
+2873:                self.enter_nesting()?;
+2901:                self.enter_nesting()?;
+2939:                self.leave_nesting(1);
+2942:                self.enter_nesting()?;
+2965:                        self.leave_nesting(chained);
+2978:                self.enter_nesting()?;
+2980:                self.leave_nesting(1);
+2982:                self.enter_nesting()?;
+3009:                self.enter_nesting()?;
+3020:        self.leave_nesting(chained);
+3106:                self.enter_nesting()?;
+3108:                self.leave_nesting(1);
+3116:                self.enter_nesting()?;
+3151:                self.leave_nesting(1);
+3159:                self.enter_nesting()?;
+3212:                self.leave_nesting(1);
+[0m
+[0m$ [0msed -n '3290,3335p' src/parser.rs
+let inner_column = span.column + 2 + index;
+            let expression = self.read_interpolated(&inner, Span::new(span.line, inner_column))?;
+            let Some(expression) = expression else {
+                literal.push('{');
+                index += 1;
+                continue;
+            };
+
+            if !literal.is_empty() {
+                parts.push(Expr::Text(std::mem::take(&mut literal)));
+            }
+            parts.push(expression);
+            substituted = true;
+            index = scan + 1;
+        }
+
+        if !literal.is_empty() {
+            parts.push(Expr::Text(literal));
+        }
+
+        Ok(substituted.then_some(parts))
+    }
+
+    /// Reads the source between a `{` and its `}` as one expression, or `None`
+    /// when it is not one.
+    ///
+    /// `None` is not an error: it is what makes `{` an ordinary character
+    /// again. The tokens are re-spanned onto `span` — the position of the first
+    /// character inside the braces — so a failure inside them is reported at the
+    /// text it was written in, and a token that moved keeps the word it was
+    /// lexed from: a rejection about one of them still has to name what the
+    /// writer typed.
+    fn read_interpolated(&mut self, source: &str, span: Span) -> Result<Option<Expr>> {
+        if source.trim().is_empty() {
+            return Ok(None);
+        }
+        let level = self.interp_depth.get();
+        if level >= MAX_NESTING_DEPTH {
+            // Left where it is on purpose. Every parser up the chain reads this
+            // same cell to tell a spent budget from "this is not an
+            // expression", and a budget that reset itself on the way out would
+            // be swallowed as an ordinary failed parse by the first of them.
+            return Err(self.interpolation_too_deep(span));
+        }
+        self.interp_depth.set(level + 1);
+        let read = self.read_interpolated_inner(source, span);
+[0m
+[0m$ [0msed -n '2330,2420p' src/parser.rs; echo '=== 2660-2725 ==='; sed -n '2660,2725p' src/parser.rs
+if self.current().map(|t| &t.kind) != Some(&TokenKind::MightFail) {
+            return Err(Error::Parser(
+                "`might` is half of the guard on its own: the form is `might fail \
+                 <call>`, not `might <call>` and not `fail <call>`"
+                    .to_string(),
+                first,
+            ));
+        }
+        self.advance(); // consume 'fail', the pair's other half
+
+        if !self.is_expression_start() {
+            return Err(Error::Parser(
+                "Expected a call after `might fail`".to_string(),
+                self.span(),
+            ));
+        }
+
+        let operand_span = self.span();
+        self.enter_nesting()?;
+        let operand = self.parse_expression()?;
+        self.leave_nesting(1);
+
+        match operand {
+            Expr::Call { .. } | Expr::MethodCall { .. } => {}
+            _ => {
+                return Err(Error::Parser(
+                    "`might fail` must be followed by a call, which this is not".to_string(),
+                    operand_span,
+                ))
+            }
+        }
+
+        Ok(Expr::MightFail(Box::new(operand)))
+    }
+
+    fn parse_or(&mut self) -> Result<Expr> {
+        let mut left = self.parse_and()?;
+        let mut chained = 0usize;
+
+        while let Some(Token {
+            kind: TokenKind::Or,
+            ..
+        }) = self.current()
+        {
+            self.advance();
+            let right = self.parse_and()?;
+            chained += 1;
+            self.enter_nesting()?;
+            left = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+
+        self.leave_nesting(chained);
+
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr> {
+        let mut left = self.parse_comparison()?;
+        let mut chained = 0usize;
+
+        while let Some(Token {
+            kind: TokenKind::And,
+            ..
+        }) = self.current()
+        {
+            self.advance();
+            let right = self.parse_comparison()?;
+            chained += 1;
+            self.enter_nesting()?;
+            left = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+
+        self.leave_nesting(chained);
+
+        Ok(left)
+    }
+
+    /// Whether the token `offset` positions after the current one is an
+    /// identifier spelled `word`. The word forms of comparison (`greater`,
+    /// `less`, `than`, `equal`) are plain identifiers to the lexer, so they
+    /// are matched by name here rather than by token kind.
+    fn is_word_ahead(&self, offset: usize, word: &str) -> bool {
+        matches!(
+=== 2660-2725 ===
+                }
+                Some(Token {
+                    kind: TokenKind::LessEqual,
+                    ..
+                }) => {
+                    self.advance();
+                    BinaryOp::LessEqual
+                }
+                Some(Token {
+                    kind: TokenKind::GreaterEqual,
+                    ..
+                }) => {
+                    self.advance();
+                    BinaryOp::GreaterEqual
+                }
+                _ => break,
+            };
+
+            let right = self.parse_addition()?;
+            chained += 1;
+            self.enter_nesting()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+
+        self.leave_nesting(chained);
+
+        Ok(left)
+    }
+
+    fn parse_addition(&mut self) -> Result<Expr> {
+        let mut left = self.parse_multiplication()?;
+        let mut chained = 0usize;
+
+        while let Some(token) = self.current() {
+            let op = match &token.kind {
+                TokenKind::Plus => Some(BinaryOp::Add),
+                TokenKind::Minus => Some(BinaryOp::Sub),
+                _ => None,
+            };
+
+            if let Some(op) = op {
+                self.advance();
+                let right = self.parse_multiplication()?;
+                chained += 1;
+                self.enter_nesting()?;
+                left = Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                };
+            } else {
+                break;
+            }
+        }
+
+        self.leave_nesting(chained);
+
+        Ok(left)
+    }
+
+    fn parse_multiplication(&mut self) -> Result<Expr> {
+        let mut left = self.parse_unary()?;
+[0m
+[0m$ [0msed -n '3270,3292p' bootstrap/compiler.rb
+// The numeric value an expression already has, when it is a literal or a
+// chain of literal arithmetic. `["none", 0]` says it is not one, and the caller
+// compiles the expression normally.
+//
+// The value travels as a parameter between the two sides because a `set` inside
+// a Redblue function writes a program-wide name: the left side's result would
+// otherwise be overwritten by the recursive call that computes the right side.
+// Arithmetic that the tree-walking VM refuses — a non-finite result, a division
+// or remainder by zero — is caught here and left as instructions, exactly where
+// `src/bytecode/codegen.rs` leaves it.
+to fold_num(expr)
+    if expr.k is "num" then
+        give back ["num", expr.v]
+    end
+    if expr.k is "bin" then
+        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
+    end
+    give back ["none", 0]
+end
+
+to fold_num_bin(op, left, right_expr)
+    set fold_num_bin_right to fold_num(right_expr)
+[0m
+[0m← [0mEdit bootstrap/compiler.rb
+Index: /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
++++ /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
+@@ -3311,12 +3311,14 @@
+ end
+ if fold_num_bin_arithmetic is yes then
+     set fold_num_bin_value to 0
+     set fold_num_bin_ok to yes
+-    // Division and remainder by zero stay run-time operations, as
+-    // they do in the Rust folder. The `try` below still protects the
+-    // arithmetic, but the decision must not depend on which failures
+-    // it happens to catch.
++    // Division and remainder by zero are decided here so the
++    // outcome does not depend on which failure the `try` happens to
++    // catch. A non-finite result needs no separate guard: Redblue's
++    // `+ - * / mod` build their result through the same number
++    // constructor the VM uses, which raises for an infinity or NaN,
++    // so the `try` already turns overflow into "do not fold".
+     if op is "div" then
+         if fold_num_bin_right[1] is 0 then
+             set fold_num_bin_ok to no
+         end
+
+[0m
+[0m← [0mEdit bootstrap/compiler.rb
+Index: /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
++++ /home/runner/work/rbops/rbops/redblue/bootstrap/compiler.rb
+@@ -3334,17 +3334,9 @@
+             catch error fold_num_bin_failure
+                 set fold_num_bin_ok to no
+             end
+         end
+-        // Overflow is an infinity, which `value * 0` turns into NaN
+-        // while every finite value turns it into zero. This is the
+-        // explicit counterpart of the Rust folder's `value.is_finite()`.
+         if fold_num_bin_ok is yes then
+-            if fold_num_bin_value * 0 is not 0 then
+-                set fold_num_bin_ok to no
+-            end
+-        end
+-        if fold_num_bin_ok is yes then
+             set fold_num_bin_out to ["num", fold_num_bin_value]
+         end
+     end
+ end
+
+[0m
+[0m$ [0msed -n '95,250p' tests/phase_150_opt_test.rs
+assert!(
+            has_constant(&chunk, &Constant::Number(expected)),
+            "{source:?} must fold to {expected}: {:?}",
+            chunk.constants
+        );
+        assert_eq!(
+            run(&chunk).0,
+            vec![redblue::Value::Number(expected).to_string()],
+            "{source:?} must print the folded remainder"
+        );
+    }
+}
+
+#[test]
+fn a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles() {
+    // The failing division sits at the bottom of the left spine, so every
+    // ancestor's fold walk reaches it. The parser's `MAX_NESTING_DEPTH` caps a
+    // binary chain at 64, so this uses the longest chain a program can write.
+    let mut source = String::from("say 1 / 0");
+    for _ in 0..60 {
+        source.push_str(" + 1");
+    }
+    source.push('\n');
+
+    let chunk = compile_source(&source).expect("the program compiles");
+
+    assert_eq!(count(&chunk, Opcode::Div), 1, "`1 / 0` must stay a DIV");
+    assert_eq!(
+        count(&chunk, Opcode::Add),
+        60,
+        "the additions must stay run-time operations"
+    );
+}
+
+#[test]
+fn unreachable_literal_if_branches_are_pruned() {
+    let false_then = compile_source("if no then say \"dead\" else say \"live\" end\n")
+        .expect("the program compiles");
+    assert_eq!(
+        count(&false_then, Opcode::Jump) + count(&false_then, Opcode::JumpIfFalse),
+        0,
+        "an `if no` must leave no jump behind"
+    );
+    assert!(
+        !has_constant(&false_then, &Constant::Text("dead".to_string())),
+        "the unreachable then-branch must not be compiled: {:?}",
+        false_then.constants
+    );
+    assert_eq!(run(&false_then).0, vec!["live".to_string()]);
+
+    let true_else = compile_source("if yes then say \"live\" else say \"dead\" end\n")
+        .expect("the program compiles");
+    assert_eq!(
+        count(&true_else, Opcode::Jump) + count(&true_else, Opcode::JumpIfFalse),
+        0,
+        "an `if yes` must leave no jump behind"
+    );
+    assert!(
+        !has_constant(&true_else, &Constant::Text("dead".to_string())),
+        "the unreachable else-branch must not be compiled: {:?}",
+        true_else.constants
+    );
+    assert_eq!(run(&true_else).0, vec!["live".to_string()]);
+}
+
+#[test]
+fn edge_division_by_zero_is_left_for_the_runtime() {
+    let chunk = compile_source("say 1 / 0\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Div),
+        1,
+        "`1 / 0` must stay a DIV instruction, or the runtime refusal disappears"
+    );
+    let (output, result) = run(&chunk);
+    assert!(
+        result.is_err(),
+        "running `1 / 0` must fail; it printed {output:?} instead"
+    );
+    assert!(
+        result.unwrap_err().contains("Division by zero"),
+        "the failure must be the tree-walker's division-by-zero refusal"
+    );
+}
+
+#[test]
+fn edge_zero_dividends_fold_while_a_zero_divisor_does_not() {
+    let folded = compile_source("say 0 - 0\n").expect("the program compiles");
+    assert_eq!(count(&folded, Opcode::Sub), 0);
+    assert!(has_constant(&folded, &Constant::Number(0.0)));
+    assert_eq!(run(&folded).0, vec!["0".to_string()]);
+
+    for source in ["say 0 / 0\n", "say 1 mod 0\n"] {
+        let chunk = compile_source(source).expect("the program compiles");
+        assert!(
+            count(&chunk, Opcode::Div) + count(&chunk, Opcode::Mod) == 1,
+            "{source:?} must keep its run-time operation"
+        );
+        assert!(run(&chunk).1.is_err(), "{source:?} must fail at run time");
+    }
+}
+
+#[test]
+fn edge_side_effecting_conditions_are_not_pruned() {
+    let source = "to f()\n    give back yes\nend\nif f() then\n    say \"yes\"\nend\n";
+    let chunk = compile_source(source).expect("the program compiles");
+
+    assert_eq!(count(&chunk, Opcode::Call), 1, "the call must stay");
+    assert_eq!(
+        count(&chunk, Opcode::JumpIfFalse),
+        1,
+        "a non-literal condition keeps its jump"
+    );
+    assert_eq!(run(&chunk).0, vec!["yes".to_string()]);
+}
+
+#[test]
+fn edge_overflowing_literal_arithmetic_stays_a_runtime_failure() {
+    let chunk = compile_source("say 1e308 * 10\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Mul),
+        1,
+        "an infinite result must not be folded into a constant"
+    );
+    let (output, result) = run(&chunk);
+    assert!(
+        result.is_err(),
+        "overflow must fail at run time; it printed {output:?} instead"
+    );
+}
+[0m
+[0m$ [0mgrep -n "fn parse_if\|TokenKind::If\|parse_block\|Else" src/parser.rs | head -40
+536:            Some(TokenKind::If)
+665:            TokenKind::If => self.parse_if()?,
+1027:    fn parse_if(&mut self) -> Result<Option<Statement>> {
+1037:            && self.current().map(|t| &t.kind) != Some(&TokenKind::Else)
+1050:            kind: TokenKind::Else,
+1067:                    kind: TokenKind::If,
+1696:            return self.parse_block_body();
+1723:                | Some(TokenKind::If)
+1771:        let body = self.parse_block_body()?;
+1818:    fn parse_block_body(&mut self) -> Result<Vec<Stmt>> {
+3513:        TokenKind::If
+3568:            TokenKind::Else => {
+3585:                    preceded_by_else == Some(tokens[index].line) && matches!(kind, TokenKind::If);
+3877:            TokenKind::If,
+3916:            TokenKind::If,
+[0m
+[0m$ [0msed -n '1027,1085p' src/parser.rs; sed -n '1818,1875p' src/parser.rs
+fn parse_if(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'if'
+        let condition = self.parse_expression()?;
+
+        self.skip_newlines();
+        self.expect(&TokenKind::Then)?;
+        self.skip_newlines();
+
+        let mut then_branch = Vec::new();
+        while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+            && self.current().map(|t| &t.kind) != Some(&TokenKind::Else)
+            && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+        {
+            if let Some(stmt) = self.parse_statement()? {
+                then_branch.push(stmt);
+            }
+            self.skip_newlines();
+        }
+
+        let mut else_branch = Vec::new();
+        let mut end_consumed = false;
+
+        if let Some(Token {
+            kind: TokenKind::Else,
+            line: else_line,
+            ..
+        }) = self.current()
+        {
+            let else_line = *else_line;
+            self.advance();
+            self.skip_newlines();
+
+            // `else if` on the same line is another arm of this `if`, not a
+            // nested `if` inside its `else` body: the chain shares one `end`.
+            // A newline between the two words makes the `if` an ordinary
+            // statement in the `else` body again, which is why the line is
+            // compared rather than only the token kind.
+            let is_else_if = matches!(
+                self.current(),
+                Some(Token {
+                    kind: TokenKind::If,
+                    line,
+                    ..
+                }) if *line == else_line
+            );
+
+            if is_else_if {
+                if let Some(stmt) = self.parse_statement()? {
+                    else_branch.push(stmt);
+                }
+                // The nested chain consumed the one `end` this whole `if`
+                // shares; expecting another here is the bug this form had.
+                end_consumed = true;
+            } else {
+                while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+                    && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+                {
+                    if let Some(stmt) = self.parse_statement()? {
+                        else_branch.push(stmt);
+    fn parse_block_body(&mut self) -> Result<Vec<Stmt>> {
+        self.skip_newlines();
+
+        let mut body = Vec::new();
+        while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+            && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+        {
+            if let Some(stmt) = self.parse_statement()? {
+                body.push(stmt);
+            }
+            self.skip_newlines();
+        }
+
+        Ok(body)
+    }
+
+    /// `module Name ... export ... end` — the declaration form `SPEC.md` §
+    /// Modules and `docs/GRAMMAR.md` § 3.1 write.
+    ///
+    /// The body is any statement, so an `export` inside it parses as the
+    /// statement it is and the VM reads what it published. An unclosed module
+    /// is refused here rather than swallowing the rest of the file.
+    fn parse_module(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'module'
+
+        let name = match self.current() {
+            Some(Token {
+                kind: TokenKind::Identifier(name),
+                ..
+            }) => {
+                let n = name.clone();
+                self.advance();
+                n
+            }
+            _ => {
+                return Err(Error::Parser(
+                    expected_name("module name", self.current()),
+                    self.span(),
+                ))
+            }
+        };
+
+        self.skip_newlines();
+
+        let mut body = Vec::new();
+        while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+            && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+        {
+            if let Some(stmt) = self.parse_statement()? {
+                body.push(stmt);
+            }
+            self.skip_newlines();
+        }
+
+        self.expect(&TokenKind::End)?;
+
+        Ok(Some(Statement::Module { name, body }))
+    }
+[0m
+[0m$ [0msed -n '250,340p' tests/bootstrap_selfhost_test.rs
+),
+    ];
+
+    for (name, source) in programs {
+        assert_identical(name, source);
+    }
+}
+
+/// The edge cases of the *source* a compiler has to read, not of the program it
+/// compiles: the shapes most likely to make the two lexers disagree.
+#[test]
+fn edge_source_shapes_are_byte_identical() {
+    // An empty file: the smallest program there is.
+    assert_identical("edge_empty", "");
+
+    // A file that is nothing but a comment and a blank line: no statements,
+    // and a lexer that disagrees about `Newline` tokens still shows here.
+    assert_identical("edge_comment_only", "// nothing at all\n\n   \n");
+
+    // A trailing comment on the last line, and no newline after it.
+    assert_identical("edge_no_trailing_newline", "set a to 1 // done");
+
+    // CRLF line endings: one `Newline` token, not two.
+    assert_identical("edge_crlf", "set a to 1\r\nset b to 2\r\nsay a + b\r\n");
+
+    // A keyword inside a string is text, and a `//` inside a string is text.
+    assert_identical(
+        "edge_keywords_in_text",
+        "say \"set to end if then\"\nsay \"a // b\"\n",
+    );
+
+    // Escapes: every one the lexer translates, and the quote and backslash
+    // that have to survive the round trip into a text constant.
+    assert_identical(
+        "edge_escapes",
+        "say \"tab:\\tnl:\\nquote:\\\"backslash:\\\\cr:\\r\"\n",
+    );
+
+    // An empty text constant: a zero-length string in the constant pool, which
+    // is the one entry whose length field is 0.
+    assert_identical("edge_empty_text", "say \"\"\n");
+
+    // Text whose bytes are not ASCII, so a compiler that assumes one byte per
+    // character writes a different file.
+    assert_identical(
+        "edge_unicode_text",
+        "say \"héllo wörld\"\nsay \"日本語\"\nsay \"emoji 🐉 and 🇬🇧\"\nsay \"combining é vs é\"\n",
+    );
+
+    // A number at each end of the range, and the ones that cannot be written
+    // back as their decimal text: the constant pool holds their bits.
+    assert_identical(
+        "edge_number_boundaries",
+        "say 0\nsay -0.0\nsay 1\nsay 0.1\nsay 0.2\nsay 0.3\nsay 1e308\nsay 5e-324\nsay 2.2250738585072014e-308\nsay 9007199254740993\nsay 123456789012345678\nsay 1e-300\nsay 3.14159265358979\n",
+    );
+
+    // Nesting: an `if` inside a loop inside a function inside a loop.
+    assert_identical(
+        "edge_nesting",
+        "to classify(xs)\n    for each x in xs\n        if x is greater than 10 then\n            say \"big\"\n        else\n            if x is greater than 5 then\n                say \"mid\"\n            else\n                say \"small\"\n            end\n        end\n    end\nend\nclassify([11, 6, 1])\n",
+    );
+
+    // A record with a repeated key, and a field that is missing.
+    assert_identical(
+        "edge_duplicate_and_missing_keys",
+        "set r to {a: 1, a: 2}\nsay r.a\nsay r.missing\n",
+    );
+
+    // The longest chain of binary operators, which is where two precedence
+    // tables disagree.
+    assert_identical(
+        "edge_operator_chain",
+        "say 1 + 2 * 3 - 4 / 2 mod 3 + 1\nsay 1 < 2 and 3 > 4 or 5 < 6\n",
+    );
+
+    // Constant folding must make the same keep/drop decision in both compilers:
+    // a division or remainder by zero and an overflowed product stay run-time
+    // operations rather than becoming constants.
+    assert_identical(
+        "edge_unfoldable_literal_arithmetic",
+        "say 1 / 0\nsay 1 mod 0\nsay 1e308 * 10\nsay 2 + 3\n",
+    );
+
+    // A line with no trailing newline *inside* a block, and a blank line
+    // between every pair of statements: both are places two statement readers
+    // can disagree about what a statement is.
+    assert_identical(
+        "edge_blank_lines",
+        "if yes then\n\n    say 1\n\n    say 2\n\nend\n",
+    );
+}
+[0m
+[0m← [0mEdit tests/phase_150_opt_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+@@ -7,8 +7,9 @@
+ //! value a program happens to print.
+ 
+ use redblue::bytecode::vm::BytecodeVm;
+ use redblue::bytecode::Constant;
++use redblue::parser::MAX_NESTING_DEPTH;
+ use redblue::{compile_source, Chunk, Opcode};
+ 
+ fn run(chunk: &Chunk) -> (Vec<String>, Result<(), String>) {
+     let mut vm = BytecodeVm::new();
+
+[0m
+[0m← [0mEdit tests/phase_150_opt_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+@@ -108,12 +108,13 @@
+ 
+ #[test]
+ fn a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles() {
+     // The failing division sits at the bottom of the left spine, so every
+-    // ancestor's fold walk reaches it. The parser's `MAX_NESTING_DEPTH` caps a
+-    // binary chain at 64, so this uses the longest chain a program can write.
++    // ancestor's fold walk reaches it. `MAX_NESTING_DEPTH` caps a binary chain
++    // at exactly this many additions, so this is the longest chain a program
++    // can write.
+     let mut source = String::from("say 1 / 0");
+-    for _ in 0..60 {
++    for _ in 0..MAX_NESTING_DEPTH {
+         source.push_str(" + 1");
+     }
+     source.push('\n');
+ 
+@@ -121,14 +122,81 @@
+ 
+     assert_eq!(count(&chunk, Opcode::Div), 1, "`1 / 0` must stay a DIV");
+     assert_eq!(
+         count(&chunk, Opcode::Add),
+-        60,
++        MAX_NESTING_DEPTH,
+         "the additions must stay run-time operations"
+     );
++
++    // One more addition crosses the parser's limit, so the boundary is pinned
++    // from both sides: the capped chain compiles and the next one does not.
++    source.truncate(source.trim_end().len());
++    source.push_str(" + 1\n");
++    assert!(
++        compile_source(&source).is_err(),
++        "a chain past MAX_NESTING_DEPTH must be refused"
++    );
+ }
+ 
+ #[test]
++fn empty_literal_if_branches_are_pruned() {
++    // The kept branch can be empty, not just non-empty: `if yes then end`
++    // removes the whole statement, and no jump may be left pointing at an
++    // instruction that is no longer there.
++    let empty_then = compile_source("if yes then end\n").expect("the program compiles");
++    assert_eq!(
++        count(&empty_then, Opcode::Jump) + count(&empty_then, Opcode::JumpIfFalse),
++        0,
++        "an empty `if yes then end` must leave no jump behind"
++    );
++    assert_eq!(run(&empty_then).0, Vec::<String>::new());
++
++    // `if no then ... end` keeps the (empty) else branch and must not compile
++    // the dead then-branch.
++    let empty_else = compile_source("if no then say \"dead\" end\n").expect("the program compiles");
++    assert_eq!(
++        count(&empty_else, Opcode::Jump) + count(&empty_else, Opcode::JumpIfFalse),
++        0,
++        "an empty kept else must leave no jump behind"
++    );
++    assert!(
++        !has_constant(&empty_else, &Constant::Text("dead".to_string())),
++        "the dead then-branch must not be compiled: {:?}",
++        empty_else.constants
++    );
++    assert_eq!(run(&empty_else).0, Vec::<String>::new());
++
++    // `if yes then else ... end` keeps the empty then-branch and drops the
++    // non-empty else.
++    let empty_then_with_else = compile_source("if yes then else say \"dead\" end\n")
++        .expect("the program compiles");
++    assert_eq!(
++        count(&empty_then_with_else, Opcode::Jump)
++            + count(&empty_then_with_else, Opcode::JumpIfFalse),
++        0,
++        "`if yes then else ... end` must leave no jump behind"
++    );
++    assert!(
++        !has_constant(&empty_then_with_else, &Constant::Text("dead".to_string())),
++        "the dead else-branch must not be compiled: {:?}",
++        empty_then_with_else.constants
++    );
++    assert_eq!(run(&empty_then_with_else).0, Vec::<String>::new());
++
++    // `if no then else ... end` keeps the non-empty else even though the then
++    // branch is empty.
++    let empty_then_live_else = compile_source("if no then else say \"live\" end\n")
++        .expect("the program compiles");
++    assert_eq!(
++        count(&empty_then_live_else, Opcode::Jump)
++            + count(&empty_then_live_else, Opcode::JumpIfFalse),
++        0,
++        "`if no then else ... end` must leave no jump behind"
++    );
++    assert_eq!(run(&empty_then_live_else).0, vec!["live".to_string()]);
++}
++
++#[test]
+ fn unreachable_literal_if_branches_are_pruned() {
+     let false_then = compile_source("if no then say \"dead\" else say \"live\" end\n")
+         .expect("the program compiles");
+     assert_eq!(
+
+[0m
+[0m← [0mEdit tests/phase_150_opt_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs
+@@ -111,15 +111,18 @@
+     // The failing division sits at the bottom of the left spine, so every
+     // ancestor's fold walk reaches it. `MAX_NESTING_DEPTH` caps a binary chain
+     // at exactly this many additions, so this is the longest chain a program
+     // can write.
+-    let mut source = String::from("say 1 / 0");
+-    for _ in 0..MAX_NESTING_DEPTH {
+-        source.push_str(" + 1");
+-    }
+-    source.push('\n');
++    let chain = |additions: usize| {
++        let mut source = String::from("say 1 / 0");
++        for _ in 0..additions {
++            source.push_str(" + 1");
++        }
++        source.push('\n');
++        source
++    };
+ 
+-    let chunk = compile_source(&source).expect("the program compiles");
++    let chunk = compile_source(&chain(MAX_NESTING_DEPTH)).expect("the program compiles");
+ 
+     assert_eq!(count(&chunk, Opcode::Div), 1, "`1 / 0` must stay a DIV");
+     assert_eq!(
+         count(&chunk, Opcode::Add),
+@@ -128,12 +131,10 @@
+     );
+ 
+     // One more addition crosses the parser's limit, so the boundary is pinned
+     // from both sides: the capped chain compiles and the next one does not.
+-    source.truncate(source.trim_end().len());
+-    source.push_str(" + 1\n");
+     assert!(
+-        compile_source(&source).is_err(),
++        compile_source(&chain(MAX_NESTING_DEPTH + 1)).is_err(),
+         "a chain past MAX_NESTING_DEPTH must be refused"
+     );
+ }
+ 
+
+[0m
+[0m← [0mEdit tests/bootstrap_selfhost_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/bootstrap_selfhost_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/bootstrap_selfhost_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/bootstrap_selfhost_test.rs
+@@ -329,8 +329,16 @@
+     "edge_unfoldable_literal_arithmetic",
+     "say 1 / 0\nsay 1 mod 0\nsay 1e308 * 10\nsay 2 + 3\n",
+ );
+ 
++// Literal-branch pruning where the kept branch is empty. A dangling jump
++// or a mis-patched target on the empty-branch shape shows up here as a
++// byte difference between the two compilers.
++assert_identical(
++    "edge_literal_if_branches",
++    "if yes then end\nif no then say \"dead\" end\nif yes then else say \"dead\" end\nif no then else say \"live\" end\nif no then say \"dead\" else say \"live\" end\nif yes then say \"live\" else say \"dead\" end\n",
++);
++
+ // A line with no trailing newline *inside* a block, and a blank line
+ // between every pair of statements: both are places two statement readers
+ // can disagree about what a statement is.
+ assert_identical(
+
+[0m
+[0m$ [0mgrep -c '^#\[test\]' tests/phase_150_opt_test.rs
+10
+[0m
+[0m← [0mEdit phases/phase-150/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+@@ -19,9 +19,9 @@
+ 
+ | File | Lines | What |
+ |---|---|---|
+ | src/bytecode/codegen.rs | +113 −22 | Added memoized `fold_numeric`/`numeric_constant`; a numeric literal expression is lowered to one `PUSH_CONST`; a literal `if yes`/`if no` compiles only the branch that runs. Division/remainder by zero and non-finite results stay run-time operations. |
+-| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact, with explicit zero-divisor and non-finite guards. |
++| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact. Division/remainder by zero is refused explicitly; overflow is rejected by the same number constructor the VM uses, inside the `try`, so no separate guard is needed. |
+ | tests/phase_150_opt_test.rs | +225 | New targeted suite: folding, chains, dead branches, zero divisors, negative/fractional remainders, depth, side-effecting conditions, overflow. |
+ | tests/bootstrap_selfhost_test.rs | +8 | Adds an unfoldable-literal corpus program so stage 1 and stage 2 agree on division/remainder by zero and overflow. |
+ | tests/bytecode_test.rs | +19 −25 | Three existing expected instruction sequences updated to the folded forms they now deliberately emit (no assertion weakened). |
+ 
+
+[0m
+[0m← [0mEdit phases/phase-150/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+@@ -35,9 +35,10 @@
+ |---|---|
+ | constant_expressions_fold_at_compile_time | happy path: `2 + 3` emits one constant and no `ADD`, and prints `5` |
+ | a_chain_of_literal_arithmetic_folds_to_one_value | nesting: an entire literal chain leaves no arithmetic opcode |
+ | folded_remainders_agree_with_the_vm_on_negative_and_fractional_operands | numeric boundary: folded `mod` matches the VM for `-7`, `7 mod -3` and `-7.5` operands |
+-| a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles | resource / nesting: the longest allowed left-deep chain with an unfoldable leaf still compiles |
++| a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles | resource / nesting: exactly `MAX_NESTING_DEPTH` additions compile, one more is refused |
++| empty_literal_if_branches_are_pruned | boundary: `if yes then end` and the empty-kept-branch `if no` shapes leave no jump and drop the dead branch |
+ | unreachable_literal_if_branches_are_pruned | boundary: both `if yes` and `if no` remove the dead branch and leave no jump |
+ | edge_division_by_zero_is_left_for_the_runtime | failure / numeric boundary: `1 / 0` keeps `DIV` and fails with `Division by zero` |
+ | edge_zero_dividends_fold_while_a_zero_divisor_does_not | zero / numeric boundary: `0 - 0` folds; `0 / 0` and `1 mod 0` stay run-time failures |
+ | edge_side_effecting_conditions_are_not_pruned | side effects: `if f() then` keeps its `CALL` and `JUMP_IF_FALSE` |
+
+[0m
+[0m← [0mEdit phases/phase-150/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+@@ -67,9 +67,9 @@
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --all-targets | 3790 passed, 0 failed |
+ | cargo test --lib | 804 passed, 0 failed |
+-| cargo test --test phase_150_opt_test | 9 passed, 0 failed |
++| cargo test --test phase_150_opt_test | 10 passed, 0 failed |
+ | cargo test --test bytecode_test | 51 passed, 0 failed |
+ | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+ | cargo test --test differential_test | 85 passed, 0 failed |
+ | cargo test --test bootstrap_selfhost_test | 50 passed, 0 failed (includes self-compilation fixed point) |
+
+[0m
+[0m$ [0mcargo fmt --all -- --check
+Diff in /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs:168:
+ 
+     // `if yes then else ... end` keeps the empty then-branch and drops the
+     // non-empty else.
+-    let empty_then_with_else = compile_source("if yes then else say \"dead\" end\n")
+-        .expect("the program compiles");
++    let empty_then_with_else =
++        compile_source("if yes then else say \"dead\" end\n").expect("the program compiles");
+     assert_eq!(
+         count(&empty_then_with_else, Opcode::Jump)
+             + count(&empty_then_with_else, Opcode::JumpIfFalse),
+Diff in /home/runner/work/rbops/rbops/redblue/tests/phase_150_opt_test.rs:185:
+ 
+     // `if no then else ... end` keeps the non-empty else even though the then
+     // branch is empty.
+-    let empty_then_live_else = compile_source("if no then else say \"live\" end\n")
+-        .expect("the program compiles");
++    let empty_then_live_else =
++        compile_source("if no then else say \"live\" end\n").expect("the program compiles");
+     assert_eq!(
+         count(&empty_then_live_else, Opcode::Jump)
+             + count(&empty_then_live_else, Opcode::JumpIfFalse),
+[0m
+[0m$ [0mcargo fmt --all && cargo fmt --all -- --check
+(no output)
+[0m
+[0m$ [0mcargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.13.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 6.69s
+[0m
+[0m$ [0mcargo test --lib
+...output truncated...
+
+Full output saved to: /home/runner/.local/share/opencode/tool-output/tool_24e833e06001lemPyDd43k8sZe
+
+test repl::tests::edge_a_block_of_few_very_long_lines_is_dropped_too ... ok
+test repl::tests::edge_a_run_of_a_file_that_cannot_be_read_reports_the_failure_and_the_session_goes_on ... ok
+test repl::tests::edge_a_run_of_a_file_that_does_not_parse_reports_the_failure_and_the_session_goes_on ... ok
+test repl::tests::edge_a_restored_command_is_listed_and_not_run_again ... ok
+test repl::tests::edge_a_stray_end_does_not_capture_the_lines_after_it ... ok
+test repl::tests::edge_a_session_refuses_a_watch_past_its_limit ... ok
+test repl::tests::edge_a_watch_on_an_unbound_name_reports_per_step_and_the_run_still_finishes ... ok
+test repl::tests::edge_a_watch_can_call_an_object_method_the_program_declared ... ok
+test repl::tests::edge_a_watch_that_panics_is_reported_rather_than_propagated ... ok
+test repl::tests::edge_a_watch_that_cannot_parse_fails_and_the_session_goes_on ... ok
+test repl::tests::edge_alias_cycle_refusal_uses_the_alias_wording ... ok
+test repl::tests::edge_a_watch_that_would_change_the_world_is_refused_and_writes_nothing ... ok
+test repl::tests::edge_an_imported_modules_internal_names_are_not_session_names ... ok
+test repl::tests::edge_an_unclosed_block_is_still_reported_at_end_of_input ... ok
+test repl::tests::edge_bind_follows_another_key ... ok
+test repl::tests::edge_bind_keeps_the_command_it_resolved_when_the_target_alias_changes ... ok
+test repl::tests::edge_bind_reaches_a_command_with_an_argument ... ok
+test repl::tests::edge_bind_refuses_a_key_bound_to_a_command_that_rebinds_it ... ok
+test repl::tests::edge_bind_refuses_a_key_bound_to_itself ... ok
+test repl::tests::edge_bind_refuses_a_key_that_is_not_usable ... ok
+test repl::tests::edge_bind_refuses_a_key_that_shadows_a_builtin_command ... ok
+test repl::tests::edge_alias_table_stops_at_its_capacity ... ok
+test repl::tests::edge_bind_refuses_a_target_that_is_not_a_command ... ok
+test repl::tests::edge_bind_refuses_an_indirect_cycle ... ok
+test repl::tests::edge_bind_refuses_an_unknown_command_at_bind_time ... ok
+test repl::tests::edge_bind_with_a_key_but_no_command_names_the_missing_command ... ok
+test repl::tests::edge_bind_with_no_argument_is_a_named_usage_error ... ok
+test repl::tests::edge_completion_after_reset_forgets_the_sessions_names ... ok
+test repl::tests::edge_bind_table_stops_at_its_capacity ... ok
+test repl::tests::edge_debug_resolves_a_relative_file_against_the_session_directory ... ok
+test repl::tests::edge_empty_input_is_not_recorded_and_runs_nothing ... ok
+test repl::tests::edge_control_d_ends_the_session_with_the_farewell_it_always_printed ... ok
+test repl::tests::edge_eof_with_an_unclosed_block_reports_it_and_lets_the_buffer_go ... ok
+test repl::tests::edge_eof_with_nothing_buffered_is_not_an_incomplete_block ... ok
+World
+Hello, World!
+30
+Adult
+Hello!
+Hello!
+Hello!
+Hello, World!
+test repl::tests::edge_every_example_is_a_program_the_session_runs ... ok
+Hello
+big
+1
+2
+3
+test repl::tests::edge_every_quick_reference_snippet_is_a_program_the_session_runs ... ok
+test repl::tests::edge_format_on_entry_survives_reset_on_both_sides ... ok
+test repl::tests::edge_format_with_an_empty_buffer_is_a_no_op ... ok
+test repl::tests::edge_inspect_finds_a_name_the_session_bound ... ok
+test repl::tests::edge_inspect_reports_the_redblue_type_of_the_value ... ok
+x
+x
+x
+x
+x
+x
+x
+x
+x
+x
+test repl::tests::edge_a_block_that_outgrows_the_buffer_is_dropped_not_kept ... ok
+test repl::tests::edge_macro_table_stops_at_its_capacity ... ok
+test repl::tests::edge_module_completion_offers_session_aliases_and_macro_names ... ok
+hi
+test repl::tests::edge_reset_drops_a_block_the_session_had_not_finished_typing ... ok
+test repl::tests::edge_restore_of_a_missing_file_leaves_the_history_alone ... ok
+test repl::tests::edge_sub_repl_commands_outside_a_session_say_how_to_open_one ... ok
+test repl::tests::edge_the_report_of_an_unclosed_block_echoes_only_some_of_it ... ok
+test repl::tests::edge_timing_survives_reset_on_both_sides ... ok
+test repl::tests::edge_vars_lists_every_name_in_a_fixed_order ... ok
+test repl::tests::edge_vars_lists_the_names_the_session_has_bound ... ok
+11
+test repl::tests::engines::bindings_survive_both_directions_of_a_switch ... ok
+test repl::tests::engines::edge_a_bare_vm_asks_without_switching ... ok
+test repl::tests::engines::edge_a_bytecode_import_joins_the_walker_context_on_a_switch ... ok
+test repl::tests::engines::edge_a_bytecode_object_joins_the_walker_context_on_a_switch ... ok
+7
+test repl::tests::engines::edge_a_saved_walker_session_returns_a_bytecode_session_to_the_walker ... ok
+test repl::tests::engines::edge_a_walker_state_section_names_the_engine_it_saved ... ok
+test repl::tests::engines::edge_an_import_alias_survives_a_second_bytecode_line ... ok
+test repl::tests::engines::edge_engine_specific_divergence_is_reported_with_the_engine_named ... ok
+test repl::tests::engines::edge_restoring_a_walker_session_with_aliases_keeps_the_default_prompt ... ok
+test repl::tests::engines::edge_vm_choice_survives_save_and_restore ... ok
+test repl::tests::engines::edge_vm_rapid_double_switch_is_idempotent ... ok
+test repl::tests::engines::edge_vm_refuses_a_third_engine_name_and_names_the_two ... ok
+test repl::tests::engines::edge_vm_switch_inside_a_multiline_block_applies_at_execution ... ok
+test repl::tests::engines::vm_switches_engine_and_the_next_program_runs_there ... ok
+test repl::tests::environment_map::edge_a_session_binding_that_shadows_an_import_stays_visible ... ok
+test repl::tests::environment_map::edge_an_import_lists_only_its_own_members_across_prefix_overlap ... ok
+test repl::tests::environment_map::edge_dir_on_a_non_record_omits_the_fields_section ... ok
+test repl::tests::environment_map::edge_dir_on_an_object_shows_its_type_fields_and_methods ... ok
+test repl::tests::environment_map::edge_dir_recognises_an_object_instance_bound_to_another_name ... ok
+test repl::tests::environment_map::edge_dir_recognises_an_object_returned_by_an_expression ... ok
+test repl::tests::environment_map::edge_dir_refuses_a_statement_rather_than_describing_it ... ok
+test repl::tests::environment_map::edge_environment_on_a_fresh_session_names_empty_sections ... ok
+test repl::tests::environment_map::edge_importing_does_not_duplicate_session_rows ... ok
+test repl::tests::environment_map::edge_typehints_omits_imported_module_placeholders ... ok
+test repl::tests::environment_map::edge_types_renders_a_hundred_field_record_completely ... ok
+test repl::tests::environment_map::edge_types_shows_a_rebound_object_name_by_its_actual_shape ... ok
+test repl::tests::environment_map::edge_types_walks_a_list_deeper_than_the_call_stack ... ok
+test repl::tests::environment_map::edge_types_with_no_records_bound_is_named_empty ... ok
+test repl::tests::environment_map::environment_has_session_import_and_builtin_sections ... ok
+test repl::tests::environment_map::the_environment_commands_parse ... ok
+test repl::tests::environment_map::typehints_track_a_rebinding_to_another_type ... ok
+test repl::tests::environment_map::types_names_the_record_shape_and_dir_lists_its_fields ... ok
+test repl::tests::error_rendering::a_failure_a_line_produces_is_drawn_with_that_line_under_it ... ok
+test repl::tests::error_rendering::a_failure_covering_several_lines_is_drawn_across_them ... ok
+test repl::tests::error_rendering::a_session_failure_says_the_same_place_run_does ... ok
+test repl::tests::error_rendering::colour_leaves_the_renderers_own_truncation_notice_unpainted ... ok
+test repl::tests::error_rendering::colour_paints_the_diagnostic_and_leaves_the_source_line_plain ... ok
+test repl::tests::error_rendering::edge_a_failure_inside_a_block_points_into_the_block ... ok
+test repl::tests::error_rendering::edge_a_failure_on_an_empty_line_is_drawn_as_an_empty_line ... ok
+test repl::tests::error_rendering::edge_a_failure_with_no_position_renders_the_message_alone ... ok
+test repl::tests::error_rendering::edge_a_line_with_wide_characters_is_drawn_intact ... ok
+test repl::tests::error_rendering::edge_a_position_beyond_the_buffer_renders_the_location_and_stops ... ok
+test repl::tests::error_rendering::edge_a_wide_line_is_drawn_whole_and_the_caret_stays_under_its_column ... ok
+test repl::tests::error_rendering::the_bytecode_engine_reports_the_same_failure_in_the_same_place ... ok
+test repl::tests::format_prints_the_canonical_block_without_running_it ... ok
+test repl::tests::funcs_lists_the_functions_the_session_declared ... ok
+test repl::tests::handle_command_consumes_a_command_and_leaves_source_alone ... ok
+test repl::tests::handle_command_of_quit_stops_the_session ... ok
+test repl::tests::handle_command_reports_a_command_missing_its_argument ... ok
+test repl::tests::interrupt_abandons_the_line_and_keeps_the_session_alive ... ok
+test repl::tests::introspection::doc_lists_the_members_the_registry_registers ... ok
+test repl::tests::edge_macro_recording_stops_at_its_line_capacity ... ok
+test repl::tests::introspection::edge_a_reset_forgets_the_lines_of_the_bindings_it_forgets ... ok
+test repl::tests::introspection::edge_a_value_read_by_a_set_stays_on_the_line_that_bound_it ... ok
+test repl::tests::introspection::edge_doc_and_completion_agree_about_which_names_are_modules ... ok
+test repl::tests::introspection::edge_doc_of_an_unknown_module_is_refused_by_name ... ok
+test repl::tests::introspection::edge_a_deeply_nested_question_is_refused_rather_than_overflowing ... ok
+test repl::tests::introspection::edge_help_names_every_command_that_inspects_code ... ok
+test repl::tests::introspection::edge_the_completer_offers_the_introspection_commands ... ok
+test repl::tests::introspection::edge_sighelp_of_an_empty_name_and_of_a_session_function ... ok
+test repl::tests::introspection::edge_type_of_an_unknown_name_is_a_clean_error ... ok
+test repl::tests::introspection::edge_type_refuses_a_call_that_changes_the_world_and_the_file_survives ... ok
+test repl::tests::introspection::edge_the_refusal_is_the_questions_and_not_the_language ... ok
+test repl::tests::introspection::edge_type_refuses_a_program_and_the_session_never_knows_it_happened ... ok
+test repl::tests::introspection::edge_type_refuses_a_call_written_through_an_import_alias ... ok
+test repl::tests::introspection::edge_type_refuses_a_question_whose_call_hides_behind_a_declared_function ... ok
+test repl::tests::introspection::edge_type_reports_the_sessions_own_errors_and_survives_them ... ok
+test repl::tests::introspection::edge_type_with_no_argument_is_refused_before_anything_runs ... ok
+test repl::tests::introspection::edge_which_names_a_module_the_session_declared_itself ... ok
+test repl::tests::introspection::edge_which_names_every_name_one_import_binds ... ok
+test repl::tests::introspection::sighelp_answers_for_every_registered_builtin ... ok
+test repl::tests::introspection::edge_which_reports_the_latest_set_of_a_name ... ok
+test repl::tests::introspection::type_answers_about_an_expression_the_session_never_bound ... ok
+test repl::tests::introspection::type_reports_the_value_its_kind_and_the_line_it_was_written_on ... ok
+test repl::tests::introspection::type_calls_a_session_function_without_running_it_against_the_session ... ok
+test repl::tests::introspection::which_distinguishes_a_builtin_a_session_binding_and_an_unknown_name ... ok
+test repl::tests::last_value_and_session_labels::catch_last_value_is_refused ... ok
+test repl::tests::introspection::which_tells_a_stdlib_member_from_a_modules_own_member ... ok
+test repl::tests::last_value_and_session_labels::constant_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_label_keeps_spaces_and_command_characters ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_cannot_be_empty ... ok
+test repl::tests::last_value_and_session_labels::declaring_last_value_is_refused_so_it_stays_a_view_of_underscore ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_is_trimmed_at_both_ends ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_with_a_bidi_control_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_survives_a_reset_that_forgets_bindings_and_checkpoints ... ok
+test repl::tests::last_value_and_session_labels::edge_a_session_label_with_a_newline_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_unicode_session_label_is_kept_whole ... ok
+test repl::tests::last_value_and_session_labels::edge_a_whitespace_only_session_label_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_a_zero_width_only_session_label_is_refused ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_error_names_the_missing_condition ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_labels_and_checkpoints_are_two_separated_sections ... ok
+test repl::tests::last_value_and_session_labels::edge_first_line_last_value_is_a_named_error_on_the_bytecode_engine ... ok
+test repl::tests::last_value_and_session_labels::edge_labels_are_listed_once_in_first_use_order ... ok
+test repl::tests::last_value_and_session_labels::edge_last_before_any_success_raises_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_last_command_after_a_failed_line_names_the_last_successful_value ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_carries_unicode_text_whole ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_after_only_a_nothing_line_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_is_readable_inside_a_function_body ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_error_is_the_same_condition_on_the_bytecode_engine ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_type_mismatch_is_a_clean_runtime_error ... ok
+test repl::tests::last_value_and_session_labels::edge_last_value_is_the_latest_success_across_function_calls ... ok
+test repl::tests::last_value_and_session_labels::edge_session_label_capacity_is_a_named_error ... ok
+test repl::tests::last_value_and_session_labels::field_name_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::edge_session_labels_stop_at_their_capacity ... ok
+test repl::tests::last_value_and_session_labels::for_each_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::for_range_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::function_literal_parameter_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::function_parameter_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::import_alias_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::import_name_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::labelling_a_session_does_not_change_a_program ... ok
+test repl::tests::last_value_and_session_labels::last_value_after_an_error_is_the_last_successful_value ... ok
+test repl::tests::last_value_and_session_labels::last_command_reports_the_same_value_as_the_name ... ok
+test repl::tests::last_value_and_session_labels::last_value_alias_is_not_listed_as_a_second_session_binding ... ok
+test repl::tests::last_value_and_session_labels::last_value_is_usable_as_a_name ... ok
+test repl::tests::last_value_and_session_labels::last_value_composes_in_a_following_expression ... ok
+test repl::tests::last_value_and_session_labels::last_value_is_usable_as_a_name_on_the_bytecode_engine ... ok
+test repl::tests::edge_every_block_form_asks_for_its_continuation_line ... ok
+test repl::tests::last_value_and_session_labels::last_value_stays_missing_after_only_a_failed_line ... ok
+test repl::tests::last_value_and_session_labels::module_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::method_name_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::method_parameter_last_value_is_refused_inside_an_object ... ok
+test repl::tests::last_value_and_session_labels::multiple_assignment_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::object_last_value_is_refused ... ok
+test repl::tests::last_value_and_session_labels::the_existing_underscore_binding_is_unchanged ... ok
+test repl::tests::last_value_and_session_labels::the_underscore_binding_cannot_be_reassigned_out_from_under_the_alias ... ok
+test repl::tests::load_runs_the_file_so_its_declarations_become_the_sessions_own ... ok
+test repl::tests::load_keeps_a_value_the_file_bound_where_run_does_not ... ok
+test repl::tests::last_value_and_session_labels::state_restores_keep_the_last_value_alias_equal_to_underscore ... ok
+test repl::tests::measure::bench_reports_min_median_max_and_mean_over_a_hundred_runs ... ok
+test repl::tests::measure::edge_a_broken_expression_is_the_language_error_and_unicode_measures_fine ... ok
+test repl::tests::measure::edge_a_run_count_that_is_not_a_positive_number_is_refused_by_name ... ok
+test repl::tests::measure::edge_time_with_no_argument_is_refused_before_anything_runs ... ok
+test repl::tests::measure::edge_a_failing_expression_reports_its_error_once_and_runs_once ... ok
+test repl::tests::measure::edge_timing_rejects_an_unknown_argument ... ok
+test repl::tests::measure::time_reports_a_wall_time_total_and_a_mean_over_ten_runs ... ok
+test repl::tests::measure::timed_code_runs_in_the_session_it_was_typed_in ... ok
+hi
+test repl::tests::measure::timing_annotates_results_only_while_it_is_on ... ok
+test repl::tests::measure::timing_stands_alone_for_a_line_that_produces_no_value ... ok
+test repl::tests::onboarding::a_hint_outside_the_tour_names_the_tour ... ok
+World
+test repl::tests::onboarding::a_hint_in_the_tour_names_the_step_it_is_for ... ok
+test repl::tests::onboarding::a_tutorial_is_a_numbered_tour_that_ends_at_examples ... ok
+test repl::tests::onboarding::edge_a_painted_hint_keeps_the_hint_readable ... ok
+test repl::tests::onboarding::edge_a_reset_forgets_the_tour_it_was_walked_through ... ok
+test repl::tests::onboarding::edge_a_failed_edit_leaves_no_copy_of_the_buffer_behind ... ok
+test repl::tests::onboarding::edge_a_save_that_is_not_text_is_refused_rather_than_parsed ... ok
+test repl::tests::onboarding::edge_a_scratch_path_already_taken_is_refused_rather_than_followed ... ok
+test repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended ... ok
+test repl::tests::onboarding::edge_an_editor_that_cannot_be_used_is_reported_rather_than_run ... ok
+test repl::tests::onboarding::edge_an_editor_that_names_nothing_is_refused_rather_than_spawned ... ok
+test repl::tests::onboarding::edge_an_edit_that_does_not_run_gives_the_block_back ... ok
+test repl::tests::onboarding::edge_edit_without_an_editor_names_the_variable_and_keeps_the_buffer ... ok
+World
+30
+Adult
+Hello!
+Hello!
+Hello!
+test repl::tests::onboarding::edge_every_scratch_name_taken_is_reported_as_the_range_it_tried ... ok
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::edge_every_step_of_the_tour_can_be_walked_by_typing_it ... ok
+something else
+test repl::tests::onboarding::edge_only_the_step_its_own_snippet_moves_the_tour_on ... ok
+{a: 1}
+test repl::tests::onboarding::edge_the_last_step_taken_is_the_end_of_the_tour ... ok
+test repl::tests::onboarding::edge_the_onboarding_commands_are_reachable_every_way ... ok
+test repl::tests::onboarding::edge_tutorial_with_colour_off_numbers_its_steps_and_emits_no_escapes ... ok
+test repl::tests::onboarding::edit_runs_what_the_editor_left_behind ... ok
+World
+30
+Adult
+Hello!
+Hello!
+Hello!
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::every_tutorial_snippet_is_a_program_the_session_runs ... ok
+test repl::tests::printing::edge_a_printing_command_does_not_change_the_session ... ok
+test repl::tests::printing::edge_a_printing_command_of_a_line_that_does_not_parse_is_refused ... ok
+test repl::tests::printing::edge_a_printing_command_refuses_a_program_and_the_session_never_knows_it_happened ... ok
+test repl::tests::printing::edge_a_table_of_one_record_names_its_keys_once ... ok
+test repl::tests::printing::edge_help_names_the_three_printing_commands ... ok
+test repl::tests::printing::pretty_output_reads_back_as_the_value_it_came_from ... ok
+test repl::tests::onboarding::edge_the_scratch_file_is_readable_by_its_owner_and_nobody_else ... ok
+test repl::tests::printing::the_three_printing_commands_answer_about_an_expression ... ok
+test repl::tests::onboarding::edge_a_block_the_editor_saved_past_the_session_limit_is_refused ... ok
+test repl::tests::printing::the_three_printing_commands_are_dispatched_and_not_run_as_source ... ok
+test repl::tests::search::edge_search_is_case_insensitive_and_carries_unicode ... ok
+saved
+counter
+saved
+1
+test repl::tests::search::edge_search_refuses_a_one_character_keyword_and_bare_search ... ok
+test repl::tests::search::edge_search_leaves_the_session_exactly_as_it_was ... ok
+test repl::tests::search::edge_search_with_no_matches_names_each_empty_source ... ok
+test repl::tests::save_and_restore_round_trip_the_session_through_the_repl ... ok
+test repl::tests::search::search_finds_the_help_text_too ... oksplit
+
+test repl::tests::search::search_finds_each_source_and_labels_it ... ok
+alpha
+test repl::tests::search::search_ranks_an_exact_name_above_a_substring ... ok
+test repl::tests::search::edge_search_treats_regex_characters_literally ... ok
+test repl::tests::search::search_history_hits_show_the_number_that_recalls_them ... ok
+test repl::tests::session_memory::edge_a_leading_tilde_expands_to_the_home_directory ... ok
+test repl::tests::session_memory::edge_checkpoint_history_is_bounded_and_drops_the_oldest_checkpoint ... ok
+test repl::tests::session_memory::edge_duplicate_checkpoint_name_is_refused_and_the_old_one_is_kept ... ok
+test repl::tests::session_memory::checkpoint_restore_brings_back_bindings_last_result_and_history_position ... ok
+test repl::tests::session_memory::edge_help_states_the_file_and_memory_restore_split ... ok
+test repl::tests::session_memory::edge_reset_returns_the_session_directory_to_the_process_directory ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_whole_session_state ... ok
+test repl::tests::session_memory::edge_restore_of_an_unknown_checkpoint_is_an_error_and_changes_nothing ... ok
+test repl::tests::session_memory::edge_redo_after_a_new_change_is_cleared ... ok
+test repl::tests::session_memory::edge_sessions_lists_creation_order_and_marks_the_current_checkpoint ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_session_directory ... ok
+test repl::tests::session_memory::edge_undo_after_one_set_removes_exactly_it_and_redo_brings_it_back ... ok
+test repl::tests::session_memory::edge_undo_after_restore_marks_the_checkpoint_whose_bindings_are_current ... ok
+test repl::tests::shell::edge_change_directory_accepts_a_relative_path_from_the_session_directory ... ok
+test repl::tests::shell::edge_change_directory_keeps_the_symlink_path_the_user_entered ... ok
+test repl::tests::shell::edge_change_directory_refuses_a_regular_file_and_names_it ... ok
+test repl::tests::shell::edge_change_directory_makes_load_resolve_there_and_pwd_is_distinct ... ok
+test repl::tests::shell::edge_change_directory_to_a_missing_path_names_it_and_leaves_the_directory_alone ... ok
+test repl::tests::shell::edge_listing_marks_directories_with_the_completion_separator ... ok
+test repl::tests::shell::edge_path_completion_in_a_missing_directory_offers_nothing ... ok
+test repl::tests::shell::edge_path_completion_follows_the_session_directory_after_cd ... ok
+test repl::tests::shell::edge_pipe_command_with_no_output_is_empty_and_succeeds ... ok
+test repl::tests::session_memory::edge_undo_history_is_bounded_and_drops_the_oldest_step ... ok
+test repl::tests::shell::edge_pipe_streams_a_megabyte_payload ... ok
+test repl::tests::shell::edge_pipe_with_no_last_result_names_what_is_missing ... ok
+test repl::tests::shell::edge_pipe_to_a_failing_command_surfaces_its_exit_and_keeps_the_session ... ok
+test repl::tests::shell::edge_pipe_to_a_missing_command_reports_the_shells_failure ... ok
+test repl::tests::shell::edge_shell_with_an_empty_command_is_a_usage_error_and_spawns_nothing ... ok
+test repl::tests::shell::edge_shell_carries_unicode_through_unchanged ... ok
+test repl::tests::shell::edge_shell_reports_a_failing_exit_code_instead_of_a_repl_failure ... ok
+body
+test repl::tests::surface::a_block_is_read_at_a_prompt_numbered_by_the_line_of_the_block ... ok
+test repl::tests::surface::a_prompt_format_becomes_the_prompt_the_next_line_is_read_at ... ok
+test repl::tests::surface::a_vm_switch_is_named_by_the_next_prompt ... ok
+test repl::tests::shell::pipe_sends_the_last_value_to_the_commands_stdin ... ok
+test repl::tests::surface::edge_a_bare_prompt_answers_at_the_prompt_the_next_line_is_read_at ... ok
+piped
+test repl::tests::surface::edge_a_prompt_of_none_with_a_trailing_space_is_kept_verbatim ... ok
+test repl::tests::surface::edge_a_piped_prompt_command_leaves_no_newline_in_the_prompt_or_the_history ... ok
+test repl::tests::surface::edge_a_prompt_that_looks_like_a_command_is_not_executed ... ok
+test repl::tests::shell::shell_runs_a_host_command_and_reports_output_and_exit_code ... ok
+test repl::tests::surface::edge_a_prompt_with_an_unknown_placeholder_is_refused ... ok
+test repl::tests::surface::edge_a_prompt_of_only_spaces_is_still_a_prompt ... ok
+test repl::tests::surface::edge_a_quoted_empty_prompt_is_set_through_the_command_and_still_evaluates ... ok
+test repl::tests::surface::edge_a_quoted_oversize_prompt_is_refused_and_the_old_prompt_kept ... ok
+test repl::tests::surface::edge_a_prompt_wider_than_the_terminal_is_kept_whole ... ok
+test repl::tests::surface::edge_a_quoted_prompt_with_text_keeps_its_quotes ... ok
+test repl::tests::surface::edge_a_second_repeat_reaches_the_same_line_as_the_first ... ok
+test repl::tests::surface::edge_a_quoted_whitespace_prompt_is_set_through_the_command ... ok
+test repl::tests::surface::edge_a_repeated_prompt_keeps_the_space_that_is_part_of_it ... ok
+test repl::tests::surface::edge_a_unicode_prompt_is_kept_whole_and_still_reads_a_program ... ok
+test repl::tests::surface::edge_an_empty_continuation_line_does_not_consume_a_number ... ok
+test repl::tests::surface::edge_an_oversize_prompt_format_is_refused_and_the_prompt_is_kept ... ok
+42
+test repl::tests::surface::edge_an_empty_prompt_still_reads_and_evaluates_a_program ... ok
+test repl::tests::surface::edge_an_oversize_unicode_prompt_is_refused_by_bytes_not_characters ... ok
+closed
+test repl::tests::surface::edge_an_unknown_placeholder_is_refused_by_name_and_the_prompt_is_kept ... ok
+test repl::tests::surface::edge_an_unclosed_string_is_a_parse_error_not_a_continuation ... ok
+test repl::tests::surface::edge_prompt_none_restores_the_default_format_and_the_rendered_prompt ... ok
+NESTED
+test repl::tests::surface::edge_nested_blocks_are_numbered_from_the_continuation_prompt ... ok
+test repl::tests::surface::edge_repeat_still_works_after_a_reset ... ok
+test repl::tests::surface::edge_the_greeting_with_colour_off_is_plain_aligned_and_complete ... ok
+test repl::tests::surface::the_greeting_names_the_crate_version_the_engine_and_what_the_keys_do ... ok
+test repl::tests::surface::edge_repeat_reruns_a_line_that_failed_rather_than_skipping_it ... ok
+body
+test repl::tests::themes::edge_a_theme_switch_reaches_the_live_line_source ... ok
+test repl::tests::surface::edge_repl_significant_text_in_a_prompt_does_not_break_continuation ... ok
+test repl::tests::the_read_loop_trims_and_skips_a_blank_line_exactly_as_the_pipe_did ... ok
+test repl::tests::themes::edge_switching_theme_updates_keyword_string_and_error_styles ... ok
+test repl::tests::themes::edge_theme_switch_is_immediate_and_no_colour_is_byte_identical ... ok
+2
+test repl::tests::themes::edge_themes_swatch_card_emits_no_escapes_when_colour_is_off ... ok
+test repl::tests::themes::edge_themes_card_lists_all_six_new_presets_with_swatches ... ok
+test repl::tests::themes::edge_unknown_theme_reports_names_and_leaves_session_usable ... ok
+test repl::tests::themes::themes_listing_names_every_theme_and_paints_each_sample ... ok
+test repl::tests::weight::edge_mem_on_a_fresh_session_names_every_zero ... ok
+test repl::tests::themes::edge_unknown_theme_suggests_the_closest_preset_and_keeps_the_old_one ... ok
+test repl::tests::weight::edge_mem_twice_leaves_bindings_and_last_result_alone ... ok
+test repl::tests::weight::edge_profile_with_no_previous_block_names_the_history ... ok
+first
+second
+test repl::tests::weight::profile_quotes_the_line_the_lexer_numbered ... ok
+test repl::tests::weight::edge_mem_reports_a_five_megabyte_text_without_copying_it ... ok
+test repl::tests::weight::mem_reports_the_largest_binding_and_its_size ... ok
+test repl::transcript::tests::a_block_is_one_exchange_holding_every_line_it_was_typed_on ... ok
+test repl::transcript::tests::a_block_starting_with_a_blank_line_round_trips ... ok
+test repl::transcript::tests::a_document_written_by_hand_is_read_the_same_way ... ok
+test repl::transcript::tests::a_session_read_back_from_its_own_markdown_is_the_session ... ok
+test repl::transcript::tests::an_exchange_keeps_its_input_apart_from_its_output ... ok
+test repl::transcript::tests::an_exchange_that_said_nothing_writes_no_output_block ... ok
+test repl::transcript::tests::an_exported_session_is_markdown_with_one_redblue_block_per_line ... ok
+test repl::tests::weight::profile_reports_only_the_last_block_not_the_earlier_one ... ok
+test repl::transcript::tests::edge_a_cleared_transcript_exports_an_empty_session ... ok
+test repl::transcript::tests::edge_a_line_that_prints_a_fence_is_written_inside_a_longer_one ... ok
+test repl::transcript::tests::edge_a_long_session_keeps_the_newest_exchanges_and_no_more ... ok
+test repl::transcript::tests::edge_a_session_that_has_run_nothing_says_so ... ok
+test repl::transcript::tests::edge_an_unclosed_fence_at_the_end_of_a_document_reads_as_nothing ... ok
+test repl::transcript::tests::edge_no_escape_sequence_can_reach_the_document ... ok
+test repl::transcript::tests::edge_the_fence_is_one_backtick_longer_than_the_longest_run_inside_it ... ok
+test repl::weight::tests::edge_human_bytes_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_memory_lines_report_every_zero_on_an_empty_session ... ok
+test repl::weight::tests::edge_profile_lines_keep_a_timing_past_the_source ... ok
+test repl::weight::tests::edge_profile_on_an_empty_block_still_names_a_zero_total ... ok
+test repl::weight::tests::edge_profile_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_source_lines_match_the_lexers_line_numbers ... ok
+test repl::weight::tests::edge_human_bytes_names_zero_and_keeps_the_raw_count ... ok
+test repl::weight::tests::memory_lines_order_the_largest_first_and_stop_at_the_listing_limit ... ok
+test repl::weight::tests::profile_lines_are_slowest_first_and_sum_to_the_total ... ok
+test repl::weight::tests::val_bytes_covers_a_compiled_block_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_multiple_assignment_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_statements_function_body ... ok
+test repl::weight::tests::val_bytes_covers_scalars_builtins_objects_and_functions ... ok
+test repl::weight::tests::val_bytes_covers_text_lists_records_and_sharing ... ok
+test runtime::expect_builtin_tests::edge_decode_base64_accepts_padding_forms_and_names_invalid_bytes ... ok
+test runtime::expect_builtin_tests::edge_decode_hex_names_the_unpaired_digit ... ok
+test runtime::expect_builtin_tests::edge_the_builtin_reports_its_own_argument_and_type_edges ... ok
+test runtime::expect_builtin_tests::the_builtin_accepts_a_matching_pair ... ok
+test runtime::expect_builtin_tests::the_builtin_prints_the_message_the_assertion_library_builds ... ok
+test runtime::module_binding_order_tests::edge_a_checked_multiple_assignment_uses_the_infallible_bind ... ok
+test runtime::module_binding_order_tests::edge_module_bindings_try_a_multiple_assignments_targets_in_reverse ... ok
+test runtime::tests::a_date_inside_the_window_round_trips_through_time_format ... ok
+test runtime::tests::a_pre_epoch_timestamp_is_a_date_not_an_error ... ok
+test runtime::tests::a_sleep_within_the_waitable_range_is_accepted ... ok
+test runtime::tests::edge_a_clock_before_the_epoch_is_a_runtime_error ... ok
+test runtime::tests::edge_a_date_outside_the_window_both_builtins_accept_is_refused ... ok
+test runtime::tests::edge_a_hash_collision_does_not_refuse_two_distinct_keys ... ok
+test runtime::tests::edge_a_sleep_the_clock_cannot_wait_is_a_runtime_error ... ok
+test runtime::tests::edge_a_timestamp_naming_no_instant_is_refused ... ok
+test runtime::tests::edge_json_writes_a_number_that_is_not_finite_as_null ... ok
+test runtime::tests::edge_lru_cache_keys_function_arguments_by_identity ... ok
+test runtime::tests::the_epoch_boundary_is_accepted_by_the_conversion ... ok
+test statistics::tests::correlation_of_a_line_is_one_and_of_opposites_is_minus_one ... ok
+test statistics::tests::edge_correlation_does_not_overflow_on_very_large_finite_values ... ok
+test statistics::tests::edge_correlation_refuses_a_flat_list_and_mismatched_lengths ... ok
+test statistics::tests::edge_mean_and_variance_do_not_overflow_on_large_finite_values ... ok
+test statistics::tests::edge_percentile_refuses_a_rank_outside_zero_to_one_hundred ... ok
+test statistics::tests::edge_statistics_refuse_an_empty_list ... ok
+test statistics::tests::mean_and_median_agree_with_hand_computation ... ok
+test statistics::tests::mode_answers_every_tie_in_ascending_order ... ok
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 804 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.74s
+[0m
+[0m$ [0mcargo test --test phase_150_opt_test
+[1m[92m   Compiling[0m redblue v0.13.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 4.52s
+[1m[92m     Running[0m tests/phase_150_opt_test.rs (target/debug/build/redblue/0fec7d0b92fc0262/out/phase_150_opt_test-0fec7d0b92fc0262)
+
+running 10 tests
+test a_chain_of_literal_arithmetic_folds_to_one_value ... ok
+test a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles ... ok
+test edge_division_by_zero_is_left_for_the_runtime ... ok
+test constant_expressions_fold_at_compile_time ... ok
+test edge_side_effecting_conditions_are_not_pruned ... ok
+test edge_zero_dividends_fold_while_a_zero_divisor_does_not ... ok
+test empty_literal_if_branches_are_pruned ... ok
+test folded_remainders_agree_with_the_vm_on_negative_and_fractional_operands ... ok
+test edge_overflowing_literal_arithmetic_stays_a_runtime_failure ... ok
+test unreachable_literal_if_branches_are_pruned ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[0m
+[0m$ [0mcargo test --test bootstrap_selfhost_test
+[1m[92m   Compiling[0m redblue v0.13.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.44s
+[1m[92m     Running[0m tests/bootstrap_selfhost_test.rs (target/debug/build/redblue/e62c1f418333e9da/out/bootstrap_selfhost_test-e62c1f418333e9da)
+
+running 50 tests
+test edge_a_construct_stage_two_cannot_compile_is_refused_rather_than_mistranslated ... ok
+test edge_a_broken_branch_is_refused_and_writes_nothing ... ok
+test edge_a_comparison_after_a_worded_index_is_the_same_program_on_both_engines ... ok
+test edge_a_block_before_the_flat_tail_does_not_truncate_the_program ... ok
+test edge_a_flat_program_above_the_limit_ending_in_a_nested_block_compiles ... ok
+test edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs ... ok
+test edge_a_flat_program_above_the_limit_is_byte_identical_to_stage_one ... ok
+test edge_a_flat_program_above_the_limit_with_an_unclosed_tail_block_is_refused ... ok
+test edge_a_flat_program_with_a_malformed_tail_at_the_limit_is_refused ... ok
+test edge_a_flat_program_with_a_malformed_tail_is_refused ... ok
+test edge_a_flat_program_at_the_call_depth_limit_compiles ... ok
+test edge_a_flat_program_above_the_limit_keeps_every_statement_in_order ... ok
+test edge_a_single_statement_program_compiles ... ok
+test edge_a_stray_end_after_statements_is_refused ... ok
+test edge_a_flat_program_one_past_the_call_depth_limit_compiles ... ok
+test edge_an_empty_program_compiles_to_a_runnable_file ... ok
+test edge_an_unclosed_nested_block_is_refused ... ok
+test edge_each_branch_compiles_the_statements_it_was_given ... ok
+test edge_empty_and_ten_kilobyte_names_are_interned_exactly ... ok
+test edge_engineered_collision_resolves_each_name_to_its_own_index ... ok
+test edge_a_while_loop_nested_in_another_patches_its_own_jump ... ok
+test edge_intern_hash_spreads_many_names_across_buckets ... ok
+test edge_intern_refuses_a_name_that_is_not_a_byte_list ... ok
+test edge_interning_the_same_name_1000_times_grows_the_table_once ... ok
+test edge_for_range_pushes_only_the_bounds_it_was_given ... ok
+test edge_malformed_source_is_reported_rather_than_compiled ... ok
+test edge_a_flat_program_with_comments_and_blank_lines_compiles ... ok
+test edge_name_heavy_fixture_is_byte_identical_in_both_stages ... ok
+test edge_nothing_heads_an_expression_on_both_engines ... ok
+test edge_stage3_is_byte_identical_on_a_sample_of_every_family ... ok
+test edge_source_shapes_are_byte_identical ... ok
+test edge_stage3_is_byte_identical_on_the_awkward_shapes ... ok
+test edge_stage3_refuses_every_malformed_corpus_program ... ok
+test edge_stage3_reports_a_failure_rather_than_writing_a_file ... ok
+test edge_the_bytecode_vm_hands_arguments_to_the_program_it_runs ... ok
+test edge_the_bytecode_vm_reports_a_bad_invocation_as_a_failure ... ok
+test edge_the_self_compilation_still_obeys_the_step_budget ... ok
+test edge_a_nested_block_one_statement_past_the_limit_compiles has been running for over 60 seconds
+test edge_last_statement_inside_a_nested_block_compiles has been running for over 60 seconds
+test edge_a_nested_block_one_statement_past_the_limit_compiles ... ok
+test edge_the_two_engines_run_a_branching_program_the_same ... ok
+test edge_this_heads_an_expression_on_both_engines ... ok
+test edge_stage3_is_byte_identical_on_every_corpus_program has been running for over 60 seconds
+test edge_this_is_a_worded_operand_on_both_compilers ... ok
+test edge_last_statement_inside_a_nested_block_compiles ... ok
+test edge_the_self_hosted_compiler_compiles_itself_byte_identically has been running for over 60 seconds
+test edge_stage3_is_byte_identical_on_every_corpus_program ... ok
+test edge_two_sibling_blocks_after_the_limit_keep_each_body ... ok
+test edge_three_consecutive_self_compilations_are_byte_identical has been running for over 60 seconds
+test stage2_is_byte_identical_for_each_statement_kind ... ok
+test stage2_is_byte_identical_for_an_else_if_chain ... ok
+test stage2_is_byte_identical_on_the_examples_and_the_modules ... ok
+test stage2_is_byte_identical_on_its_corpus_families ... ok
+test edge_three_consecutive_self_compilations_are_byte_identical ... ok
+test edge_the_self_hosted_compiler_compiles_itself_byte_identically ... ok
+
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 339.42s
+[0m
+[0m$ [0mls -la ../rbops/verify.sh; pwd
+-rwxr-xr-x 1 runner runner 32808 Dec  7 01:42 ../rbops/verify.sh
+/home/runner/work/rbops/rbops/redblue
+[0m
+[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-150"
+[1m== manifest[0m
+  [32mPASS[0m phase phase-150 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-149 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-150/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +658 -53 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 5
+  [32mPASS[0m test quota met: 10 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 4
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [32mPASS[0m reported test count (3790) matches actual (3790)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-150           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mgrep -rn "value \* 0\|non-finite guard\|explicit.*guard\|is_finite()" bootstrap/compiler.rb phases/phase-150/REPORT.md; git diff --stat
+phases/phase-150/REPORT.md:23:| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact. Division/remainder by zero is refused explicitly; overflow is rejected by the same number constructor the VM uses, inside the `try`, so no separate guard is needed. |
+ bootstrap/compiler.rb            | 124 +++++++++++++++-
+ phases/phase-150/REPORT.md       |  97 +++++++++++++
+ src/bytecode/codegen.rs          | 135 +++++++++++++++---
+ tests/bootstrap_selfhost_test.rs |  16 +++
+ tests/bytecode_test.rs           |  44 +++---
+ tests/phase_150_opt_test.rs      | 295 +++++++++++++++++++++++++++++++++++++++
+ 6 files changed, 658 insertions(+), 53 deletions(-)
+[0m
+[0m$ [0msed -n '3312,3350p' bootstrap/compiler.rb; git diff -- bootstrap/compiler.rb tests/phase_150_opt_test.rs tests/bootstrap_selfhost_test.rs phases/phase-150/REPORT.md | sed -n '1,220p'
+if fold_num_bin_arithmetic is yes then
+                set fold_num_bin_value to 0
+                set fold_num_bin_ok to yes
+                // Division and remainder by zero are decided here so the
+                // outcome does not depend on which failure the `try` happens to
+                // catch. A non-finite result needs no separate guard: Redblue's
+                // `+ - * / mod` build their result through the same number
+                // constructor the VM uses, which raises for an infinity or NaN,
+                // so the `try` already turns overflow into "do not fold".
+                if op is "div" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if op is "mod" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    try
+                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
+                    catch error fold_num_bin_failure
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    set fold_num_bin_out to ["num", fold_num_bin_value]
+                end
+            end
+        end
+    end
+    give back fold_num_bin_out
+end
+
+to fold_num_apply(op, left, right)
+    if op is "add" then
+        give back left + right
+    end
+diff --git a/bootstrap/compiler.rb b/bootstrap/compiler.rb
+index 6e88fa9..306af26 100644
+--- a/bootstrap/compiler.rb
++++ b/bootstrap/compiler.rb
+@@ -2857,12 +2857,26 @@ to compile_statement(stmt, depth, reads_value, body_kind)
+         emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l)
+     end
+     if stmt.s is "if" then
+-        compile_expr(stmt.c, stmt.l)
+-        set compile_statement_r to emit_jump_at(35, stmt.l)
+-        // The slot travels as a parameter into the branch: a name in a variable
+-        // would not survive the nested parse of that branch, because a name a
+-        // Redblue function assigns is one program-wide name.
+-        compile_if_branches(stmt, depth, compile_statement_r)
++        // A condition written as `yes` or `no` already says which branch runs,
++        // so only that branch is compiled. No jump has been emitted yet, so
++        // pruning one cannot leave a target pointing at an instruction that is
++        // no longer there.
++        if stmt.c.k is "yes" then
++            compile_statements(stmt.t, depth, no, "statements")
++        end
++        if stmt.c.k is "no" then
++            compile_statements(stmt.e, depth, no, "statements")
++        end
++        if stmt.c.k is not "yes" then
++            if stmt.c.k is not "no" then
++                compile_expr(stmt.c, stmt.l)
++                set compile_statement_r to emit_jump_at(35, stmt.l)
++                // The slot travels as a parameter into the branch: a name in a variable
++                // would not survive the nested parse of that branch, because a name a
++                // Redblue function assigns is one program-wide name.
++                compile_if_branches(stmt, depth, compile_statement_r)
++            end
++        end
+     end
+     if stmt.s is "unless" then
+         compile_expr(stmt.c, stmt.l)
+@@ -3254,7 +3268,104 @@ to binary_opcode(op)
+     give back binary_opcode_opcode
+ end
+ 
++// The numeric value an expression already has, when it is a literal or a
++// chain of literal arithmetic. `["none", 0]` says it is not one, and the caller
++// compiles the expression normally.
++//
++// The value travels as a parameter between the two sides because a `set` inside
++// a Redblue function writes a program-wide name: the left side's result would
++// otherwise be overwritten by the recursive call that computes the right side.
++// Arithmetic that the tree-walking VM refuses — a non-finite result, a division
++// or remainder by zero — is caught here and left as instructions, exactly where
++// `src/bytecode/codegen.rs` leaves it.
++to fold_num(expr)
++    if expr.k is "num" then
++        give back ["num", expr.v]
++    end
++    if expr.k is "bin" then
++        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
++    end
++    give back ["none", 0]
++end
++
++to fold_num_bin(op, left, right_expr)
++    set fold_num_bin_right to fold_num(right_expr)
++    set fold_num_bin_out to ["none", 0]
++    if left[0] is "num" then
++        if fold_num_bin_right[0] is "num" then
++            set fold_num_bin_arithmetic to no
++            if op is "add" then
++                set fold_num_bin_arithmetic to yes
++            end
++            if op is "sub" then
++                set fold_num_bin_arithmetic to yes
++            end
++            if op is "mul" then
++                set fold_num_bin_arithmetic to yes
++            end
++            if op is "div" then
++                set fold_num_bin_arithmetic to yes
++            end
++            if op is "mod" then
++                set fold_num_bin_arithmetic to yes
++            end
++            if fold_num_bin_arithmetic is yes then
++                set fold_num_bin_value to 0
++                set fold_num_bin_ok to yes
++                // Division and remainder by zero are decided here so the
++                // outcome does not depend on which failure the `try` happens to
++                // catch. A non-finite result needs no separate guard: Redblue's
++                // `+ - * / mod` build their result through the same number
++                // constructor the VM uses, which raises for an infinity or NaN,
++                // so the `try` already turns overflow into "do not fold".
++                if op is "div" then
++                    if fold_num_bin_right[1] is 0 then
++                        set fold_num_bin_ok to no
++                    end
++                end
++                if op is "mod" then
++                    if fold_num_bin_right[1] is 0 then
++                        set fold_num_bin_ok to no
++                    end
++                end
++                if fold_num_bin_ok is yes then
++                    try
++                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
++                    catch error fold_num_bin_failure
++                        set fold_num_bin_ok to no
++                    end
++                end
++                if fold_num_bin_ok is yes then
++                    set fold_num_bin_out to ["num", fold_num_bin_value]
++                end
++            end
++        end
++    end
++    give back fold_num_bin_out
++end
++
++to fold_num_apply(op, left, right)
++    if op is "add" then
++        give back left + right
++    end
++    if op is "sub" then
++        give back left - right
++    end
++    if op is "mul" then
++        give back left * right
++    end
++    if op is "div" then
++        give back left / right
++    end
++    give back left mod right
++end
++
+ to compile_expr(expr, line)
++    set compile_expr_folded to fold_num(expr)
++    if compile_expr_folded[0] is "num" then
++        emit_const(1, number_bytes(compile_expr_folded[1]), line)
++    end
++    if compile_expr_folded[0] is not "num" then
+     if expr.k is "num" then
+         emit_const(1, number_bytes(expr.v), line)
+     end
+@@ -3343,5 +3454,6 @@ to compile_expr(expr, line)
+         emit(45, 0, 0, line)
+     end
+     end
++    end
+ 
+ main()
+diff --git a/phases/phase-150/REPORT.md b/phases/phase-150/REPORT.md
+new file mode 100644
+index 0000000..77f1a86
+--- /dev/null
++++ b/phases/phase-150/REPORT.md
+@@ -0,0 +1,97 @@
++# Phase 150 — Add Bytecode Peephole Optimizer & Constant Folding Passes
++
++## Reproduction (before the change)
++
++`rb compile` on a literal expression emitted the arithmetic as run-time
++instructions. The smallest reproduction was:
++
++```sh
++printf 'say 2 + 3\n' > target/tmp/fold_repro.rb
++cargo run --quiet --bin rb -- compile target/tmp/fold_repro.rb -o target/tmp/fold_repro.rbc
++cargo run --quiet --bin rb -- dis target/tmp/fold_repro.rbc
++```
++
++The disassembly held `PUSH_CONST 2`, `PUSH_CONST 3`, `ADD`; the constant pool
++had no `5`. An `if no then ... else ... end` also emitted the dead branch and a
++`JUMP_IF_FALSE`, even though the condition was a literal.
++
++## What changed
++
++| File | Lines | What |
++|---|---|---|
++| src/bytecode/codegen.rs | +113 −22 | Added memoized `fold_numeric`/`numeric_constant`; a numeric literal expression is lowered to one `PUSH_CONST`; a literal `if yes`/`if no` compiles only the branch that runs. Division/remainder by zero and non-finite results stay run-time operations. |
++| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact. Division/remainder by zero is refused explicitly; overflow is rejected by the same number constructor the VM uses, inside the `try`, so no separate guard is needed. |
++| tests/phase_150_opt_test.rs | +225 | New targeted suite: folding, chains, dead branches, zero divisors, negative/fractional remainders, depth, side-effecting conditions, overflow. |
++| tests/bootstrap_selfhost_test.rs | +8 | Adds an unfoldable-literal corpus program so stage 1 and stage 2 agree on division/remainder by zero and overflow. |
++| tests/bytecode_test.rs | +19 −25 | Three existing expected instruction sequences updated to the folded forms they now deliberately emit (no assertion weakened). |
++
++The peephole is the sequence `PUSH_CONST a; PUSH_CONST b; ADD` collapsing to one
++`PUSH_CONST (a op b)`. No opcode or `.rbc` format change was made, so the
++format version stays `6` and every existing file still decodes.
++
++## Tests added
++
++| Test | Edge class covered |
++|---|---|
++| constant_expressions_fold_at_compile_time | happy path: `2 + 3` emits one constant and no `ADD`, and prints `5` |
++| a_chain_of_literal_arithmetic_folds_to_one_value | nesting: an entire literal chain leaves no arithmetic opcode |
++| folded_remainders_agree_with_the_vm_on_negative_and_fractional_operands | numeric boundary: folded `mod` matches the VM for `-7`, `7 mod -3` and `-7.5` operands |
++| a_long_left_deep_chain_whose_deepest_node_cannot_fold_compiles | resource / nesting: exactly `MAX_NESTING_DEPTH` additions compile, one more is refused |
++| empty_literal_if_branches_are_pruned | boundary: `if yes then end` and the empty-kept-branch `if no` shapes leave no jump and drop the dead branch |
++| unreachable_literal_if_branches_are_pruned | boundary: both `if yes` and `if no` remove the dead branch and leave no jump |
++| edge_division_by_zero_is_left_for_the_runtime | failure / numeric boundary: `1 / 0` keeps `DIV` and fails with `Division by zero` |
++| edge_zero_dividends_fold_while_a_zero_divisor_does_not | zero / numeric boundary: `0 - 0` folds; `0 / 0` and `1 mod 0` stay run-time failures |
++| edge_side_effecting_conditions_are_not_pruned | side effects: `if f() then` keeps its `CALL` and `JUMP_IF_FALSE` |
++| edge_overflowing_literal_arithmetic_stays_a_runtime_failure | numeric boundary: `1e308 * 10` is not folded and still fails at run time |
++
++Edge-case matrix:
++
++| Row | Status |
++|---|---|
++| empty | N/A — the change is arithmetic on literals; empty text/list/record expressions have no literal arithmetic to fold |
++| singleton | covered by `constant_expressions_fold_at_compile_time` (one binary expression) |
++| boundary | covered by `unreachable_literal_if_branches_are_pruned` and the zero-divisor test |
++| out_of_bounds | N/A — no indexing or jump-target growth is introduced; pruning emits fewer instructions and no dangling jumps |
++| type_mismatch | N/A — only numeric-literal pairs are folded, so no mixed-type operation is turned into a constant |
++| numeric_boundary | covered by division/modulo by zero and overflowed/non-finite results |
++| unicode | N/A — text arithmetic is intentionally not folded |
++| nesting_recursion | covered by `a_chain_of_literal_arithmetic_folds_to_one_value` |
++| duplicate_missing_keys | N/A — no record or constant-pool key path changes |
++| malformed_input | N/A — the frontend rejects malformed source before codegen; the corpus-family self-host test still passes |
++| resource_limit | N/A — folding emits fewer instructions and creates no new recursion or loop |
++
++## Gates
++
++| Gate | Result |
+[0m
+[0m$ [0mgit diff --numstat -- bootstrap/compiler.rb tests/phase_150_opt_test.rs tests/bootstrap_selfhost_test.rs src/bytecode/codegen.rs tests/bytecode_test.rs
+118	6	bootstrap/compiler.rb
+113	22	src/bytecode/codegen.rs
+16	0	tests/bootstrap_selfhost_test.rs
+19	25	tests/bytecode_test.rs
+295	0	tests/phase_150_opt_test.rs
+[0m
+[0m← [0mEdit phases/phase-150/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-150/REPORT.md
+@@ -19,11 +19,11 @@
+ 
+ | File | Lines | What |
+ |---|---|---|
+ | src/bytecode/codegen.rs | +113 −22 | Added memoized `fold_numeric`/`numeric_constant`; a numeric literal expression is lowered to one `PUSH_CONST`; a literal `if yes`/`if no` compiles only the branch that runs. Division/remainder by zero and non-finite results stay run-time operations. |
+-| bootstrap/compiler.rb | +124 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact. Division/remainder by zero is refused explicitly; overflow is rejected by the same number constructor the VM uses, inside the `try`, so no separate guard is needed. |
+-| tests/phase_150_opt_test.rs | +225 | New targeted suite: folding, chains, dead branches, zero divisors, negative/fractional remainders, depth, side-effecting conditions, overflow. |
+-| tests/bootstrap_selfhost_test.rs | +8 | Adds an unfoldable-literal corpus program so stage 1 and stage 2 agree on division/remainder by zero and overflow. |
++| bootstrap/compiler.rb | +118 −6 | Mirrored both passes in the stage-2 compiler (`fold_num`, `fold_num_bin`, `fold_num_apply`, and literal-branch pruning) so stage1 == stage2 stays byte-exact. Division/remainder by zero is refused explicitly; overflow is rejected by the same number constructor the VM uses, inside the `try`, so no separate guard is needed. |
++| tests/phase_150_opt_test.rs | +295 | New targeted suite: folding, chains, dead branches, zero divisors, negative/fractional remainders, depth, side-effecting conditions, overflow. |
++| tests/bootstrap_selfhost_test.rs | +16 | Adds unfoldable-literal and literal-`if` corpus programs so stage 1 and stage 2 agree on division/remainder by zero, overflow and empty-branch pruning. |
+ | tests/bytecode_test.rs | +19 −25 | Three existing expected instruction sequences updated to the folded forms they now deliberately emit (no assertion weakened). |
+ 
+ The peephole is the sequence `PUSH_CONST a; PUSH_CONST b; ADD` collapsing to one
+ `PUSH_CONST (a op b)`. No opcode or `.rbc` format change was made, so the
+
+[0m
+Fixed all findings.
+
+- **MAJOR** `bootstrap/compiler.rb`: removed the unreachable/panicking `fold_num_bin_value * 0` guard; the `try` is now documented as the overflow mechanism (arithmetic raises via `Value::number`). REPORT updated to match.
+- **MINOR** `tests/phase_150_opt_test.rs`: added empty-kept-branch disassembly tests (`if yes then end`, `if no then ... end`, etc.).
+- **MINOR** `tests/bootstrap_selfhost_test.rs`: added a literal-`if` corpus program so stage1/stage2 fixed-point covers the empty-branch shape.
+- **MINOR** depth test now builds exactly `MAX_NESTING_DEPTH` additions, asserts it compiles, and asserts one more is refused.
+
+Gates:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 804 pass
+- `cargo test --test phase_150_opt_test` — 10 pass
+- `cargo test --test bootstrap_selfhost_test` — 50 pass
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-150"` — PREFLIGHT CLEAN
