@@ -2,32 +2,24 @@
 > reviewer · deepseek-v4.1-flash-free
 [0m
 [0m→ [0mRead src/value.rs[90m [limit=200][0m
-[0m→ [0mRead tests/phase_149_value_size_test.rs[90m [limit=200][0m
-I'll inspect the key changed files, starting with the core value representation and its tests.
-[0m→ [0mRead src/value.rs[90m [limit=230, offset=400][0m
-[0m→ [0mRead tests/phase_149_value_size_test.rs[90m [limit=55, offset=200][0m
-Now the core `Value` definition around line 400-600.
-[0m→ [0mRead src/value.rs[90m [limit=265, offset=630][0m
-[0m→ [0mRead src/repl/weight.rs
-Now the constructors, `append` (the copy-on-write writer), and Debug.
-[0m✱ [0mGrep "kind_mut\(\)|make_mut|Arc::get_mut|Arc::try_unwrap"[90m in src · 13 matches[0m
-[0m✱ [0mGrep "fn (binary_op|index|property)\b"[90m in src/runtime.rs · 5 matches[0m
-Let me check how mutation/COW is used across the codebase and inspect the runtime's arithmetic path.
-[0m→ [0mRead src/interpreter.rs[90m [limit=80, offset=2530][0m
-[0m→ [0mRead src/interpreter.rs[90m [limit=55, offset=1990][0m
-[0m→ [0mRead phases/phase-149/ACCEPTANCE_STATUS.md
-[0m→ [0mRead src/runtime.rs[90m [limit=70, offset=4740][0m
-Let me verify the acceptance doc against the actual `Arc`-based code, and check the runtime push path.
-I've reached the tool budget. Synthesizing what I found.
+I'll inspect the core `Value` implementation and the new tests first.
+[0m→ [0mRead src/value.rs[90m [offset=200, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [limit=220, offset=400][0m
+[0m→ [0mRead tests/phase_149_allocation_test.rs
+[0m→ [0mRead src/value.rs[90m [limit=220, offset=620][0m
+[0m→ [0mRead src/value.rs[90m [limit=120, offset=840][0m
+[0m→ [0mRead tests/phase_149_value_size_test.rs[90m [limit=160][0m
+Now let me verify the acceptance tests and check the `Arc`/`Send` justification and `set_field` call sites.
+[0m✱ [0mGrep "stack_size|thread::Builder|thread::spawn|Builder::new"[90m in src · 9 matches[0m
+[0m✱ [0mGrep "set_field|\.kind\(\)"[90m in src · 100 matches[0m
+Let me verify the object-field-write test is not vacuous, and inspect the actual `set x.field` interpreter path.
+[0m→ [0mRead tests/phase_149_value_size_test.rs[90m [limit=140, offset=160][0m
+[0m→ [0mRead src/interpreter.rs[90m [limit=45, offset=2540][0m
+[0m✱ [0mGrep "set_field|SetProperty"[90m in src · 24 matches[0m
+I have enough to synthesize. Both engines route `set x.field` through `Value::set_field`, the size/roundtrip tests are real (compile-time and equality assertions, not upper bounds), and the `Arc` choice is justified because the VM is moved into a spawned thread (`src/interpreter.rs:243`). The remaining issues are narrow.
 
 FINDINGS:
+1. [MINOR] src/value.rs:732-744 — `set_field` now mutates `ValueKind::Object` fields, and both engines call it (`src/interpreter.rs:2566`, `src/bytecode/vm.rs:3386`), so `set p.text to ...` on a `path`/`matrix` object changed from a silent no-op to a real write. `REPORT.md`'s "Invariants touched: None … only the in-memory layout and the Debug delegation moved" is therefore false; this is an observable semantics change bundled into a layout phase. The new `Object` branch is only exercised for `path` (`tests/phase_149_value_size_test.rs:157-179`); there is no `matrix` case, so a matrix-invariant break would be uncaught. Fix: record the change as an invariant (or split it into its own phase) and add a `matrix` field-write test; a SPEC check would settle whether these writes are intended.
+2. [MINOR] tests/phase_149_allocation_test.rs:55-70 — `edge_reading_a_scalar_does_not_allocate` asserts exact equality of a process-global `GlobalAlloc` counter (`after == before`). That counter also observes any allocation from another test thread or libtest bookkeeping inside the measured window, so the gate can flake even though the code path is allocation-free. Fix: use a thread-local counter or assert a bounded delta rather than exact equality.
 
-1. [MAJOR] src/value.rs:596-597, 618-619 — `Value` is now `Value(Arc<ValueKind>)`, and `from_kind` is `Value(Arc::new(kind))`, so **every scalar construction heap-allocates and every clone/drop performs atomic refcount traffic**. `Value::Number` (src/value.rs:618) routes through this, so every arithmetic result, boolean and `nothing` is now a malloc/free plus atomics where the pre-phase inline enum (NATIVE.md: "a Rust enum with twelve variants") was a pure stack copy. The `Arc::make_mut` write path (src/value.rs:583) additionally deep-clones the whole `ValueKind` (including `Box<String>`/fields) when shared. This is a first-order regression for the numeric workloads the phase benchmarks (`fibonacci`, `primes`), yet docs/PERFORMANCE_HISTORY.md §3 claims those improved 1.05×/1.11×. That claim cannot be reconciled with this code and looks unmeasured/fabricated. VERIFIED: traced — `Value::Number` → `from_kind` → `Arc::new` at src/value.rs:597,619; every call allocates. Fix: keep scalars inline (box only the wide variants) or use `Rc`, then reproduce the benchmark on the shipped tree before claiming a speedup.
-
-2. [MAJOR] docs/PERFORMANCE_HISTORY.md §3 (phase 149) — the round-2 edit *removed* the honest caveat and the `lex −2.8% (regressed)` disclosure and replaced them with a rosier table where "every workload faster", simultaneously changing the hardware line from EPYC 7763 to EPYC 9V74 and dropping the note that the earlier numbers predated the final handle. Rewriting the benchmark narrative and hardware during a review-fix round, without a reproducible artifact, is the fake-completion pattern. Fix: publish the raw alternating-run medians and the exact commit/hardware used, or mark the perf section unverified.
-
-3. [MINOR] src/value.rs:422, 428 — `Text(Box<String>)` and `Builtin(Box<String>)` remain boxed inside a `ValueKind` that is *already* heap-allocated behind the `Arc`. A text value is thus three allocations (Arc control block → `ValueKind` → `Box<String>` → `String` buffer), and the `Box` is now redundant indirection that the phase introduced with the outer handle. Fix: store `String` directly in `ValueKind::Text`; the outer `Arc` already provides indirection.
-
-4. [MINOR] tests/phase_149_value_size_test.rs:124 and src/interpreter.rs:2560-2562 — the only copy-on-write test added covers `Value::append` on a list. The record/object write path (`SetProperty`) now relies on `get_var(...).kind()` (the `Option<Value>::kind` → `into_kind` route) plus `Arc::make_mut` on the field map, and there is no test that `set copy.field` on a cloned record leaves the original unchanged. Add an explicit record/object COW test, since that is the branch most likely to alias under the new outer `Arc`.
-
-REVIEW VERDICT: FINDINGS 4
+REVIEW VERDICT: FINDINGS 2
