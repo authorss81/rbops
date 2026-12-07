@@ -1,29 +1,25 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m✱ [0mGrep "collect_cycles|CycleCell|collect_then|CYCLE|registry|trial"[90m 47 matches[0m
-[0m✱ [0mGrep "collect_cycles|collect_then"[90m 23 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1450, limit=180][0m
-[0m→ [0mRead src/value.rs[90m [offset=1629, limit=200][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=1250, limit=90][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=201, limit=201][0m
-[0m→ [0mRead src/interpreter.rs[90m [offset=1960, limit=60][0m
-[0m✱ [0mGrep "fn (Record|List|Function|Object|record|list|function|object|identity)\b"[90m 8 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1960, limit=45][0m
-[0m→ [0mRead src/value.rs[90m [offset=1075, limit=40][0m
-[0m→ [0mRead src/value.rs[90m [offset=1345, limit=65][0m
-[0m✱ [0mGrep "struct (ObjectValue|FunctionValue)|impl ObjectValue|impl FunctionValue"[90m 3 matches[0m
+[0m✱ [0mGrep "collect_cycles|collect_then|CYCLE_NODES"[90m 9 matches[0m
+[0m✱ [0mGrep "fn collect_cycles|fn collect_then|struct CycleCell|CYCLE_NODES|fn is_cycle_node|fn clear_cycle_edges|fn cycle_edges|struct CycleNodes|fn register|fn snapshot|COLLECT_LOCK|impl.*CycleCell|unsafe impl"[90m 13 matches[0m
+[0m→ [0mRead src/value.rs[90m [offset=1450, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1650, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1268, limit=190][0m
+[0m→ [0mRead src/value.rs[90m [offset=1849, limit=40][0m
+[0m✱ [0mGrep "pub enum ValueKind|struct FunctionValue|struct ObjectValue|pub struct Fields|enum SmallList|fn identity|struct SmallList|pub enum SmallList|type Shared"[90m 7 matches[0m
+[0m✱ [0mGrep "ValueKind::[A-Za-z]+\(|^\s{4}[A-Z][A-Za-z]+\("[90m 92 matches[0m
 [0m→ [0mRead src/value.rs[90m [offset=80, limit=70][0m
-[0m→ [0mRead src/value.rs[90m [offset=505, limit=40][0m
+[0m→ [0mRead src/value.rs[90m [offset=940, limit=175][0m
+[0m✱ [0mGrep "#\[test\]|fn [a-z_]+\(\)|assert|unsafe|force_insert|ignore|collect_cycles|take_output|expect\("[90m 100 matches[0m
+[0m✱ [0mGrep "fn run_statements|run_statements\(|run_statements_uncollected|fn run\b|collect_cycles|collect_then"[90m 6 matches[0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [offset=449, limit=100][0m
 FINDINGS:
 
-1. [MAJOR] src/value.rs:1648 — `visit_cycle_edges` follows only `FunctionValue.captured`; it ignores `FunctionValue.cache` (`Arc<OnceLock<Mutex<LruCache>>>`, src/value.rs:117), which memoises return `Value`s. A cycle whose only closing path runs through a memoized function's cache (function → cache → returned record → function) is invisible to trial deletion: the cache's strong reference to the returned value is never subtracted in `internal`, so that value always looks externally rooted (`outside > 0`), is kept as a live root, and keeps the function alive through reachability. `clear_cycle_edges` (src/value.rs:1670) compounds this by replacing only `captured`, never the cache, so a garbage function with a populated cache can never reach zero. The REPORT/MEMORY claim that closure cycles are reclaimed is therefore incomplete for `lru_cache` functions. — Fix: visit cache-held values as edges in `visit_cycle_edges`, and drop/clear the cache in `clear_cycle_edges`, or document the memoized-cycle limitation and pin it with a failing-first test. — VERIFIED: traced the only function edge visitor (src/value.rs:1648-1653) and the clearer (src/value.rs:1670); neither touches `cache`.
+1. [BLOCKER] src/value.rs:1487 — `unsafe impl<T: Send + Sync> Sync for CycleCell<T>` is unsound now that the registry is process-wide: the collector can `Weak::upgrade` a node and read it (`:1758`, `:1788`, `:1813`) while the owning thread is inside `kind_mut`, which observes `Arc::strong_count == 1` (`:1284`) and then writes in place through `&mut *self.0.get()` (`:1297`). `CYCLE_COLLECTION` (`:1590`, taken at `:1748`) serialises only other collectors, never `kind_mut`, so `collect_cycles()` on thread B can race `set`/`append` on thread A and produce a real data race on `ValueKind` (UB) — precisely the case the `Send`/`Sync` impls promise cannot occur. The strong-count check cannot establish exclusivity because a `Weak` in the global registry can be upgraded at any time. VERIFIED: traced the interleaving at the cited lines; no lock is shared between `kind_mut` and `collect_cycles`. Fix: make `kind_mut` and collection mutually exclusive (hold the same lock across the count-check + write, or use an atomic "collector active" guard), or stop claiming `Value: Send + Sync` and keep the registry thread-local.
 
-2. [MINOR] tests/phase_153_cycle_collector_test.rs:379 — `edge_empty_graph_collection_is_a_noop` cannot fail: `drop(value)` frees the record by reference counting (strong count reaches zero) before `collect_cycles()` runs, so `watch.upgrade().is_none()` holds even if `collect_cycles` were deleted entirely. It does not exercise the empty-graph path the REPORT's matrix claims it covers. — Fix: build a value the collector alone must free, or assert an observable registry/collector effect rather than a value that refcounting already reclaimed.
+2. [MAJOR] src/value.rs:1802 — trial deletion treats a node as a root only when `Arc::strong_count - internal_edges - 1 > 0`, which models external references to *Value nodes* but not an externally held container (`Arc<Fields>`, heap `Arc<Vec<Value>>`, `Arc<Captured>`) that a host still owns. If a garbage record and the host share a field map that holds a cycle-capable value `X`, `X`'s edge is counted as `internal` (once, via the garbage node at `:1653-1668`) so `outside == 0`, and `clear_cycle_edges` mutates `X`'s own node at `:1826` — wiping fields of a value the host can still reach through its container. `Shared::make_mut` protects the container copy, not `X`. This contradicts MEMORY.md's "a node reachable from a live binding is never cleared." Host-only (the language does not hold raw container Arcs across a collection); would be settled by a test that keeps `fields_of(&r)` alive across `collect_cycles()` after dropping the last record. Fix: treat a container whose strong count exceeds the number of snapshot handles pointing at it as a root and propagate liveness to its contents, or document/forbid raw container handles in hosts.
 
-3. [MINOR] src/value.rs:1294 — `kind_mut` pushes the node into `CYCLE_NODES` whenever `copied || !candidate`, including scalars that never become cycle-capable, while `register_cycle_node` (src/value.rs:1604) filters with `is_cycle_node`. `collect_cycles` (src/value.rs:1702) then upgrades the registry without re-checking `is_cycle_node`, so scalars that pass through `kind_mut` enter the snapshot and inflate the O(live) end-of-run index/set allocations. Low impact but contradicts the documented candidate set ("lists, records, objects and closures"). — Fix: re-filter `is_cycle_node` when building `nodes`, or only register in `kind_mut` when the write actually produces a candidate.
+3. [MINOR] src/value.rs:1623-1626 — every `List`/`Record`/`Object`/`Function` construction now takes the process-wide `CYCLE_NODES` mutex (`:1581`), and `kind_mut` takes it for every scalar write (`:1294-1295`), adding an uncontended global lock to the hottest allocation paths and serialising concurrent VMs; the report records no benchmark for this regression. Fix: shard/thread-local the registry or use an atomic/lock-free append, and measure the cost.
 
-4. [MINOR] src/value.rs:1696 (wired at src/interpreter.rs:1986) — the collector runs unconditionally at the end of every run and allocates several `Vec`s plus `HashSet`s sized to the live graph, even for programs that never built a cycle. The REPORT documents the O(live) cost but records no timing and adds nothing to `docs/PERFORMANCE_HISTORY.md`, contrary to the AGENTS.md performance protocol; without a measurement there is no evidence the end-of-run scan is acceptable for large live acyclic data sets. — Fix: record before/after timing in `docs/PERFORMANCE_HISTORY.md` (and consider gating collection on a dirty flag set by cycle-capable mutation).
-
-REVIEW VERDICT: FINDINGS 4
+REVIEW VERDICT: FINDINGS 3
