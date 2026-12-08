@@ -1,25 +1,24 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m✱ [0mGrep "note_released_value|push_released_edges|collect_cycles|fn collect_then|CYCLE_CANDIDATE|candidate"[90m 47 matches[0m
-[0m✱ [0mGrep "collect_then|collect_cycles|note_released_value|truncate_locals|pop_scope"[90m 14 matches[0m
-[0m✱ [0mGrep "collect_then|collect_cycles|note_released_value|pop_local_scope|truncate_locals|clear_local_scope"[90m 17 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1700, limit=180][0m
-[0m→ [0mRead src/value.rs[90m [offset=2090, limit=220][0m
-[0m→ [0mRead src/value.rs[90m [limit=180, offset=1440][0m
-[0m→ [0mRead src/value.rs[90m [limit=160, offset=1879][0m
-[0m→ [0mRead src/value.rs[90m [limit=85, offset=1620][0m
-[0m→ [0mRead src/value.rs[90m [limit=70, offset=2039][0m
-[0m✱ [0mGrep "fn edge_cycle_rooted_only_in_an_unshared|fn edge_unshared|unshared_record|unshared_list"[90m 3 matches[0m
-[0m✱ [0mGrep "fn edge_releasing_a_shared_value_marks_a_cycle_candidate|fn edge_acyclic_live_graph|fn edge_cycle_released_on_another_thread|fn edge_collected_cache|fn edge_unshared"[90m 4 matches[0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=160, offset=330][0m
-[0m→ [0mRead src/value.rs[90m [limit=150, offset=2540][0m
+[0m✱ [0mGrep "fn collect_cycles|fn note_released_value|struct CycleCell|fn visit_cycle_edges|fn visit_external_container_edges|CYCLE_REGISTRIES|fn from_kind|fn kind_mut|fn live_cycle_registries|fn take_cycle_candidates|fn clear_cycle_edges|struct RegistrySlot|fn collect_then"[90m 15 matches[0m
+[0m✱ [0mGrep "unwrap\(\)|expect\(|panic!|unreachable!|todo!|unimplemented!|\[[a-z_]+\]|as usize|as u32|loop \{"[90m 53 matches[0m
+I'll inspect the collector implementation and its wiring, focusing on the changed ranges and prior findings.
+[0m→ [0mRead src/value.rs[90m [offset=2212, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1880, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1975, limit=240][0m
+[0m✱ [0mGrep "note_released_value|note_released_optional|collect_then|collect_cycles|remember_cycle_answer|mark_cycle_candidate"[90m 53 matches[0m
+[0m→ [0mRead src/value.rs[90m [offset=2080, limit=132][0m
+[0m→ [0mRead src/value.rs[90m [offset=2587, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=2787, limit=68][0m
+[0m→ [0mRead src/value.rs[90m [offset=1638, limit=185][0m
+[0m→ [0mRead src/value.rs[90m [offset=1290, limit=50][0m
+[0m→ [0mRead src/value.rs[90m [offset=1822, limit=60][0m
+[0m→ [0mRead src/value.rs[90m [offset=1340, limit=140][0m
+[0m→ [0mRead src/value.rs[90m [offset=1480, limit=160][0m
 FINDINGS:
+1. [MAJOR] src/value.rs:1857-1859 (with 1520-1523, 1860-1878, 1887-1895, 2385-2390) — The doc comment on `register_cycle_node` claims "A node that can close a cycle also promotes through `mark_cycle_candidate`", but `register_cycle_node` never touches the candidate flag and the only cycle-closing write path (`Value::set_field` 1440→`kind_mut` 1299→`KindMut::drop` 1520-1523) reaches `register_cycle_node`, not `mark_cycle_candidate`. Grep confirms `mark_cycle_candidate` is invoked only from `note_released_value` (1915) and `remember_cycle_answer` (1930). The automatic pass is gated solely by `take_cycle_candidates()` in `collect_then` (2386), so a cycle closed by a write/append whose only outside binding is then torn down *without* an `insert`/`remove` that returns the old cycle-capable value (e.g. a scope/global map dropped wholesale, or a `drop` of a non-binding handle) is neither promoted from the allocation-free `pending` staging slot nor armed, and is never collected. This is the exact staging-hidden leak the comment claims is impossible. Concrete fix: call `mark_cycle_candidate()` (or promote) from the cycle-capable write paths, including `KindMut::drop` for List/Record/Object/Function, so a closed cycle always arms the pass. VERIFIED: traced `set_field`→`kind_mut`→`KindMut::drop`→`register_cycle_node`; `register_cycle_node` (1860-1878) contains no `CYCLE_CANDIDATES.store`, and `mark_cycle_candidate` (1887-1890) is the only setter. A test that builds a self-cycle through a field write with no `insert`-returning-old-value and proves end-of-run collection would settle whether the teardown gap is reachable.
 
-1. [MAJOR] `src/value.rs:2127` — `collect_cycles_locked` only snapshots `full` registries listed in `CYCLE_REGISTRIES` and only promotes the **current** thread's staged `pending` slot (`src/value.rs:2121`). Two supported cross-thread cases are invisible to the collector, contradicting the round-6 claim that "A collector merges every live thread registry ... so a cycle created on one thread is still visible to a collector on another": (a) a thread that created its first cycle-capable value (staged in `pending`, never pushed to `CYCLE_REGISTRIES`; see `promote_thread_registry` at `src/value.rs:1692-1702`) and then sent it to another thread, where the cycle is closed — the creating thread's `pending` is never promoted by a collector on the receiving thread; (b) a value whose creating thread exited — `registry.full` (the only strong `Arc`) is dropped at thread teardown while `CYCLE_REGISTRIES` holds only a `Weak` (`src/value.rs:1631`), so `retain(|r| r.strong_count() > 0)` at line 2129 prunes it and later `collect_cycles()` cannot see it. Both leak cycles, so the "process-wide" guarantee in MEMORY.md is false. Fix: keep an actual process-wide registry (or keep each registry alive as long as its values are), and merge every thread's `pending`/`full` into the snapshot, not just the caller's. Would be settled by a test that creates a self-cycle on a spawned thread (its first cycle value), sends it to the main thread, drops it, and asserts `Weak::upgrade().is_none()` after `collect_cycles()` on main — currently the node is never in the snapshot.
+2. [MINOR] src/value.rs:2242-2246 — The comment says `kind_mut` can leave "a scalar that was never converted to a candidate ... in the registry" and that the loop must skip it, but `register_cycle_node` (1861-1863) returns early for any non-cycle kind, and `KindMut::drop` calls `register_cycle_node` *after* the write. Scalars therefore never enter the registry, making the `if !is_cycle_node(...) { continue; }` branch dead and the stated invariant wrong. Either remove the dead skip/comment or make `register_cycle_node` actually register the node before the write if that was the intent; as written the comment misleads maintainers about the collector's contents.
 
-2. [MAJOR] `src/value.rs:1820` — `note_released_value` sets the candidate flag while the caller still holds the value strongly (it is called before the binding's `Value` is dropped, e.g. `src/interpreter.rs:1971` inside `pop_scope`). A concurrent `collect_then`/`collect_cycles` on another thread can `take_cycle_candidates()` (`src/value.rs:2284`, `2117`), snapshot while the value is still an outside root, mark it live, and finish; the subsequent drop then leaves the flag cleared and the cycle leaks until some unrelated release re-marks it. The mark must be made after the strong handle is actually gone (or the snapshot must tolerate this), otherwise the O(1) conservative mark loses candidates under concurrency. Unverified by a run; would be settled by a looped test that notes, races a collector, then drops, and checks reclamation.
-
-3. [MINOR] `docs/PERFORMANCE_HISTORY.md:26` — the new Phase 153 row says "all 26 phase-153 tests green", but `phases/phase-153/REPORT.md` and `tests/phase_153_cycle_collector_test.rs` describe/contain 28 tests (including the two unshared-root tests and the two shared-container tests). The recorded gate evidence is inconsistent with the report; state the actual command and count.
-
-REVIEW VERDICT: FINDINGS 3
+REVIEW VERDICT: FINDINGS 2

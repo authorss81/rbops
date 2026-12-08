@@ -1,39 +1,25 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m✱ [0mGrep "fn collect_cycles|fn collect_then|struct CycleCell|struct CycleNodes|fn note_released_value|trial|force_insert|fn register|fn snapshot"[90m in src · 10 matches[0m
-I'll inspect the core implementation. Let me start by reading key parts of the change.
-[0m✱ [0mGrep "fn edge_|fn .*cycle|collect_cycles|#\[test\]"[90m in tests · 87 matches[0m
-Let me read the core collector implementation.
-[0m→ [0mRead src/value.rs[90m [offset=1440, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=1640, limit=280][0m
-[0m→ [0mRead src/value.rs[90m [limit=240, offset=1920][0m
-[0m→ [0mRead src/value.rs[90m [limit=190, offset=2140][0m
-Now the actual collection algorithm and traversal.
-[0m✱ [0mGrep "register_cycle_node|fn from_kind|fn new\(|fn kind_mut|fn kind\(|fn heap_strong_count|fn identity|fn is_inline"[90m in src/value.rs · 56 matches[0m
-[0m→ [0mRead tests/phase_152_small_value_test.rs[90m [limit=200][0m
-Let me check where nodes get registered and inspect the small-value test changes.
-[0m→ [0mRead tests/phase_152_small_value_test.rs[90m [offset=200, limit=164][0m
-[0m→ [0mRead src/value.rs[90m [offset=1270, limit=80][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=195][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=245, offset=700][0m
-Let me read the test helpers and the trickiest tests (object/cache/live-thread).
-[0m✱ [0mGrep "collect_then|note_released_value|note_released_optional|globals.clear|self.globals|outcome.clone"[90m in src · 65 matches[0m
-Let me inspect how the interpreters wire collection in, and the list identity helper.
-[0m→ [0mRead src/value.rs[90m [limit=70, offset=1060][0m
-[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=220, offset=195][0m
-[0m→ [0mRead tests/memory_model_test.rs
-Reading the remaining core tests and the memory model changes.
-[0m✱ [0mGrep "Value\(Arc::new|CycleCell::new|pub fn List|pub fn Record|pub fn Object|pub fn Function"[90m in src · 6 matches[0m
-[0m→ [0mRead src/value.rs[90m [limit=146, offset=2560][0m
-I have enough to synthesize. One finding is solid and verified from the test's own control flow; the rest are honest secondary concerns.
-
+I'll review phase-153's cycle collector. Let me start by locating the collector implementation.
+[0m✱ [0mGrep "fn (collect_cycles|note_released_value|clear_cycle_edges|cycle_edges|register_cycle|snapshot|mark_reachable)"[90m 6 matches[0m
+[0m✱ [0mGrep "collect_cycles|note_released_value|CycleCell|push_released_edges|CYCLE_CANDIDATE|cycle_candidate"[90m 91 matches[0m
+Now let me read the core collector implementation in chunks.
+[0m→ [0mRead src/value.rs[90m [offset=1459, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1750, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [limit=156, offset=1950][0m
+[0m→ [0mRead src/value.rs[90m [limit=195, offset=2106][0m
+[0m✱ [0mGrep "fn (identity|heap_strong_count|is_inline|new)\b"[90m 9 matches[0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=220, offset=160][0m
+[0m→ [0mRead src/value.rs[90m [limit=70, offset=1070][0m
+[0m→ [0mRead src/value.rs[90m [limit=80, offset=1270][0m
+[0m→ [0mRead tests/phase_152_small_value_test.rs
+[0m→ [0mRead src/value.rs[90m [limit=92, offset=1659][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=80, offset=920][0m
 FINDINGS:
 
-1. [MAJOR] tests/phase_153_cycle_collector_test.rs:882-919 — `edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared` cannot fail for the property it claims, so the unsafe collector's cross-thread protection is effectively untested. The test keeps its own `record` handle alive on the collecting thread for the entire first collection loop (`let (record, watch) = self_cycle()` at 885; `drop(record)` is only reached at 923, *after* the loop at 913-915 and the survival assertion at 916-919). Because `record` is a strong handle on the collecting thread, `collect_cycles`'s root test (`Arc::strong_count - internal - 1 > 0`, src/value.rs:2247) classifies the node as live regardless of whether the reader thread exists. Deleting the reader thread entirely would still pass lines 916-919. So the branch this test is supposed to pin — a node whose *only* outside handle lives on another thread, plus the "re-check before write" guard at src/value.rs:2298 — is never exercised. Concrete fix: `drop(record)` (and drop any other same-thread handle) immediately after spawning the reader, before the collection loop, so the reader's clone is the sole root; assert survival, join, then drop the reader's handle and collect to assert reclamation. - VERIFIED: traced the handle lifetimes at 885/889/912-923; the collecting thread's `record` is live across every `collect_cycles()` call in the test.
+1. [MAJOR] src/value.rs:1631 — A cycle created on one thread becomes permanently uncollectable once that thread exits. — `CYCLE_REGISTRIES` stores only `Weak<Mutex<CycleNodes>>` (1631), and the sole strong `Arc<Mutex<CycleNodes>>` lives in that thread's `ThreadCycleRegistry.full` (1645), created only in `promote_thread_registry` (1699–1702). When the creating thread's TLS is torn down, its `CycleNodes` (and every `Weak<CycleCell<ValueKind>>` entry it held) is dropped; `collect_cycles_locked` then only scans registries that still upgrade (2127–2130). A cyclic value moved across threads by `std::thread::spawn(move || …)` (no clone, so no re-registration) and whose creating thread exits is therefore invisible to every later `collect_cycles()`, so the cycle leaks forever. This contradicts MEMORY.md/REPORT's "the flag is process-wide, so the run that collects need not be the one that released the value" and the "deterministic trial-deletion" claim. The only concurrency test (tests/phase_153_cycle_collector_test.rs:950–999) creates the cycle on the long-lived test thread, so the creator-exit path is untested. — Fix: keep node `Weak` handles in a process-global set (or hold each `CycleNodes` strongly in `CYCLE_REGISTRIES`, pruning dead node weaks during collection) so registration survives the creating thread; add a test that creates a cycle on a spawned thread, moves it to the parent, joins the child, then collects. — VERIFIED: traced `CYCLE_REGISTRIES` is `Weak`-only (1631) vs. the single strong `full` in TLS (1645, 1699–1702), and the snapshot admits only upgraded registries (2127–2130); no re-registration exists on move.
 
-2. [MAJOR] src/value.rs:2298 — the "re-check immediately before the write" skip (`if Arc::strong_count(node) > internal[position] + 1 { continue; }`) has no test on either side. The only test named for it (tests/phase_153_cycle_collector_test.rs:882) is vacuous per finding 1, and no other test creates a handle that appears after the snapshot but before the write. Since this branch is the last line of defence guarding an `unsafe { &mut *node.get() }` write against a live reader, an incorrect threshold here would be UB with no test to catch deletion of the guard. Concrete fix: exercise it directly — insert a strong handle to a snapshot-garbage node after the root pass (e.g., via a test-only hook) and assert the node is neither cleared nor freed, or explicitly document the invariant and add a debug-only assertion instead of an untested silent `continue`.
+2. [MINOR] src/value.rs:1820 — The "conservative" O(1) marking makes the full O(live) scan run on essentially every run, and all such scans serialize on one process-wide mutex. — `note_released_value` now calls `mark_cycle_candidate()` for any cycle-capable release (1820–1823), and `mark_cycle_candidate` → `promote_thread_registry` (1794–1797); `collect_then` then runs `collect_cycles()` whenever the flag was set (2284). Because `collect_cycles`'s full snapshot/walk (2158–2273) runs under the single `CYCLE_COLLECTION` mutex (1726), M concurrently ending runs each pay an O(live) scan serially. MEMORY.md's line "A program that only holds a large acyclic graph therefore does not scan it on every run" is misleading: any program that reassigns/drops even one list or record (the common case) sets the flag and pays the scan. This is a documented design trade-off, but the doc overstates the gating and the global mutex means the cost is not per-thread isolated. — Fix: track a more precise "shared container released" signal, or make the automatic pass incremental/thread-local so acyclic programs that merely churn temporaries do not force a full process-wide walk, and correct the MEMORY.md sentence to say releases (not only cycle-closing writes) arm the pass.
 
-3. [MINOR] src/value.rs:1875-1887 — `note_released_value` walks the entire subtree of every *unshared* container on release (`push_released_edges` + the while loop), an O(subtree) cost paid on each binding replacement/scope pop, on top of the subsequent `Drop` of the same subtree. This per-release traversal is not part of the documented "O(live) per collection pass" cost in MEMORY.md and can dominate for programs that repeatedly release large unshared structures. Not incorrect, but the documented cost should name it or the walk should stop earlier (e.g., only when a shared descendant is actually found, which it does, but the traversal to discover that is still full-depth).
-
-REVIEW VERDICT: FINDINGS 3
+REVIEW VERDICT: FINDINGS 2
