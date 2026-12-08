@@ -1,0 +1,37 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m
+[0m→ [0mRead src/upgrade.rs[90m [limit=200][0m
+[0m→ [0mRead src/runtime.rs[90m [limit=80][0m
+[0m→ [0mRead src/upgrade.rs[90m [limit=260, offset=201][0m
+[0m→ [0mRead src/upgrade.rs[90m [limit=280, offset=461][0m
+[0m→ [0mRead src/upgrade.rs[90m [limit=335, offset=741][0m
+[0m✱ [0mGrep "parse_json_document|upgrade|maybe_notify|update"[90m 7 matches[0m
+[0m✱ [0mGrep "parse_json_document"[90m 1 match[0m
+[0m→ [0mRead tests/upgrade_test.rs[90m [limit=230][0m
+[0m→ [0mRead tests/upgrade_test.rs[90m [limit=225, offset=231][0m
+[0m→ [0mRead src/lib.rs[90m [limit=60, offset=275][0m
+[0m→ [0mRead src/runtime.rs[90m [limit=70, offset=5095][0m
+[0m✱ [0mGrep "fn parse_json|fn parse_value|depth|recursion|MAX_DEPTH"[90m 10 matches[0m
+[0m→ [0mRead src/runtime.rs[90m [limit=70, offset=5300][0m
+[0m→ [0mRead tests/fixtures/github_release_v0.15.1.json[90m [limit=120][0m
+[0m→ [0mRead src/runtime.rs[90m [limit=85, offset=5400][0m
+[0m✱ [0mGrep "rb\.exe|asset|matrix|target|upload|name:|runner|macos|windows|linux"[90m in .github/workflows · 18 matches[0m
+FINDINGS:
+1. [MAJOR] src/upgrade.rs:754-771 — The two `MAX_DOWNLOAD_BYTES` branches (`content_length > limit` and `bytes.len() > limit`) have no test on either side: `edge_download_rejects_empty_and_corrupt_bytes` (tests/upgrade_test.rs:318-335) only calls `verify_download`, never `download`, and `download` requires a live socket. Yet phases/phase-202/REPORT.md's matrix claims "resource_limit: covered … downloads are size-capped" and FINDINGS §3 claims the cap is implemented and verified. This is an untested new branch the report presents as covered. — Fix: extract the cap into a pure `read_capped<R: Read>(reader, limit)` and unit-test both the declared-length and actual-length rejections, or drive `download` against a local test server.
+
+2. [MAJOR] src/upgrade.rs:123-138 — `asset_name_for` validates the architecture (`x86_64|amd64|aarch64|arm64`) and then discards it, returning the single `"rb"` for both Linux and macOS. `.github/workflows/release.yml` (lines 25-32, grepped) builds only a Windows leg (`rb.exe`) and one native Unix leg with no `macos`/`arm64` leg, so an aarch64-Linux or macOS host running `rb upgrade` downloads the x86_64-Linux `rb` and `install_binary` overwrites the user's working binary with an incompatible one. The existing test `edge_asset_selection_by_platform` (tests/upgrade_test.rs:118-128) pins the *name mapping*, so it encodes rather than guards against this; it does not assert the downloaded asset is runnable on the host. — Fix: reject arch/OS combinations the release matrix does not build, or publish arch-qualified asset names.
+
+3. [MAJOR] src/upgrade.rs:336-360 + src/runtime.rs:5133-5351 — `Release::parse` hands untrusted network JSON to the runtime's recursive `parse_json`, which has no nesting-depth or iteration bound (`parse_json_array`/`parse_json_object` recurse per element/field). A crafted or corrupted GitHub response of many nested `[`/`{` causes stack overflow/abort. This is reachable on **every** interactive `rb` invocation through `maybe_notify` → `cache_for_notice` → `fetch_latest_quickly` → `fetch_release_timed` → `Release::parse` → `parse_json_document`, not only via `rb upgrade`. — Fix: add a depth limit to `parse_json` (and have `parse_json_document` return an error past it). NOTE: this recursion is pre-existing in runtime.js, but phase-202 is what first exposes it to remote input on the hot path.
+
+4. [MAJOR] src/upgrade.rs:648-687 — `install_binary` writes the staged file and immediately renames it over the running binary with no `File::sync_all()` (nor a parent-directory fsync). On Unix a crash/power-loss between `fs::write` and the metadata flush can leave the final path pointing at a truncated/zero-length (but executable-mode) binary, bricking `rb`. — Fix: open the staged file, `write_all`, `sync_all`, then rename; fsync the directory afterwards. Also, if `fs::rename(&staged, executable)` fails, the staged file is leaked next to the binary instead of being removed.
+
+5. [MAJOR] src/upgrade.rs:412-431 — `cache_for_notice` constructs a fresh `UpdateCache { notified: None, .. }` on every stale refresh, discarding the previous `notified` value. After the 24h TTL the same release is re-announced, contradicting the stated "printed once per release" contract in the `UpdateCache.notified` doc (src/upgrade.rs:214-216). The throttle test (`edge_notice_is_throttled_after_the_first_print`, tests/upgrade_test.rs:188-213) only exercises `should_notify` in memory and never a TTL refresh, so the regression is unpinned. — Fix: preserve `notified` when the refreshed `latest` equals the previously cached `latest`.
+
+6. [MINOR] src/runtime.rs:5435-5438 — `split_json_pairs` decides a quote is escaped by checking only the single previous char (`prev_char != Some('\\')`). The sequence `\\` immediately before `"` (a valid JSON string ending in a literal backslash) leaves `in_string` stuck true, so every subsequent comma/brace is ignored and the document mis-splits. `Release::parse` now depends on this for real GitHub bodies. — Fix: track an explicit escape flag that is cleared after consuming one character.
+
+7. [MINOR] tests/upgrade_test.rs:302-315 — `edge_install_rejects_a_destination_that_cannot_be_written` does not test an unwritable destination; it creates the *staging path* as a directory and relies on `fs::write` failing with `IsADirectory`. That exercises a different branch, leaves a `<root>.new` directory behind (cleanup only removes `root`), and the name misdescribes the case. — Fix: rename to `edge_install_rejects_a_staging_collision` and remove `staging_path(root)` in cleanup; add a real read-only-directory test.
+
+8. [MINOR] src/lib.rs:290-294 — `maybe_notify()` runs for every non-`upgrade`/`update` command, including `rb run file.rb` and `rb test`, whenever stderr is a terminal. An interactively launched script therefore performs a network check (up to 2s) and may print a notice to stderr, contradicting REPORT.md's "Scripts and CI are unaffected (stderr must be a terminal …)". Only true pipelines/redirection are exempt, not scripts. — Fix: gate the notice on the `run`/`test` subcommands being absent, or narrow it to the REPL.
+
+REVIEW VERDICT: FINDINGS 8
