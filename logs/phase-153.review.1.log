@@ -1,23 +1,30 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-I'll inspect the core collector implementation and tests with a tight budget.
-[0m✱ [0mGrep "fn collect_cycles|fn note_released_value|fn push_released_edges|fn clear_cycle_edges|fn cycle_edges|struct CycleCell|impl.*CycleCell|fn kind_mut|fn from_kind|CYCLE|static.*Mutex|thread_local"[90m in src/value.rs · 44 matches[0m
-[0m✱ [0mGrep "collect_then|collect_cycles|fn run_statements|fn run\b"[90m in src/interpreter.rs · 29 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1459, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=1860, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [limit=200, offset=2060][0m
-[0m→ [0mRead src/value.rs[90m [limit=180, offset=2260][0m
-[0m→ [0mRead src/value.rs[90m [limit=130, offset=1230][0m
-[0m✱ [0mGrep "Value\(Arc::new|Value\(self|Arc::new\(CycleCell|fn identity|fn heap_strong_count|fn is_inline|fn live_cycle_registries|fn with_thread_registry|fn promote_thread_registry|fn lock_cycle_collection|impl Drop for"[90m in src · 18 matches[0m
-[0m→ [0mRead src/value.rs[90m [limit=200, offset=1659][0m
-[0m→ [0mRead src/value.rs[90m [limit=140, offset=1070][0m
-[0m→ [0mRead src/interpreter.rs[90m [limit=150, offset=1883][0m
-[0m→ [0mRead src/bytecode/vm.rs[90m [limit=80, offset=1300][0m
+[0m✱ [0mGrep "collect_cycles|note_released_value|CYCLE|Registry|registry|Weak<CycleCell"[90m 100 matches[0m
+[0m✱ [0mGrep "fn (collect_cycles|note_released_value|push_released_edges|collect_then|snapshot|clear_cycle_edges|from_kind|kind_mut|cycle_edges|register)"[90m 9 matches[0m
+[0m→ [0mRead src/value.rs[90m [offset=2390, limit=120][0m
+[0m→ [0mRead src/value.rs[90m [offset=1450, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=2190, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [limit=200, offset=1650][0m
+[0m→ [0mRead src/value.rs[90m [limit=200, offset=1850][0m
+[0m✱ [0mGrep "fn identity|struct SmallList|impl SmallList|fn heap_strong_count|fn iter"[90m 6 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=150, offset=1280][0m
+[0m→ [0mRead src/value.rs[90m [limit=160, offset=900][0m
+[0m→ [0mRead src/value.rs[90m [limit=70, offset=1080][0m
+[0m→ [0mRead src/value.rs[90m [limit=145, offset=2050][0m
+[0m→ [0mRead src/interpreter.rs[90m [limit=60, offset=1875][0m
+[0m✱ [0mGrep "collect_then|fn run_statements|collect_cycles|note_released"[90m 11 matches[0m
+[0m✱ [0mGrep "collect_then|collect_cycles|note_released|fn run\b"[90m 18 matches[0m
+[0m→ [0mRead src/interpreter.rs[90m [limit=45, offset=1935][0m
+[0m✱ [0mGrep "#\[test\]|#\[ignore\]|is_ok\(\)|assert!\(true|\.unwrap\(\)|expect\("[90m 58 matches[0m
+[0m✱ [0mGrep "fn [a-z_]+\(\)"[90m 35 matches[0m
+[0m→ [0mRead tests/memory_model_test.rs[90m [limit=60][0m
+I inspected the cycle collector, the run wiring, the registry lifecycle, and the new tests. Findings below.
+
 FINDINGS:
+1. [MAJOR] src/interpreter.rs:2010 — the automatic pass runs only when `run_statements` returns, so `collect_then` is invoked once for the whole program, after the statement loop at src/interpreter.rs:1950-1952; the bytecode engine does the same at src/bytecode/vm.rs:1363. A program with an unbounded loop that builds and drops a cycle each turn (`set a to a new record; set a.self to ...`) keeps every dropped cycle alive for the entire run, because nothing scans mid-run (this is explicit at src/value.rs:2282-2284: "The automatic end-of-run pass..."). This contradicts MEMORY.md's "memory is reclaimed predictably, at the moment a value becomes unreachable" and is a process-killer for any long-running Redblue server/REPL workload that cycles. Fix: consume the candidate flag inside the statement/instruction loop on an amortized cadence (e.g. every N statements) and call `collect_cycles` there, not only at return. VERIFIED: traced the control flow — the only `collect_then` call in `interpreter.rs` is line 2010 wrapping `run_statements_uncollected`, whose loop (1950-1952) contains no collection, and `execute_statement` never re-checks `CYCLE_CANDIDATES`.
 
-1. [MAJOR] src/value.rs:2373 — The pre-write re-check `if Arc::strong_count(node) > internal[position] + 1 { continue; }` compares the *current* strong count against the *snapshot-time* `internal[position]`, but `internal[position]` is not adjusted when earlier-processed garbage nodes clear their outgoing edges (`clear_cycle_edges`, src/value.rs:2191-2204, run in the same loop at src/value.rs:2360-2378). Clearing an earlier node M's edge to a later node N lowers `strong_count(N)`, so a handle to N acquired concurrently after the reachability pass (BFS at src/value.rs:2334-2346, which already ran) can raise the count back to exactly `internal[position] + 1`, making the guard `false` and letting `clear_cycle_edges` write N while another thread holds a `&Value` to it. `Value::kind` (src/value.rs:1284-1288) hands out `&ValueKind` from the `UnsafeCell` with no lock, so that is a read/write data race on a value the design claims is never written. The comment's premise — "No safe path can clone a handle that did not already exist" — is only true for nodes unreachable at snapshot time, not for a handle obtained from a live container after BFS. This is unverified (I could not run a concurrency harness within budget); a deterministic reproduction would inject a late handle into a node that also has an incoming edge from an earlier-cleared garbage node, and the existing `expect_late_handle` test (src/value.rs:2348-2358) does not combine those two conditions, so it does not pin this shape. Fix: make the re-check robust to mutated incoming counts (e.g., recompute/keep per-node live-edge counts during the clear pass, or clear in reverse topological/key order, or recheck by count relative to `internal` plus cleared-edge accounting), and add a test that clears an incoming edge and injects a late handle to the same node.
-
-2. [MINOR] docs/PERFORMANCE_HISTORY.md:26 (and the Phase 153 section at docs/PERFORMANCE_HISTORY.md:376) — The recorded evidence is internally inconsistent and overstates what was measured, which weakens the AGENTS.md performance protocol's "verified numbers" requirement. The headline `≈ 85,000×` is an isolated microbenchmark of the removed `push_released_edges` call run "beside the new code in the same binary", while the same entry admits the end-to-end list-rebuild measured 0.13 s on both trees ("construction dominates … no end-to-end regression"), so no user-visible workload improved. The test count is given as "26 phase-153 tests" here, yet `phases/phase-153/REPORT.md` states "Thirty-one tests" in its change table and "fourteen tests" in its round-2 note, and the `src/value.rs` line delta is stated as `+1257 / -20`, `+936 / -20`, and (diff stat) `1306 / -20` in three places. Fix: report the actual measured test count and the real diff delta once, and label the 85,000× as an isolated release-path microbenchmark rather than a workload speedup.
+2. [MINOR] docs/PERFORMANCE_HISTORY.md:26 — the Phase 153 verification cell claims "all 26 phase-153 tests green", but `tests/phase_153_cycle_collector_test.rs` defines 31 `#[test]` functions (plus the unit tests added in src/value.rs and src/bytecode/vm.rs). The recorded gate count is stale, so the verification note understates what actually ran and cannot be reconciled with the file. Fix: regenerate the row's test count from the actual suite before recording it.
 
 REVIEW VERDICT: FINDINGS 2
