@@ -53,7 +53,7 @@ Implement `rb upgrade` (alias `rb update`, supporting `--check` and `--version`)
 ## Definition of done
 
 - [ ] `rb upgrade --help` and `rb update --help` document `--check` and `--version` cleanly
-- [ ] When an older `rb` version detects a newer release (with local TTL cache & non-CI/TTY guard), it prints a clear message telling the user their `rb` version is old and to run `rb upgrade`
+- [ ] When an older `rb` version detects a newer release (with local TTL cache and non-CI/TTY guard), it prints a clear message telling the user their `rb` version is old and to run `rb upgrade`
 - [ ] `cargo test` passes including `edge_*` tests for version comparison, outdated-version notice formatting/throttling, platform asset selection, Windows self-replace staging, and corrupt/empty download rejection
 
 ## Test requirements — non-negotiable
