@@ -1,23 +1,39 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
 [0m
-[0m✱ [0mGrep "fn (collect_cycles|register_cycle_node|clear_cycle_edges|ensure_cycle_registry|thread_cycle_registry|note_released_value|collect_then|kind_mut|edges)"[90m in src/value.rs · 8 matches[0m
-[0m✱ [0mGrep "CycleNodes|struct CycleNode|struct CycleCell|impl CycleCell|impl CycleNodes|fn snapshot|fn register|candidate|CANDIDATE|AtomicBool"[90m in src/value.rs · 100 matches[0m
-[0m→ [0mRead src/value.rs[90m [offset=1480, limit=200][0m
-[0m→ [0mRead src/value.rs[90m [offset=1980, limit=220][0m
-[0m→ [0mRead src/value.rs[90m [limit=150, offset=1690][0m
-[0m→ [0mRead src/value.rs[90m [limit=140, offset=1840][0m
-[0m→ [0mRead src/value.rs[90m [limit=70, offset=1280][0m
-[0m✱ [0mGrep "edge_small_list_construction_skips_the_storage_allocation|counting_allocator|allocations|fn .*small_list"[90m in tests/phase_152_small_value_test.rs · 23 matches[0m
-[0m→ [0mRead tests/phase_152_small_value_test.rs[90m [limit=80, offset=200][0m
-[0m✱ [0mGrep "collect_then|note_released_value|note_released_optional"[90m in src/interpreter.rs · 36 matches[0m
-[0m✱ [0mGrep "collect_then|note_released_value|note_released_optional|pop_local_scope|truncate_locals"[90m in src/bytecode/vm.rs · 27 matches[0m
+[0m✱ [0mGrep "fn collect_cycles|fn collect_then|struct CycleCell|struct CycleNodes|fn note_released_value|trial|force_insert|fn register|fn snapshot"[90m in src · 10 matches[0m
+I'll inspect the core implementation. Let me start by reading key parts of the change.
+[0m✱ [0mGrep "fn edge_|fn .*cycle|collect_cycles|#\[test\]"[90m in tests · 87 matches[0m
+Let me read the core collector implementation.
+[0m→ [0mRead src/value.rs[90m [offset=1440, limit=200][0m
+[0m→ [0mRead src/value.rs[90m [offset=1640, limit=280][0m
+[0m→ [0mRead src/value.rs[90m [limit=240, offset=1920][0m
+[0m→ [0mRead src/value.rs[90m [limit=190, offset=2140][0m
+Now the actual collection algorithm and traversal.
+[0m✱ [0mGrep "register_cycle_node|fn from_kind|fn new\(|fn kind_mut|fn kind\(|fn heap_strong_count|fn identity|fn is_inline"[90m in src/value.rs · 56 matches[0m
+[0m→ [0mRead tests/phase_152_small_value_test.rs[90m [limit=200][0m
+Let me check where nodes get registered and inspect the small-value test changes.
+[0m→ [0mRead tests/phase_152_small_value_test.rs[90m [offset=200, limit=164][0m
+[0m→ [0mRead src/value.rs[90m [offset=1270, limit=80][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=195][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=245, offset=700][0m
+Let me read the test helpers and the trickiest tests (object/cache/live-thread).
+[0m✱ [0mGrep "collect_then|note_released_value|note_released_optional|globals.clear|self.globals|outcome.clone"[90m in src · 65 matches[0m
+Let me inspect how the interpreters wire collection in, and the list identity helper.
+[0m→ [0mRead src/value.rs[90m [limit=70, offset=1060][0m
+[0m→ [0mRead tests/phase_153_cycle_collector_test.rs[90m [limit=220, offset=195][0m
+[0m→ [0mRead tests/memory_model_test.rs
+Reading the remaining core tests and the memory model changes.
+[0m✱ [0mGrep "Value\(Arc::new|CycleCell::new|pub fn List|pub fn Record|pub fn Object|pub fn Function"[90m in src · 6 matches[0m
+[0m→ [0mRead src/value.rs[90m [limit=146, offset=2560][0m
+I have enough to synthesize. One finding is solid and verified from the test's own control flow; the rest are honest secondary concerns.
+
 FINDINGS:
 
-1. [BLOCKER] src/value.rs:2162 — The pre-clear re-check uses `Arc::strong_count(node) != internal[position] + 1` and `continue`s on any mismatch, but `internal[]` is computed once at line 2080 and is never decremented as earlier garbage nodes are cleared (loop 2153–2166). So when a garbage node's in-edge comes from an earlier-cleared garbage node, its live strong count is *lower* than `internal+1`, the `!=` fires, and its edges are skipped for the whole pass. Concrete, reachable graph: create records `a,d,b,c` in that order, set `a.next=b`, `d.next=c`, `b.next=c`, `c.next=b`, then drop all four. `a` and `d` are cleared first (they are pure garbage), which subtracts `a→b` and `d→c`; `internal[b]` still counts 2 so `b`'s actual count (2) != `internal[b]+1` (3) → `b` skipped, and likewise `c` → both skipped; after `drop(nodes)` `b` and `c` still point at each other and survive the end-of-run pass. This directly contradicts MEMORY.md's "the rest have their outgoing edges cleared so their counts finally reach zero" and the REPORT's collection guarantee, and the existing tests (independent cycles, rings with no external in-edge) never build this shape. Fix: change the guard to `Arc::strong_count(node) > internal[position] + 1` (only skip when an external handle appeared), or decrement `internal[target]` as each edge is cleared and recompute. VERIFIED: traced `internal` computation (lines 2080–2089, never updated), the offset derivation (line 2115), the clear loop (2153–2166), and `clear_cycle_edges` (1998–2011); the skip at line 2162 is the exact point where a still-garbage node is passed over.
+1. [MAJOR] tests/phase_153_cycle_collector_test.rs:882-919 — `edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared` cannot fail for the property it claims, so the unsafe collector's cross-thread protection is effectively untested. The test keeps its own `record` handle alive on the collecting thread for the entire first collection loop (`let (record, watch) = self_cycle()` at 885; `drop(record)` is only reached at 923, *after* the loop at 913-915 and the survival assertion at 916-919). Because `record` is a strong handle on the collecting thread, `collect_cycles`'s root test (`Arc::strong_count - internal - 1 > 0`, src/value.rs:2247) classifies the node as live regardless of whether the reader thread exists. Deleting the reader thread entirely would still pass lines 916-919. So the branch this test is supposed to pin — a node whose *only* outside handle lives on another thread, plus the "re-check before write" guard at src/value.rs:2298 — is never exercised. Concrete fix: `drop(record)` (and drop any other same-thread handle) immediately after spawning the reader, before the collection loop, so the reader's clone is the sole root; assert survival, join, then drop the reader's handle and collect to assert reclamation. - VERIFIED: traced the handle lifetimes at 885/889/912-923; the collecting thread's `record` is live across every `collect_cycles()` call in the test.
 
-2. [MAJOR] src/value.rs:1322 — `from_kind` now calls `ensure_cycle_registry()` unconditionally, including for every scalar (`Value::Nothing/Number/Text` at 1340–1349), i.e. the hottest constructor in the interpreter now performs a thread-local `try_with` lookup + lazy-init check on every value. The only justification is making `tests/phase_152_small_value_test.rs::edge_small_list_construction_skips_the_storage_allocation` measure 1 allocation; that test can instead warm the registry the way the sibling text test already does at phase_152 line 211 (`let _ = Value::list(...)`). This is a broad hot-path performance regression added to satisfy an allocation-count test rather than the phase's functionality. Fix: remove the per-call `ensure_cycle_registry()` from `from_kind` and warm the registry explicitly at VM start / in the allocation tests.
+2. [MAJOR] src/value.rs:2298 — the "re-check immediately before the write" skip (`if Arc::strong_count(node) > internal[position] + 1 { continue; }`) has no test on either side. The only test named for it (tests/phase_153_cycle_collector_test.rs:882) is vacuous per finding 1, and no other test creates a handle that appears after the snapshot but before the write. Since this branch is the last line of defence guarding an `unsafe { &mut *node.get() }` write against a live reader, an incorrect threshold here would be UB with no test to catch deletion of the guard. Concrete fix: exercise it directly — insert a strong handle to a snapshot-garbage node after the root pass (e.g., via a test-only hook) and assert the node is neither cleared nor freed, or explicitly document the invariant and add a debug-only assertion instead of an untested silent `continue`.
 
-3. [MINOR] src/value.rs:1706 — The comment on `ensure_cycle_registry` claims `try_with` exists so "a value built from a thread-local destructor during teardown must not panic merely because the registry is already gone," but `from_kind` immediately calls `register_cycle_node` (line 1323), which calls `thread_cycle_registry()` → `THREAD_CYCLE_NODES.with(Arc::clone)` (lines 1692–1693, 1731), and `LocalKey::with` panics if the TLS has already been destroyed. So the stated teardown safety is not actually achieved for a cycle-capable value. I could not verify a path where Redblue source constructs such a value during TLS teardown, so this is MINOR; the fix is to make `thread_cycle_registry` fall back to `try_with` and skip registration when the registry is gone.
+3. [MINOR] src/value.rs:1875-1887 — `note_released_value` walks the entire subtree of every *unshared* container on release (`push_released_edges` + the while loop), an O(subtree) cost paid on each binding replacement/scope pop, on top of the subsequent `Drop` of the same subtree. This per-release traversal is not part of the documented "O(live) per collection pass" cost in MEMORY.md and can dominate for programs that repeatedly release large unshared structures. Not incorrect, but the documented cost should name it or the walk should stop earlier (e.g., only when a shared descendant is actually found, which it does, but the traversal to discover that is still full-depth).
 
 REVIEW VERDICT: FINDINGS 3
