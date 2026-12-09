@@ -1,0 +1,3206 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status && git log --oneline -5
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   NATIVE.md
+	modified:   README.md
+	modified:   SURVEY.md
+	modified:   phases/phase-160/REPORT.md
+	modified:   src/bytecode/format.rs
+	modified:   src/bytecode/vm.rs
+	modified:   src/interpreter.rs
+	modified:   src/lib.rs
+	modified:   src/stdlib.rs
+	modified:   tests/stdlib_profile_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+f000efe resume phase-160: adopt preserved work
+ae47341 feat(ops,progress,agents): implement 5 rbops resilience fixes, permanently stop rean-ops, bump rb-packages-ops to 12 workers, and track .rbl counts
+cc58879 docs(agents): add blocked-phase investigation and caution-banner rule
+958c720 fix(ops): fix WIP CI push auth, merge-squash resume, untracked fingerprint, deferred_attempts sync, and target push retries
+2ce88bb feat(ops): add rbops idle watchdog, read-only reviewer, WIP gate-skip, infra deferral, stop switch, and prompt-file guard
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '3480,3620p' src/interpreter.rs
+})?,
+        };
+        for item in remaining {
+            accumulator =
+                self.call_user_function(&function.name, function, &[accumulator, item.clone()])?;
+        }
+        Ok(accumulator)
+    }
+
+    /// Runs the body of a user function `name` in its own scope and returns the
+    /// value of its last statement.
+    ///
+    /// The call depth is checked first and released again on every exit path,
+    /// including an error, so a caught failure leaves the counter balanced.
+    /// Resolves `receiver.method(args)`.
+    ///
+    /// A receiver that names a declared `object` is a method call on that
+    /// type: the method is the one the nearest declaration of that name
+    /// provides, and `this` is bound to the receiver for the length of the
+    /// call. A receiver that names no object is a module function, spelled
+    /// `module_function` — which is what `files.read` and `time.now` are.
+    /// A receiver that reaches no module function but holds a **list** is the
+    /// method spelling of the higher-order builtin, which is what `xs.map(f)`
+    /// is and what SPEC.md's "First-Class Functions" section introduces
+    /// function values with. Anything else is an error rather than a guess.
+    fn call_method(&mut self, receiver: &Expr, method: &str, args: &[Expr]) -> Result<Value> {
+        let arg_values: Result<Vec<Value>> = args.iter().map(|a| self.evaluate(a)).collect();
+        let args = arg_values?;
+
+        let name = match receiver {
+            Expr::Variable(name, _) if name == "this" => {
+                match (self.get_var(THIS_TYPE_NAME)).kind() {
+                    Some(ValueKind::Text(type_name)) => type_name.to_string(),
+                    _ => name.clone(),
+                }
+            }
+            Expr::Variable(name, _) => name.clone(),
+            _ => {
+                let this = self.evaluate(receiver)?;
+                // `xs.map(f)` is the method spelling of the higher-order builtin,
+                // and a list is the one receiver that is not an object and still
+                // has a method. Every other receiver is still the error below.
+                if method == "map" {
+                    if let ValueKind::List(items) = this.kind() {
+                        let function = stdlib::map_function(&args)
+                            .map_err(|message| Error::Runtime(message, self.span()))?;
+                        return self.apply_map(items, function);
+                    }
+                }
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot call method '{}' on {}, which is not an object",
+                        method, this
+                    ),
+                    self.span(),
+                ));
+            }
+        };
+
+        let object = match self.context.objects.get(&name) {
+            Some(object) => object.clone(),
+            None => {
+                // A module function: the receiver names a module, so the
+                // function is `module_function`. An alias is resolved to the
+                // module it names first, so `import json as J` then
+                // `J.parse(..)` reaches the same function `json.parse(..)`
+                // does.
+                let module = self
+                    .context
+                    .module_aliases
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                let qualified = qualified_member(&module, method);
+                // A profile that omits this module refuses the call by name
+                // before the dotted-call rule, which would otherwise report the
+                // member as missing from a module the language does have. A
+                // module the program declared itself is the program's own and
+                // is left to that rule.
+                if !self.declares_module(&module) {
+                    if let Some(message) = stdlib::profile_module_error(self.profile, &module) {
+                        return Err(Error::Runtime(message, self.span()));
+                    }
+                }
+                // The whole rule for a receiver that is not an object lives in
+                // `stdlib::dotted_call_reaches`, which the bytecode VM asks
+                // through the same function; see
+                // [`crate::bytecode::vm::BytecodeVm::call_method`].
+                //
+                // Three things it decides, and each of them was a way for a
+                // dotted call to answer something the language does not have:
+                //
+                // - the receiver has to name a module. It used not to: any
+                //   `<receiver>_<member>` in the registry was enough to make the
+                //   call, so every qualified builtin was a namespace and
+                //   `random.seed(1)` answered through `random_seed`.
+                // - a module the program declared or imported owns the name, so
+                //   `stdlib::MODULE_MEMBERS` does not decide it. That table is
+                //   the agreed surface of the *stdlib's* modules and says
+                //   nothing about the members a program publishes.
+                // - a stdlib module answers only for a pair the table holds, so
+                //   `files_read` being registered is not by itself a reason
+                //   `files.read` answers.
+                if !stdlib::dotted_call_reaches(
+                    &module,
+                    method,
+                    self.declares_module(&module),
+                    self.get_var(&qualified).is_some(),
+                    stdlib::module_member_name(&qualified).is_some(),
+                ) {
+                    // Nothing the module path can reach answers this, and `map`
+                    // is the one member that is also a method on a list, so a
+                    // name holding a list is asked here rather than refused.
+                    // `xs.map(f)` is the program SPEC.md's "First-Class
+                    // Functions" section uses to introduce function values, and
+                    // before this it died as `xs_map`, a name nothing
+                    // registers.
+                    //
+                    // It is asked *after* the module path, never before it, so a
+                    // module function of the same spelling still wins: `list`
+                    // bound to a list and called as `list.map(f)` is `list_map`
+                    // with one argument, and stays the refusal that says so.
+                    if method == "map" {
+                        if let Some(ValueKind::List(items)) = (self.get_var(&name)).kind() {
+                            let function = stdlib::map_function(&args)
+                                .map_err(|message| Error::Runtime(message, self.span()))?;
+                            return self.apply_map(&items, function);
+                        }
+                    }
+                    return Err(Error::Runtime(
+                        format!("Module '{module}' has no function '{method}'"),
+                        self.span(),
+                    ));
+                }
+                return self.call(&qualified, &args, true);
+            }
+        };
+
+        let function = match (object.methods.get(method)).kind() {
+            Some(ValueKind::Function(function)) => function.clone(),
+            Some(_) | None => {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '580,720p' src/lib.rs
+if found.iter().any(|d| d.severity == Severity::Error) {
+                            process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error reading file: {}", e);
+                        process::exit(1);
+                    }
+                },
+                _ => {
+                    print_help();
+                    process::exit(1);
+                }
+            }
+        }
+        5 if args[1] == "compile" && args[3] == "-o" => {
+            if let Err(message) = compile_command(&args[2], Some(&args[4])) {
+                eprintln!("{}", message);
+                process::exit(1);
+            }
+        }
+        // `rb bootstrap [out-dir] [--compiler <file>] [--rollback]` — matched
+        // on the command name alone rather than on an argument count, because
+        // its flags make the count arbitrary: the `4` arm below claims every
+        // four-argument invocation for `format --check` and prints the help
+        // text for the rest, so `rb bootstrap out --rollback` exited 1 having
+        // said nothing at all, and `rb bootstrap out --compiler f.rb` fell
+        // through to the usage arm. Both failures are silent — the help text
+        // goes to stdout — which is the worst way for a release command to
+        // fail.
+        n if n >= 3 && args[1] == "bootstrap" => {
+            if let Err(message) = bootstrap_args(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        // `rb run --profile <core|full> <file> [args...]` — select the standard
+        // library profile before running. Kept ahead of the general `run` arm,
+        // which would otherwise read `--profile` as the file to run. An unknown
+        // profile is refused here rather than falling through to the default,
+        // because a typo must not silently bind modules the caller meant to omit.
+        n if n >= 3 && args[1] == "run" && args[2] == "--profile" => {
+            if n < 5 {
+                eprintln!("Error: `rb run --profile` needs a profile and a file");
+                process::exit(1);
+            }
+            match stdlib::StdlibProfile::parse(&args[3]) {
+                Ok(profile) => {
+                    runtime::set_program_args(args[5..].to_vec());
+                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[4], profile) {
+                        report(&rendered);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("Error: {}", message);
+                    process::exit(1);
+                }
+            }
+        }
+        n if n >= 3 && args[1] == "run" && args[2].starts_with("--profile=") => {
+            if n < 4 {
+                eprintln!("Error: `rb run --profile` needs a profile and a file");
+                process::exit(1);
+            }
+            let flag = &args[2]["--profile=".len()..];
+            match stdlib::StdlibProfile::parse(flag) {
+                Ok(profile) => {
+                    runtime::set_program_args(args[4..].to_vec());
+                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[3], profile) {
+                        report(&rendered);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("Error: {}", message);
+                    process::exit(1);
+                }
+            }
+        }
+        // `rb run <file> [args...]` — whatever follows the path belongs to the
+        // program, and `sys.argv()` is how the program reads it. Without this a
+        // Redblue program had no way to be told what to do: `rb run` took a path
+        // and nothing else, so a compiler written in Redblue could not be given
+        // a file to compile. A program that asks for no arguments is unaffected
+        // — `sys.argv()` is then an empty list, as it is everywhere else.
+        // `rb vm` takes its arguments the same way, for the same reason: the
+        // next rung of the ladder is `rb vm stage1.rbc in.rb out.rbc`, and a
+        // `rb vm` that dropped the arguments could not reach it. Before this
+        // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
+        // `_ => print_help()` and exited 0 having run nothing at all.
+        n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
+            let path = args[2].clone();
+            runtime::set_program_args(args[3..].to_vec());
+            let outcome = if args[1] == "run" {
+                run_file_with_diagnostic(&path)
+            } else {
+                vm_command(&path)
+            };
+            if let Err(rendered) = outcome {
+                report(&rendered);
+            }
+        }
+        // `rb test --coverage <file>` — one file with coverage collection.
+        4 if args[1] == "test" && args[2] == "--coverage" => {
+            if let Err(e) = run_test_with_coverage(Some(&args[3]), true) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        }
+        4 => {
+            let cmd = &args[1];
+            if cmd == "format" && args[2] == "--check" {
+                let path = &args[3];
+                match fs::read_to_string(path) {
+                    Ok(source) => match formatter::format(&source) {
+                        Ok(formatted) => {
+                            if formatter::needs_reformat(&source, &formatted) {
+                                println!("File would be reformatted");
+                                process::exit(1);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Format error: {}", e);
+                            process::exit(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Error reading file: {}", e);
+                        process::exit(1);
+                    }
+                }
+            } else {
+                print_help();
+                process::exit(1);
+            }
+        }
+        // Reaching here is a usage error — a command with arguments no arm
+        // claimed — and it exits non-zero. It used to return normally, so the
+        // help text was printed and the shell was told the command succeeded.
+        _ => {
+            print_help();
+            process::exit(1);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '3960,4100p' src/bytecode/vm.rs
+let Some((spelled_object_name, method)) = split_dotted(&dotted) else {
+            // A receiver that was an expression rather than a name pushed its
+            // value, and the file says so by carrying the bare method name.
+            // `[1, 2, 3].map(f)` is the one such call the language answers: a
+            // list is not an object and is not a module, but the higher-order
+            // builtin has a spelling that takes its receiver literally. It is
+            // the same answer the tree-walking VM gives its own expression
+            // receiver; see [`crate::interpreter::Vm::call_method`].
+            let receiver = self.pop()?;
+            return match dotted.as_str() {
+                "map" => {
+                    let ValueKind::List(items) = (receiver).kind() else {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Cannot call method '{dotted}' on {receiver}, which is not an object"
+                            ),
+                            self.span(),
+                        ));
+                    };
+                    let function = crate::stdlib::map_function(&args)
+                        .map_err(|message| Error::Runtime(message, self.span()))?;
+                    self.start_map(frame, items.clone(), function.clone())?;
+                    self.advance(frame);
+                    Ok(())
+                }
+                _ => Err(Error::Runtime(
+                    format!(
+                        "Cannot call method '{}' on {}, which is not an object",
+                        dotted, receiver
+                    ),
+                    self.span(),
+                )),
+            };
+        };
+        // `this.method()` resolves on the receiver the enclosing method was
+        // given, not on a module or object named `this`. The hidden binding a
+        // method call puts beside `this` names that receiver's object type, so
+        // the walk below is the same one a direct `Type.method()` takes.
+        let object_name = if spelled_object_name == "this" {
+            match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
+                Some(ValueKind::Text(type_name)) => type_name.to_string(),
+                _ => spelled_object_name.to_string(),
+            }
+        } else {
+            spelled_object_name.to_string()
+        };
+        // A receiver that was a name pushed nothing: the name is the whole of
+        // what a call resolves against. An object method still needs a `this`,
+        // which is the *binding* the name holds rather than the type's declared
+        // fields — `set Greeter.name to "Ada"` writes that binding, and the
+        // method has to see it, which is why the tree-walking VM evaluates its
+        // receiver as a variable.
+        let receiver_name = if spelled_object_name == "this" {
+            "this"
+        } else {
+            object_name.as_str()
+        };
+        let receiver = if self.objects.contains_key(&object_name) {
+            Some(self.get_var(receiver_name).unwrap_or(Value::Nothing()))
+        } else {
+            None
+        };
+
+        let Some(object) = self.objects.get(&object_name).cloned() else {
+            // A `this` receiver is always a type in `self.objects`, since the
+            // call can only come from a method of that type, so this branch is
+            // reached only by a name that is a module or holds a list. Both
+            // resolve through `receiver_name` — the spelling the call was made
+            // with, `"this"` for a self-call and the type name otherwise — so
+            // the remapping above stays in one place.
+            //
+            // A module function, which a builtin namespace member is too. An
+            // alias is resolved to the module it names first, so `import json
+            // as J` then `J.stringify(..)` reaches the same function
+            // `json.stringify(..)` does — the tree-walking VM resolves the same
+            // way; see [`crate::interpreter::Vm::call_method`].
+            let module = self
+                .module_aliases
+                .get(receiver_name)
+                .cloned()
+                .unwrap_or_else(|| receiver_name.to_string());
+            let qualified = qualified_member(&module, method);
+            // A profile that omits this module refuses the call by name before
+            // the dotted-call rule, which would otherwise report the member as
+            // missing from a module the language does have. A module the
+            // program declared itself is left to that rule.
+            if !self.is_declared_module(&module) {
+                if let Some(message) = crate::stdlib::profile_module_error(self.profile, &module) {
+                    return Err(Error::Runtime(message, self.span()));
+                }
+            }
+            // The whole rule for a receiver that is not an object lives in
+            // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
+            // through the same function; see
+            // [`crate::interpreter::Vm::call_method`].
+            //
+            // Three things it decides, and each of them was a way for a dotted
+            // call to answer something the language does not have: the receiver
+            // has to name a module at all (`random.seed(1)` used to answer
+            // through `random_seed`), a module the program declared or imported
+            // owns the name rather than `stdlib::MODULE_MEMBERS`, and a stdlib
+            // module answers only for a pair that table holds.
+            if !crate::stdlib::dotted_call_reaches(
+                &module,
+                method,
+                self.is_declared_module(&module),
+                self.get_var(&qualified).is_some(),
+                crate::stdlib::module_member_name(&qualified).is_some(),
+            ) {
+                // Nothing the module path can reach answers this, and `map` is
+                // the one member that is also a method on a list, so a name
+                // holding a list is asked here rather than refused. `xs.map(f)`
+                // is the program SPEC.md's "First-Class Functions" section uses
+                // to introduce function values, and before this it died as
+                // `xs_map`, a name nothing registers.
+                //
+                // It is asked *after* the module path, never before it, so a
+                // module function of the same spelling still wins: `list` bound
+                // to a list and called as `list.map(f)` is `list_map` with one
+                // argument, and stays the refusal that says so. The tree-walking
+                // VM asks it in the same place; see
+                // [`crate::interpreter::Vm::call_method`].
+                if method == "map" {
+                    if let Some(ValueKind::List(items)) = (self.get_var(receiver_name)).kind() {
+                        let function = crate::stdlib::map_function(&args)
+                            .map_err(|message| Error::Runtime(message, self.span()))?;
+                        self.start_map(frame, items, function.clone())?;
+                        self.advance(frame);
+                        return Ok(());
+                    }
+                }
+                return Err(Error::Runtime(
+                    format!("Module '{module}' has no function '{method}'"),
+                    self.span(),
+                ));
+            }
+            return self.call_named(&qualified, &args, frame, true);
+        };
+        let Some(ValueKind::Function(function)) = (object.methods.get(method).cloned()).kind()
+        else {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "declares_module\|is_declared_module\|module_aliases\|imported_modules\|module_declarations\|declared_modules" src/interpreter.rs src/bytecode/vm.rs | head -80
+src/interpreter.rs:398:    pub(crate) module_aliases: HashMap<String, String>,
+src/interpreter.rs:403:    pub(crate) declared_modules: HashMap<String, DeclaredModule>,
+src/interpreter.rs:1145:            .module_aliases
+src/interpreter.rs:1508:    pub fn imported_modules(&self) -> Vec<(String, String)> {
+src/interpreter.rs:1511:            .module_aliases
+src/interpreter.rs:1545:        if let Some(declared) = self.context.declared_modules.get(module) {
+src/interpreter.rs:1774:    pub fn declares_module(&self, name: &str) -> bool {
+src/interpreter.rs:1775:        self.context.modules.contains_key(name) || self.context.declared_modules.contains_key(name)
+src/interpreter.rs:1804:        if self.context.declared_modules.contains_key(name) {
+src/interpreter.rs:1841:            .declared_modules
+src/interpreter.rs:1898:            self.context.declared_modules.remove(name);
+src/interpreter.rs:1908:            self.context.declared_modules.remove(name);
+src/interpreter.rs:1914:            .declared_modules
+src/interpreter.rs:1916:        if !self.context.module_aliases.contains_key(name) {
+src/interpreter.rs:1977:        for module in self.context.declared_modules.values() {
+src/interpreter.rs:2129:                        self.context.module_aliases.insert(name, alias);
+src/interpreter.rs:2132:                        self.context.module_aliases.remove(&name);
+src/interpreter.rs:2137:                        self.context.declared_modules.insert(name, module);
+src/interpreter.rs:2140:                        self.context.declared_modules.remove(&name);
+src/interpreter.rs:2200:            previous: self.context.module_aliases.get(name).cloned(),
+src/interpreter.rs:2206:        self.context.module_aliases.insert(name, alias);
+src/interpreter.rs:2215:            previous: self.context.declared_modules.get(name).cloned(),
+src/interpreter.rs:2951:                    if self.context.declared_modules.contains_key(&item.name) {
+src/interpreter.rs:2975:                    if !self.context.module_aliases.contains_key(&item.name) {
+src/interpreter.rs:2982:                    if let Some(declared) = self.context.declared_modules.get(&item.name) {
+src/interpreter.rs:3549:                    .module_aliases
+src/interpreter.rs:3559:                if !self.declares_module(&module) {
+src/interpreter.rs:3586:                    self.declares_module(&module),
+src/bytecode/vm.rs:921:    /// [`crate::interpreter::Vm`]'s `module_aliases`.
+src/bytecode/vm.rs:922:    module_aliases: HashMap<String, String>,
+src/bytecode/vm.rs:929:    declared_modules: HashMap<String, DeclaredModule>,
+src/bytecode/vm.rs:1123:            module_aliases: HashMap::new(),
+src/bytecode/vm.rs:1124:            declared_modules: HashMap::new(),
+src/bytecode/vm.rs:1267:            module_aliases: self.module_aliases.clone(),
+src/bytecode/vm.rs:1268:            declared_modules: self.declared_modules.clone(),
+src/bytecode/vm.rs:1292:        self.module_aliases = context.module_aliases.clone();
+src/bytecode/vm.rs:1293:        self.declared_modules = context.declared_modules.clone();
+src/bytecode/vm.rs:1352:        for module in self.declared_modules.values() {
+src/bytecode/vm.rs:1776:                        self.module_aliases.insert(name, alias);
+src/bytecode/vm.rs:1779:                        self.module_aliases.remove(&name);
+src/bytecode/vm.rs:1784:                        self.declared_modules.insert(name, module);
+src/bytecode/vm.rs:1787:                        self.declared_modules.remove(&name);
+src/bytecode/vm.rs:1865:            previous: self.module_aliases.get(name).cloned(),
+src/bytecode/vm.rs:1871:        self.module_aliases.insert(name, alias);
+src/bytecode/vm.rs:1880:            previous: self.declared_modules.get(name).cloned(),
+src/bytecode/vm.rs:3431:            self.declared_modules.remove(name);
+src/bytecode/vm.rs:4038:                .module_aliases
+src/bytecode/vm.rs:4047:            if !self.is_declared_module(&module) {
+src/bytecode/vm.rs:4066:                self.is_declared_module(&module),
+src/bytecode/vm.rs:4898:                self.declared_modules.remove(name);
+src/bytecode/vm.rs:5122:        let path = if self.declared_modules.contains_key(&name) {
+src/bytecode/vm.rs:5133:        if path.is_none() && !stdlib::is_module(&name) && !self.declared_modules.contains_key(&name)
+src/bytecode/vm.rs:5204:        if let Some(declared) = self.declared_modules.get(&name) {
+src/bytecode/vm.rs:5218:        if !self.module_aliases.contains_key(&name) {
+src/bytecode/vm.rs:5259:    fn is_declared_module(&self, name: &str) -> bool {
+src/bytecode/vm.rs:5260:        self.modules.contains_key(name) || self.declared_modules.contains_key(name)
+src/bytecode/vm.rs:5280:        if self.declared_modules.contains_key(&name) {
+src/bytecode/vm.rs:5292:        self.declared_modules
+src/bytecode/vm.rs:5385:        self.declared_modules
+src/bytecode/vm.rs:5387:        if !self.module_aliases.contains_key(&name) {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "profile_module_error\|fn dotted_call_reaches\|MODULE_MEMBERS\|module_member_name" src/stdlib.rs | head -40
+125:/// - a flat-backed member ([`module_member_name`]) unwraps `module_member` to
+140:pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
+354:/// A member is named in [`MODULE_MEMBERS`], which is the whole of a **stdlib**
+358:/// [`module_member_name`] and the `<module>_<member>` path, which both refuse
+366:    MODULE_MEMBERS
+374:/// The row of [`MODULE_MEMBERS`] itself rather than a second list: the REPL
+379:    MODULE_MEMBERS
+406:///    [`MODULE_MEMBERS`] says anything about them. A `module text … end` that
+416:///    [`module_member_name`]. Enumerating the members says which spellings exist;
+418:pub fn dotted_call_reaches(
+529:/// Anything else is resolved through [`module_member_name`], which is how the
+538:    BUILTIN_NAMES.contains(&qualified.as_str()) || module_member_name(&qualified).is_some()
+541:/// The `module.member` pairs in [`MODULE_MEMBERS`] that reach no builtin.
+548:    MODULE_MEMBERS
+572:/// Derived from [`MODULE_MEMBERS`] rather than from a prefix scan over the
+581:            MODULE_MEMBERS
+1091:/// name with no dotted spelling. The answer comes from [`MODULE_MEMBERS`] and
+1096:/// This reports **one** module, the first row of [`MODULE_MEMBERS`] that
+1097:/// resolves to `name`; [`MODULE_MEMBERS`] is a fixed const, so the choice is
+1116:    MODULE_MEMBERS.iter().find_map(|(module, members)| {
+1347:pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<String> {
+1415:        if let Some(message) = profile_module_error(profile, module) {
+2579:pub fn module_member_name(qualified: &str) -> Option<&str> {
+2610:    module_member_name(qualified).unwrap_or(qualified)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "edge_core_profile_lets_a_declared_module_use_a_disabled_module_name\|edge_core_profile\|import csv\|profile core\|--profile" tests/stdlib_profile_test.rs | head -60
+83:fn edge_core_profile_reports_a_disabled_optional_module_by_name() {
+123:fn edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name() {
+133:fn edge_core_profile_lets_a_declared_module_use_a_disabled_module_name() {
+170:fn edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name() {
+189:/// `rb run --profile` dispatch in `run_cli` is exercised end to end.
+215:    let run = run_rb(&["run", "--profile", "core"]);
+218:        "`rb run --profile core` with no file should exit non-zero"
+230:    let run = run_rb(&["run", "--profile", "", program.to_str().unwrap()]);
+243:    let flag = "--profile=core";
+255:        "--profile",
+263:        "`rb run --profile core <file> <arg>` should run: {}",
+277:        "--profile",
+285:        "`rb run --profile full <file> <arg>` should run: {}",
+297:    let run = run_rb(&["run", "--profile", "turbo", program.to_str().unwrap()]);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,320p' tests/stdlib_profile_test.rs
+//! Tiered standard-library profiles: `core` is the small, stable surface and
+//! `full` is the default every existing program gets.
+//!
+//! The profile is selected per run. A call into an optional module under `core`
+//! must fail with a message naming the module and the profile, not with a
+//! generic missing-function error, and an unknown profile flag must be refused
+//! rather than silently selecting the default.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use redblue::bytecode::compile_source;
+use redblue::bytecode::vm::BytecodeVm;
+use redblue::stdlib::{self, StdlibProfile};
+use redblue::Error;
+
+fn core_contains(name: &str) -> bool {
+    stdlib::builtins_for(StdlibProfile::Core).contains_key(name)
+}
+
+#[test]
+fn core_profile_binds_core_modules_and_omits_optional_ones() {
+    for name in [
+        "files_read",
+        "files_write",
+        "json_parse",
+        "json_stringify",
+        "uppercase",
+        "sqrt",
+    ] {
+        assert!(core_contains(name), "core profile should bind {name}");
+    }
+    for name in [
+        "regex_match",
+        "network_get",
+        "time_now",
+        "csv_parse",
+        "matrix_zeros",
+        "uuid_generate",
+    ] {
+        assert!(
+            !core_contains(name),
+            "core profile must not bind optional {name}"
+        );
+    }
+}
+
+#[test]
+fn full_profile_is_the_default_and_keeps_every_module() {
+    let full = stdlib::builtins();
+    let explicit = stdlib::builtins_for(StdlibProfile::Full);
+    assert_eq!(full.len(), explicit.len());
+    for name in ["regex_match", "network_get", "time_now", "csv_parse"] {
+        assert!(
+            full.contains_key(name),
+            "default profile should bind {name}"
+        );
+    }
+}
+
+#[test]
+fn core_profile_runs_its_core_surface_cleanly() {
+    for (source, expected) in [
+        ("uppercase(\"hello\")", "HELLO"),
+        ("sqrt(9)", "3"),
+        ("json.stringify(1)", "1"),
+        ("files.exists(\"definitely-not-here\")", "no"),
+    ] {
+        let value =
+            redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
+                .unwrap_or_else(|error| panic!("core profile failed on {source}: {error:?}"));
+        assert_eq!(
+            value.to_string(),
+            expected,
+            "core profile computed the wrong value for {source}"
+        );
+    }
+}
+
+#[test]
+fn edge_core_profile_reports_a_disabled_optional_module_by_name() {
+    let result = redblue::run_source_in_with_profile(
+        "say regex.is_match(\"abc\", \"a\")",
+        Path::new("."),
+        StdlibProfile::Core,
+    );
+    match result {
+        Err(Error::Runtime(message, _)) => {
+            let message = message.to_lowercase();
+            assert!(
+                message.contains("regex"),
+                "message should name regex: {message}"
+            );
+            assert!(
+                message.contains("core"),
+                "message should name core: {message}"
+            );
+        }
+        other => panic!("expected a runtime profile error, got {other:?}"),
+    }
+}
+
+#[test]
+fn edge_unknown_profile_flag_is_refused_with_the_valid_names() {
+    for flag in ["", "turbo", "CORE ", "--core"] {
+        let error = StdlibProfile::parse(flag).expect_err("unknown profile must be refused");
+        assert!(
+            error.contains("core") && error.contains("full"),
+            "error should list the valid profiles: {error}"
+        );
+    }
+}
+
+#[test]
+fn edge_profile_names_parse_case_insensitively() {
+    assert_eq!(StdlibProfile::parse("core").unwrap(), StdlibProfile::Core);
+    assert_eq!(StdlibProfile::parse("FULL").unwrap(), StdlibProfile::Full);
+}
+
+#[test]
+fn edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name() {
+    let source =
+        "to csv_parse(text)\n    give back \"user:\" + text\nend\ngive back csv_parse(\"x\")\n";
+    let value =
+        redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
+            .expect("a user function named like an omitted module member must run");
+    assert_eq!(value.to_string(), "user:x");
+}
+
+#[test]
+fn edge_core_profile_lets_a_declared_module_use_a_disabled_module_name() {
+    let source = "module csv\n    to parse(text)\n        give back \"local:\" + text\n    end\n    export all\nend\ngive back csv.parse(\"x\")\n";
+    let value =
+        redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
+            .expect("a module the program declares may use a stdlib module's name under core");
+    assert_eq!(value.to_string(), "local:x");
+}
+
+#[test]
+fn core_profile_bytecode_vm_binds_core_and_refuses_optional_modules() {
+    let chunk = compile_source("give back sqrt(9)\n").expect("core program should compile");
+    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+    let value = vm
+        .run(&chunk)
+        .expect("core program should run on the bytecode VM");
+    assert_eq!(value.to_string(), "3");
+
+    let chunk = compile_source("say regex.is_match(\"abc\", \"a\")\n")
+        .expect("the disabled-module call should compile");
+    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+    match vm.run(&chunk) {
+        Err(Error::Runtime(message, _)) => {
+            let message = message.to_lowercase();
+            assert!(
+                message.contains("regex"),
+                "message should name regex: {message}"
+            );
+            assert!(
+                message.contains("core"),
+                "message should name core: {message}"
+            );
+        }
+        other => panic!("expected a runtime profile error, got {other:?}"),
+    }
+}
+
+#[test]
+fn edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name() {
+    let source =
+        "to csv_parse(text)\n    give back \"user:\" + text\nend\ngive back csv_parse(\"x\")\n";
+    let chunk = compile_source(source).expect("the user function should compile");
+    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+    let value = vm
+        .run(&chunk)
+        .expect("a user function named like an omitted module member must run on the bytecode VM");
+    assert_eq!(value.to_string(), "user:x");
+}
+
+/// What a child run of the `rb` binary produced.
+struct CliRun {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs the real binary with `args` (without the program name), so the
+/// `rb run --profile` dispatch in `run_cli` is exercised end to end.
+fn run_rb(args: &[&str]) -> CliRun {
+    let out = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .args(args)
+        .output()
+        .expect("the rb binary should run");
+    CliRun {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// A scratch program under `target/tmp/`, unique per process and call.
+fn scratch_program(tag: &str, source: &str) -> PathBuf {
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/stdlib-profile");
+    fs::create_dir_all(&dir).expect("scratch directory should be creatable");
+    let path = dir.join(format!("{tag}-{}-{serial}.rb", std::process::id()));
+    fs::write(&path, source).expect("scratch program should be writable");
+    path
+}
+
+#[test]
+fn edge_cli_profile_flag_without_a_file_is_refused() {
+    let run = run_rb(&["run", "--profile", "core"]);
+    assert!(
+        !run.success,
+        "`rb run --profile core` with no file should exit non-zero"
+    );
+    assert!(
+        run.stderr.contains("needs a profile and a file"),
+        "the refusal should explain what is missing: {}",
+        run.stderr
+    );
+}
+
+#[test]
+fn edge_cli_empty_profile_value_is_refused() {
+    let program = scratch_program("empty-profile", "say \"should not run\"\n");
+    let run = run_rb(&["run", "--profile", "", program.to_str().unwrap()]);
+    let _ = fs::remove_file(&program);
+    assert!(!run.success, "an empty profile must not select a default");
+    assert!(
+        run.stderr.contains("core") && run.stderr.contains("full"),
+        "the refusal should list the valid profiles: {}",
+        run.stderr
+    );
+}
+
+#[test]
+fn edge_cli_equals_profile_flag_runs_the_file() {
+    let program = scratch_program("equals-profile", "say uppercase(\"hello\")\n");
+    let flag = "--profile=core";
+    let run = run_rb(&["run", flag, program.to_str().unwrap()]);
+    let _ = fs::remove_file(&program);
+    assert!(run.success, "`{flag}` should run the file: {}", run.stderr);
+    assert_eq!(run.stdout, "HELLO\n");
+}
+
+#[test]
+fn edge_cli_profile_flag_accepts_arguments_after_the_file() {
+    let program = scratch_program("profile-args", "say uppercase(\"hello\")\n");
+    let run = run_rb(&[
+        "run",
+        "--profile",
+        "core",
+        program.to_str().unwrap(),
+        "arg-one",
+    ]);
+    let _ = fs::remove_file(&program);
+    assert!(
+        run.success,
+        "`rb run --profile core <file> <arg>` should run: {}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stdout, "HELLO\n",
+        "the file must still be read from the argument after the profile"
+    );
+}
+
+#[test]
+fn edge_cli_profile_flag_passes_program_arguments() {
+    let program = scratch_program("profile-argv", "say sys.argv()[0]\n");
+    let run = run_rb(&[
+        "run",
+        "--profile",
+        "full",
+        program.to_str().unwrap(),
+        "arg-one",
+    ]);
+    let _ = fs::remove_file(&program);
+    assert!(
+        run.success,
+        "`rb run --profile full <file> <arg>` should run: {}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stdout, "arg-one\n",
+        "arguments after the file should reach the program"
+    );
+}
+
+#[test]
+fn edge_cli_unknown_profile_flag_is_refused() {
+    let program = scratch_program("unknown-profile", "say \"should not run\"\n");
+    let run = run_rb(&["run", "--profile", "turbo", program.to_str().unwrap()]);
+    let _ = fs::remove_file(&program);
+    assert!(
+        !run.success,
+        "an unknown profile must exit non-zero rather than run the file"
+    );
+    assert!(
+        run.stderr.contains("core") && run.stderr.contains("full"),
+        "the refusal should list the valid profiles: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("should not run"),
+        "the file must not run under an unknown profile: {}",
+        run.stdout
+    );
+}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '380,420p' src/interpreter.rs && echo "-----" && sed -n '1490,1560p' src/interpreter.rs && echo "-----" && sed -n '1760,1830p' src/interpreter.rs
+/// something, and a copy of it is cheap — the module programs are shared
+/// rather than cloned.
+#[derive(Clone, Default)]
+pub struct CallContext {
+    /// The module programs already run, by the name the `import` that loaded
+    /// them goes by. An entry is what makes a second import of the same module a
+    /// no-op rather than a second binding of the same names.
+    ///
+    /// The programs are shared rather than copied: nothing reads one back, and
+    /// a copy of the table would be a copy of every module's syntax tree.
+    pub(crate) modules: HashMap<String, Arc<Program>>,
+    /// Every module name an `import` has bound, to the module it names.
+    ///
+    /// An alias — `import json as J` — binds `J`, and `J.parse(...)` has to
+    /// reach the same function `json.parse(...)` does. That is what this table
+    /// is for: a call through a name it holds is a call through the module it
+    /// points at, so the alias is a name for the module rather than a second
+    /// copy of it.
+    pub(crate) module_aliases: HashMap<String, String>,
+    /// Every `module` declaration that has run, by module name.
+    ///
+    /// An entry is what a second declaration of the same name is refused
+    /// against, and what an `import` of the name finds in place of a file.
+    pub(crate) declared_modules: HashMap<String, DeclaredModule>,
+    /// The `module_member` names this VM has published for a module's own
+    /// members, which is where a call `MathUtils.circle_area(5)` resolves to.
+    ///
+    /// They are recorded rather than inferred from the name, because
+    /// `Module_member` is a naming convention and a program may bind a name with
+    /// an underscore in it: guessing would drop a name the program wrote.
+    /// [`Vm::user_names`] uses this to leave them out — they are the interior of
+    /// `MathUtils.circle_area`, so offering `MathUtils_circle_area` to
+    /// completion, `:vars`, `:funcs` and the analyzer's seed shows the program a
+    /// name it cannot write.
+    pub(crate) qualified_members: HashSet<String>,
+    /// Every `object` declaration, by type name. The table is the inheritance
+    /// model: an entry already holds its own fields and methods merged with
+    /// everything it inherits, nearest declaration first, so a lookup is a
+    /// single map read and cannot walk a cyclic parent chain.
+    pub(crate) objects: HashMap<String, ObjectType>,
+}
+-----
+            .qualified_members
+            .iter()
+            .filter_map(|name| {
+                self.globals
+                    .get(name)
+                    .map(|value| (name.clone(), value.clone()))
+            })
+            .collect();
+        bindings.sort_by(|left, right| left.0.cmp(&right.0));
+        bindings
+    }
+
+    /// Every module name an `import` bound in this program, paired with the
+    /// module it names, sorted by the bound name.
+    ///
+    /// `import files as F` binds both `F` and `files`, and both are entries
+    /// here: the tree a REPL prints is the names a program can write, not one
+    /// canonical spelling of each module.
+    pub fn imported_modules(&self) -> Vec<(String, String)> {
+        let mut modules: Vec<(String, String)> = self
+            .context
+            .module_aliases
+            .iter()
+            .map(|(bound, module)| (bound.clone(), module.clone()))
+            .collect();
+        modules.sort();
+        modules
+    }
+
+    /// The members `module` exposes, as `(member, value)`, sorted by member.
+    ///
+    /// Read from the same places a module resolves through: the standard
+    /// library's member table, a `module … end` declaration's published
+    /// members, and the names an imported module file declares — its functions
+    /// under their qualified names, its `set` and `constant` names under the
+    /// ordinary bindings the import gives them. A module name nothing publishes
+    /// anything under is an empty list rather than an invented one.
+    pub fn module_member_values(&self, module: &str) -> Vec<(String, Value)> {
+        let mut members: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+
+        if let Some((_, listed)) = crate::stdlib::MODULE_MEMBERS
+            .iter()
+            .find(|(name, _)| *name == module)
+        {
+            for member in *listed {
+                if crate::stdlib::member_resolves(module, member) {
+                    members.insert(
+                        (*member).to_string(),
+                        Value::Builtin(format!("{module}.{member}")),
+                    );
+                }
+            }
+        }
+
+        if let Some(declared) = self.context.declared_modules.get(module) {
+            for (member, _, value) in &declared.members {
+                members.insert(member.clone(), value.clone());
+            }
+        }
+
+        // A loaded module's members are read from the names its own body
+        // declares rather than by stripping `module_` off every qualified name.
+        // A prefix is not a boundary: module `alpha` and module `alpha_beta`
+        // share one, so `alpha_beta_two` would otherwise be listed as `alpha`'s
+        // member `beta_two`. A file's `set` and `constant` names are bound flat
+        // rather than under a qualified name, so their ordinary binding is what
+        // the import contributes and what `.env` lists under the module.
+        if let Some(program) = self.context.modules.get(module) {
+            for member in crate::parser::module_declared_names(crate::parser::module_body(program))
+            {
+-----
+    ///
+    /// This is the half of "is this a namespace" the program's own declarations
+    /// answer, and it is what tells a module the program wrote apart from one
+    /// [`stdlib::is_module`] lists. The two are asked apart on purpose: the
+    /// stdlib's member table is the agreed surface of *its* modules, and applying
+    /// it to a module the program declared refuses members the program just
+    /// published — `module text … end` publishing `greet` is not
+    /// `Module 'text' has no function 'greet'`. Where the two meet is
+    /// [`stdlib::dotted_call_reaches`].
+    ///
+    /// Public because a REPL asks it about a name rather than about a call: a
+    /// `module Foo … export all end` binds `Foo_greet` and no `Foo`, so the only
+    /// evidence that the declaration ran is this. See
+    /// `crate::repl::Repl::record_definitions`.
+    pub fn declares_module(&self, name: &str) -> bool {
+        self.context.modules.contains_key(name) || self.context.declared_modules.contains_key(name)
+    }
+
+    /// The value of a name a module body declares, or `None` when it declares
+    /// nothing of that name — an `export` of a name the module does not define
+    /// is what notices the absence, not this.
+    fn declare_member(&mut self, name: &str) -> Option<Value> {
+        let index = self
+            .locals
+            .iter()
+            .rposition(|scope| scope.contains_key(name))?;
+        self.locals[index].get(name).cloned()
+    }
+
+    /// Runs a `module Name ... export ... end` declaration.
+    ///
+    /// The body runs in a scope of its own, so a `set` inside a module is not a
+    /// name of the program that declared it — the module is a boundary, which
+    /// is the whole point of the declaration. What the module publishes is
+    /// bound back as `Name.member`, the name a call through the module reaches.
+    ///
+    /// The body is a block like any other: a `break` or a `skip` written in it
+    /// ends the statements after it there as well as the loop the declaration
+    /// is written in, and a body left that way publishes nothing and declares
+    /// nothing. A module body is *not* exempt from the caller's loop the way a
+    /// function body is: a function body runs when it is called, while a module
+    /// body runs where it is written, which is what makes a `break` in it a
+    /// `break` in the loop around the declaration.
+    fn declare_module(&mut self, name: &str, body: &[Stmt]) -> Result<Value> {
+        if self.context.declared_modules.contains_key(name) {
+            return Err(Error::Runtime(
+                format!("Module '{name}' is already declared"),
+                self.span(),
+            ));
+        }
+
+        // What the module publishes is decided from its own declarations,
+        // before anything runs: an `export` of a name the module does not
+        // define is a fault in the declaration, and reporting it here leaves
+        // the module unregistered rather than half-declared.
+        let declared = crate::parser::module_declared_names(body);
+        let exported = match crate::parser::module_exports(body) {
+            // No `export` at all: a module publishes nothing, which is not an
+            // error — the declaration says what it offers and offers nothing.
+            None => Vec::new(),
+            Some((_, true)) => declared.clone(),
+            Some((names, false)) => {
+                for exported in &names {
+                    if !declared.contains(exported) {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Module '{name}' exports '{exported}', which it does not define"
+                            ),
+                            self.span(),
+                        ));
+                    }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '2080,2230p' src/interpreter.rs
+/// Keeps the writes an import made, because it succeeded.
+    ///
+    /// The entries of an inner import stay in the log while an outer one is
+    /// still running: if the outer import later fails, its rollback has to undo
+    /// the inner import too. Once no import is running the log is emptied.
+    fn commit_import(&mut self) {
+        let Some(mark) = self.import_marks.pop() else {
+            return;
+        };
+        if self.import_marks.is_empty() {
+            self.import_undo_log.truncate(mark);
+        }
+    }
+
+    /// Puts back every table an import wrote, newest write first.
+    fn rollback_import(&mut self) {
+        let Some(mark) = self.import_marks.pop() else {
+            return;
+        };
+        while self.import_undo_log.len() > mark {
+            let Some(undo) = self.import_undo_log.pop() else {
+                break;
+            };
+            match undo {
+                ImportUndo::Global { name, previous } => match previous {
+                    Some(value) => {
+                        self.globals.insert(name, value);
+                    }
+                    None => {
+                        self.globals.remove(&name);
+                    }
+                },
+                ImportUndo::Constant { name, was_bound } => {
+                    if was_bound {
+                        self.constants.insert(name);
+                    } else {
+                        self.constants.remove(&name);
+                    }
+                }
+                ImportUndo::Module { name, previous } => match previous {
+                    Some(program) => {
+                        self.context.modules.insert(name, program);
+                    }
+                    None => {
+                        self.context.modules.remove(&name);
+                    }
+                },
+                ImportUndo::ModuleAlias { name, previous } => match previous {
+                    Some(alias) => {
+                        self.context.module_aliases.insert(name, alias);
+                    }
+                    None => {
+                        self.context.module_aliases.remove(&name);
+                    }
+                },
+                ImportUndo::DeclaredModule { name, previous } => match previous {
+                    Some(module) => {
+                        self.context.declared_modules.insert(name, module);
+                    }
+                    None => {
+                        self.context.declared_modules.remove(&name);
+                    }
+                },
+                ImportUndo::QualifiedMember {
+                    name,
+                    was_published,
+                } => {
+                    if was_published {
+                        self.context.qualified_members.insert(name);
+                    } else {
+                        self.context.qualified_members.remove(&name);
+                    }
+                }
+                ImportUndo::Object { name, previous } => match previous {
+                    Some(object) => {
+                        self.context.objects.insert(name, object);
+                    }
+                    None => {
+                        self.context.objects.remove(&name);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Records the value `name` had before a write lands on it.
+    ///
+    /// A no-op outside an import, so an ordinary `set` pays one empty check and
+    /// no allocation.
+    fn record_global(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::Global {
+            name: name.to_string(),
+            previous: self.globals.get(name).cloned(),
+        });
+    }
+
+    fn set_global(&mut self, name: String, value: Value) {
+        self.record_global(&name);
+        self.globals.insert(name, value);
+    }
+
+    fn record_module(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::Module {
+            name: name.to_string(),
+            previous: self.context.modules.get(name).cloned(),
+        });
+    }
+
+    fn record_module_alias(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::ModuleAlias {
+            name: name.to_string(),
+            previous: self.context.module_aliases.get(name).cloned(),
+        });
+    }
+
+    fn set_module_alias(&mut self, name: String, alias: String) {
+        self.record_module_alias(&name);
+        self.context.module_aliases.insert(name, alias);
+    }
+
+    fn record_declared_module(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::DeclaredModule {
+            name: name.to_string(),
+            previous: self.context.declared_modules.get(name).cloned(),
+        });
+    }
+
+    fn record_qualified_member(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+            return;
+        }
+        self.import_undo_log.push(ImportUndo::QualifiedMember {
+            name: name.to_string(),
+            was_published: self.context.qualified_members.contains(name),
+        });
+    }
+
+    fn record_object(&mut self, name: &str) {
+        if self.import_marks.is_empty() {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1120,1170p' src/interpreter.rs && echo "----" && sed -n '2920,3010p' src/interpreter.rs
+/// The method `method` of the `object` declaration named `object`.
+    ///
+    /// The third of [`Vm::function_body`]'s three shapes, and separate because
+    /// the receiver of an object's method is *not* a name a value is bound to —
+    /// it is the type's own name — so a caller reading a dotted call off an AST
+    /// has both halves and needs them put back together.
+    pub fn object_method(&self, object: &str, method: &str) -> Option<&Value> {
+        self.context
+            .objects
+            .get(object)
+            .and_then(|declaration| declaration.methods.get(method))
+    }
+
+    /// The module an `import … as <name>` bound `<name>` to, or `name` itself.
+    ///
+    /// `import files as F` binds `F`, and `F.delete(…)` reaches
+    /// `files.delete(…)`. A caller that has to recognise what a dotted call
+    /// touches — what `.type` refuses, what `.which` names — has to resolve the
+    /// alias first or it is looking at a name the language never registered.
+    /// Every module declares itself in this table under its own name
+    /// (`Vm::declare_module`), so the unaliased case is a hit rather than a
+    /// miss.
+    pub fn module_behind<'a>(&'a self, name: &'a str) -> &'a str {
+        self.context
+            .module_aliases
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or(name)
+    }
+
+    /// Builds a VM with an explicit call-depth limit, ignoring the environment.
+    pub fn with_max_call_depth(max_call_depth: usize) -> Self {
+        let mut vm = Self::new();
+        if max_call_depth > 0 {
+            vm.max_call_depth = max_call_depth;
+        }
+        vm
+    }
+
+    /// Builds a VM with an explicit per-loop iteration cap, ignoring the
+    /// environment. A cap of zero is ignored: it would make every loop illegal,
+    /// which is never what a caller means.
+    pub fn with_max_iterations(max_iterations: usize) -> Self {
+        let mut vm = Self::new();
+        vm.max_iterations = resolve_max_iterations_from(Some(max_iterations));
+        vm
+    }
+
+    /// Builds a VM with an explicit step budget, ignoring the environment. A
+    /// budget of zero is ignored, for the same reason as
+----
+                self.run_finally_body(finally_body)?;
+
+                Ok(Value::Nothing())
+            }
+            Statement::Import(items) => {
+                for item in items {
+                    if self.importing.iter().any(|name| name == &item.name) {
+                        // A module reaching itself is a cycle, and saying so is
+                        // the difference between a clean error and a walk that
+                        // never ends. The scan is over the chain of imports
+                        // currently being loaded, which is as deep as the
+                        // chain of module files — a bounded walk, not a walk
+                        // that grows with the program.
+                        return Err(Error::Runtime(
+                            format!("Circular import of module '{}'", item.name),
+                            self.span(),
+                        ));
+                    }
+
+                    // The manifest is resolved once for the whole run — see
+                    // `Vm::pins` — and every import here is answered from that
+                    // one resolution. An `Err` is a manifest this program cannot
+                    // be resolved from, and is passed on rather than ignored,
+                    // because the answer to "that module cannot be resolved"
+                    // must not be an import of whichever file happens to be at
+                    // `modules/<name>.rb`.
+                    let pinned = self.pins.module(&item.name)?;
+                    // A module the program declares owns its name: an import
+                    // uses the declaration rather than a same-named file. This
+                    // is what makes a bundle run the code it embedded even when
+                    // a sibling `modules/` directory is still present.
+                    if self.context.declared_modules.contains_key(&item.name) {
+                        // Nothing to load; the declaration is already live.
+                    } else if let Some(path) =
+                        module_file_in(&self.root, pinned.as_deref(), &item.name)
+                    {
+                        // The path is there but may not be readable: that is an
+                        // Io error, not a miss, so it is reported rather than
+                        // folded into the "cannot find" below.
+                        self.load_module(&path, &item.name)?;
+                    } else if !stdlib::is_module(&item.name) {
+                        return Err(Error::Runtime(
+                            format!("Cannot find module '{}'", item.name),
+                            self.span(),
+                        ));
+                    }
+
+                    let target_name = item.alias.clone().unwrap_or_else(|| item.name.clone());
+                    // The alias is a name for the module, so a call through it
+                    // reaches the module it names.
+                    self.set_module_alias(target_name.clone(), item.name.clone());
+                    // The module's own name names it too — `import json as J`
+                    // leaves `json.parse` working — unless the program has bound
+                    // that name already, which is the shadowing rule every
+                    // declaration in the language follows.
+                    if !self.context.module_aliases.contains_key(&item.name) {
+                        self.set_module_alias(item.name.clone(), item.name.clone());
+                    }
+
+                    // A module this program declared has no file to read, so
+                    // its published members are copied to the alias's own
+                    // `alias_member` names here rather than by the loader.
+                    if let Some(declared) = self.context.declared_modules.get(&item.name) {
+                        let members: Vec<(String, String, Value)> = declared.members.clone();
+                        for (member, _, value) in members {
+                            self.publish_member(&target_name, &member, value);
+                        }
+                    }
+
+                    // The names the import itself binds go through the same
+                    // refusal as the names the module contributes: they are
+                    // program-level names like they are. A name the program
+                    // already holds is that program's, and an import does not
+                    // take it over.
+                    if self.get_var(&item.name).is_none() {
+                        self.bind_module_name(&item.name, Value::Nothing())?;
+                    }
+                    if self.get_var(&target_name).is_none() {
+                        self.bind_module_name(&target_name, Value::Nothing())?;
+                    }
+                }
+                Ok(Value::Nothing())
+            }
+            Statement::Module { name, body } => self.declare_module(name, body),
+            // An `export` outside a module declaration publishes nothing: there
+            // is no module for it to publish into.
+            Statement::Export { .. } => Ok(Value::Nothing()),
+            Statement::Test { name: _, body } => {
+                // Execute test body
+                self.run_block(body)?;
+                Ok(Value::Nothing())
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn load_module\|fn bind_module_name\|set_module(" src/interpreter.rs && sed -n '2020,2085p' src/interpreter.rs
+1685:    fn load_module(&mut self, path: &str, name: &str) -> Result<()> {
+2317:    fn bind_module_name(&mut self, name: &str, value: Value) -> Result<()> {
+2326:    fn bind_module_name_checked(&mut self, name: &str, value: Value) {
+    }
+
+    fn get_var(&self, name: &str) -> Option<Value> {
+        self.get_var_ref(name).cloned()
+    }
+
+    /// Binds `name` in the VM's globals, or removes it when `value` is `None`.
+    ///
+    /// The REPL uses this to keep `$_` equal to `_` between lines: the value is
+    /// already the session's, and re-pointing the whole VM at its bindings would
+    /// reset the counters and output buffer a run just finished with.
+    pub(crate) fn set_global_binding(&mut self, name: &str, value: Option<Value>) {
+        match value {
+            Some(value) => {
+                self.globals.insert(name.to_string(), value);
+            }
+            None => {
+                self.globals.remove(name);
+            }
+        }
+    }
+
+    /// The binding a read of `name` resolves to, mutably.
+    ///
+    /// This is the one door a value is changed *through* rather than copied
+    /// into, and `append` is the only caller: handing back a `&mut` is what
+    /// lets it grow a list in place, because a `Value` read out of a scope has
+    /// one more handle on the storage than the scope itself and `make_mut`
+    /// would copy for it. The name resolves exactly as [`Vm::get_var`] does,
+    /// and nothing is ever created here — a name that is not bound stays not
+    /// bound, because growing a name into existence would be a `set`.
+    fn get_var_mut(&mut self, name: &str) -> Option<&mut Value> {
+        for scope in self.locals.iter_mut().rev() {
+            if scope.contains_key(name) {
+                return scope.get_mut(name);
+            }
+        }
+        self.globals.get_mut(name)
+    }
+
+    /// [`Vm::get_var`] without the copy, for a caller that is only going to look
+    /// at what is bound — `:vars` and `:inspect` both are.
+    fn get_var_ref(&self, name: &str) -> Option<&Value> {
+        // Check local scopes first
+        for scope in self.locals.iter().rev() {
+            if let Some(v) = scope.get(name) {
+                return Some(v);
+            }
+        }
+        // Check globals
+        self.globals.get(name)
+    }
+
+    // -- rolling an import back ------------------------------------------------
+
+    /// Starts recording writes for an import.
+    fn begin_import(&mut self) {
+        self.import_marks.push(self.import_undo_log.len());
+    }
+
+    /// Keeps the writes an import made, because it succeeded.
+    ///
+    /// The entries of an inner import stay in the log while an outer one is
+    /// still running: if the outer import later fails, its rollback has to undo
+    /// the inner import too. Once no import is running the log is emptied.
+    fn commit_import(&mut self) {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn load_module\|fn bind_module_name\|record_module\|set_module(" src/bytecode/vm.rs | head && sed -n '1280,1360p' src/bytecode/vm.rs
+1849:    fn record_module(&mut self, name: &str) {
+1859:    fn record_module_alias(&mut self, name: &str) {
+1870:        self.record_module_alias(&name);
+5196:                self.record_module(&name);
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Re-points this VM at a session's language context, so a REPL run on this
+    /// engine can see the modules, aliases, declared members and objects the
+    /// session already built on either engine.
+    pub(crate) fn observe_context(&mut self, context: &CallContext) {
+        self.modules = context.modules.clone();
+        self.module_aliases = context.module_aliases.clone();
+        self.declared_modules = context.declared_modules.clone();
+        self.published_members = context.qualified_members.clone();
+        self.objects = context
+            .objects
+            .iter()
+            .map(|(name, object)| {
+                (
+                    name.clone(),
+                    ObjectType {
+                        parent: object.parent.clone(),
+                        fields: object.fields.clone(),
+                        methods: object.methods.clone(),
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// Takes the structured failure from the most recent failed `expect`, so a
+    /// caller can report expected and actual values rather than only a message.
+    pub fn take_expectation_failure(
+        &mut self,
+    ) -> Option<crate::testing::assertions::TestAssertionError> {
+        self.expectation_failure.take()
+    }
+
+    /// Runs `chunk` and returns what `main` left as its value.
+    ///
+    /// The `say` output is printed when the program finishes rather than as it
+    /// happens, which is where the tree-walking VM prints it too, so a program
+    /// that mixes `say` and `print` writes its lines in the same order either
+    /// way.
+    ///
+    /// A run that failed part-way through leaves the frames, loops and handlers
+    /// it had open, and the declarations its open `object` bodies were
+    /// assembling with them, so a second run on the same VM starts from a clean
+    /// state rather than from a body that is still half-declared.
+    pub fn run(&mut self, chunk: &Chunk) -> Result<Value> {
+        self.frames.clear();
+        self.loops.clear();
+        self.handlers.clear();
+        self.guards.clear();
+        self.stack.clear();
+        self.pending_objects.clear();
+        // A cache entry names a chunk by its address, and the chunk a previous
+        // run used may be gone by now. Nothing learnt from another program is
+        // valid here, so the caches start empty and the counters with them.
+        self.property_caches.fill(None);
+        self.inline_cache_hits = 0;
+        self.inline_cache_misses = 0;
+        self.locals.truncate(1);
+        for value in self.globals.values() {
+            reset_caches(value);
+        }
+        for scope in &self.locals {
+            for value in scope.values() {
+                reset_caches(value);
+            }
+        }
+        for module in self.declared_modules.values() {
+            for (_, _, value) in &module.members {
+                reset_caches(value);
+            }
+        }
+        for object in self.objects.values() {
+            for method in object.methods.values() {
+                reset_caches(method);
+            }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1685,1775p' src/interpreter.rs
+fn load_module(&mut self, path: &str, name: &str) -> Result<()> {
+        if self.context.modules.contains_key(name) {
+            return Ok(());
+        }
+
+        // An import is one unit: a module that fails part way through must not
+        // leave the declarations it already bound behind. Every write below
+        // records the key it touched in `import_undo_log`, so a failure replays
+        // exactly those writes in reverse instead of copying every table the
+        // importing program owns.
+        self.begin_import();
+
+        self.importing.push(name.to_string());
+        let program = match runtime::module_program(path) {
+            Ok(program) => program,
+            Err(error) => {
+                self.importing.pop();
+                self.rollback_import();
+                return Err(error);
+            }
+        };
+        {
+            let mut loader = VmModuleLoader { vm: self };
+            if let Err(error) = runtime::module_bindings(&program, &mut loader) {
+                self.importing.pop();
+                self.rollback_import();
+                return Err(error);
+            }
+        }
+        self.importing.pop();
+
+        // The module's functions are reached as `Name.function`, which is the
+        // `module_function` name a builtin namespace member has too, so the two
+        // kinds of module are called the same way. Binding them is what makes
+        // `import MathUtils as M` then `M.circle_area(5)` run.
+        //
+        // They are built in a scope of the module's own, so a function the
+        // module declares is not a name the importing program reads.
+        self.push_scope();
+        let mut failure = None;
+        for stmt in crate::parser::module_body(&program) {
+            if failure.is_some() {
+                continue;
+            }
+            if matches!(stmt.statement, Statement::Function { .. }) {
+                if let Err(error) = self.execute_statement(stmt) {
+                    failure = Some(error);
+                }
+            }
+        }
+        if failure.is_none() {
+            for member in crate::parser::module_declared_names(crate::parser::module_body(&program))
+            {
+                let Some(value) = self.declare_member(&member) else {
+                    continue;
+                };
+                self.publish_member(name, &member, value);
+            }
+        }
+        self.pop_scope();
+        if let Some(error) = failure {
+            self.rollback_import();
+            return Err(error);
+        }
+
+        self.record_module(name);
+        self.context
+            .modules
+            .insert(name.to_string(), Arc::new(program));
+        self.commit_import();
+        Ok(())
+    }
+
+    /// Whether `name` names a module this program built: a module file it
+    /// imported, or a `module … end` it declared.
+    ///
+    /// This is the half of "is this a namespace" the program's own declarations
+    /// answer, and it is what tells a module the program wrote apart from one
+    /// [`stdlib::is_module`] lists. The two are asked apart on purpose: the
+    /// stdlib's member table is the agreed surface of *its* modules, and applying
+    /// it to a module the program declared refuses members the program just
+    /// published — `module text … end` publishing `greet` is not
+    /// `Module 'text' has no function 'greet'`. Where the two meet is
+    /// [`stdlib::dotted_call_reaches`].
+    ///
+    /// Public because a REPL asks it about a name rather than about a call: a
+    /// `module Foo … export all end` binds `Foo_greet` and no `Foo`, so the only
+    /// evidence that the declaration ran is this. See
+    /// `crate::repl::Repl::record_definitions`.
+    pub fn declares_module(&self, name: &str) -> bool {
+        self.context.modules.contains_key(name) || self.context.declared_modules.contains_key(name)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '5100,5230p' src/bytecode/vm.rs
+// saying so is the difference between a clean error and a load that
+        // never ends. Scanned over the chain being loaded, which is as deep as
+        // the chain of module files.
+        if self.importing.iter().any(|loading| loading == &name) {
+            return Err(Error::Runtime(
+                format!("Circular import of module '{name}'"),
+                self.span(),
+            ));
+        }
+
+        // A builtin namespace has no file behind it, and refusing the import
+        // because of that was the whole difference between this VM and the
+        // tree-walking one for `import json`.
+        // A pin nothing publishes must not resolve to whichever file
+        // is at `modules/<name>.rb`, so the manifest's own failure is passed on
+        // rather than folded into the "cannot find" below. The resolution behind
+        // it was made once for this run — see `BytecodeVm::pins`.
+        let pinned = self.pins.module(&name)?;
+        // A module the program declares owns its name: an import uses the
+        // declaration rather than a same-named file, which is what makes a
+        // bundle run the code it embedded even when a sibling `modules/`
+        // directory is still present.
+        let path = if self.declared_modules.contains_key(&name) {
+            None
+        } else {
+            module_paths(&self.root, pinned.as_deref(), &name)
+                .into_iter()
+                // A directory is not a module: `modules/Fixture/` is where the
+                // versions of `Fixture` are published, so it is skipped rather
+                // than opened. The tree-walking VM skips it for the same reason
+                // — see `crate::interpreter::module_file_in`.
+                .find(|path| crate::vfs::is_file(path))
+        };
+        if path.is_none() && !stdlib::is_module(&name) && !self.declared_modules.contains_key(&name)
+        {
+            return Err(Error::Runtime(
+                format!("Cannot find module '{name}'"),
+                self.span(),
+            ));
+        }
+
+        if let Some(path) = path {
+            // Skipped when the module is already loaded: running it twice
+            // declares its names twice, and a `constant` cannot be declared at
+            // all a second time. The chain in `self.importing` is what refuses a
+            // module reaching *itself*, so the re-entrance the set used to
+            // prevent is already a cycle by the time it could happen.
+            if !self.modules.contains_key(&name) {
+                let (compiled, functions, program) = self.compile_module(&path)?;
+                let chunk = Arc::new(compiled);
+                // Read before the module runs, because the module's own `STORE`
+                // is what overwrites them.
+                let saved: Vec<(String, Option<Value>)> = functions
+                    .iter()
+                    .map(|member| (member.clone(), self.globals.get(member).cloned()))
+                    .collect();
+                // An import is one unit: a module that fails part way through
+                // must not leave the declarations it already bound behind.
+                // Every write the module makes records only the key it touched,
+                // so the failing path below replays exactly those writes in
+                // reverse instead of copying every table the program owns.
+                self.begin_import();
+                self.importing.push(name.clone());
+                // The handlers around the `import` belong to the importing
+                // frame. Taking them away while the module runs makes a failure
+                // inside the module reach the `import`, so it can roll back as a
+                // unit; the outer handlers are put back before the failure is
+                // returned and the caller's `try` catches it then.
+                let handlers_before = std::mem::take(&mut self.handlers);
+                let mut module_frame = self.frame_for(&chunk, Vec::new());
+                module_frame.globals_only = true;
+                module_frame.stack_base = self.stack.len();
+                module_frame.locals_base = self.locals.len();
+                self.frames.push(module_frame);
+                let failure = self.drive(self.frames.len() - 1).err();
+                self.importing.pop();
+                if let Some(error) = failure {
+                    // The module failed, so it is not loaded: leaving it in the
+                    // set would answer a later import of the same name with a
+                    // module that was never successfully bound. The module's
+                    // frame is dropped while the outer handlers are still out of
+                    // the way, then they are put back so the caller's `try` is
+                    // the one that catches the failure.
+                    self.discard_frames_above(frame);
+                    self.handlers = handlers_before;
+                    self.rollback_import();
+                    return Err(error);
+                }
+                self.handlers = handlers_before;
+                self.commit_import();
+                self.publish_module_functions(&name, saved);
+                // Recorded only once the module has compiled *and* run, so a
+                // module that failed either way is not in the set: a name left
+                // there by a compile failure would answer a later import of the
+                // same name with a module that was never bound, binding the alias
+                // to nothing rather than reporting the failure again.
+                self.record_module(&name);
+                self.modules.insert(name.clone(), program);
+            }
+        }
+
+        // A module this program declared has no file behind it, so what it
+        // published is copied here onto the `alias_member` names a call through
+        // the alias resolves to — the tree-walking VM's own copy.
+        if let Some(declared) = self.declared_modules.get(&name) {
+            let members = declared.members.clone();
+            for (member, _, value) in members {
+                let qualified = qualified_member(&alias, &member);
+                self.publish_name(qualified.clone());
+                self.set_global(qualified, value);
+            }
+        }
+
+        // The alias is a name for the module, so a call written through it
+        // reaches the same function the unaliased name does. The module's own
+        // name names it too, which is what leaves `json.stringify` working after
+        // `import json as J`.
+        self.set_module_alias(alias.clone(), name.clone());
+        if !self.module_aliases.contains_key(&name) {
+            self.set_module_alias(name.clone(), name.clone());
+        }
+
+        // The module's *own* name is a name of the program as well, so an
+        // unbound one is bound to `nothing` — which is what makes `say MathUtils`
+        // read a module rather than fail on an unknown variable. The tree-walking
+        // VM binds it under the same guard.
+        if self.get_var(&name).is_none() {
+            self.set_global(name.clone(), Value::Nothing());
+        }
+
+        self.advance(frame);
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "run_source_in_with_profile\|run_source_value_in_with_profile\|run_source_in\b\|pub fn run_source" src/lib.rs | head -40
+85:    run_source_in_with_profile(&source, root_of(path), profile)
+116:    run_source_in_with_profile(&source, root_of(path), profile)
+125:pub fn run_source(source: &str) -> Result<(), Error> {
+126:    run_source_in(source, Path::new("."))
+135:pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+136:    run_source_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+139:/// [`run_source_in`] binding `profile`'s standard library.
+146:pub fn run_source_in_with_profile(
+167:pub fn run_source_value(source: &str) -> Result<Value, Error> {
+171:/// [`run_source_value`] against `root` — see [`run_source_in`].
+172:pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+173:    run_source_value_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+178:/// The value-returning counterpart of [`run_source_in_with_profile`]: it runs
+181:pub fn run_source_value_in_with_profile(
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1320,1430p' src/stdlib.rs
+// `pop(xs)` answers the last item without shortening the list bound to
+        // `xs`; `append("xs", value)` grows it. A valid item can itself be
+        // `Value::Nothing()`, so the answer is produced in [`builtin`] before the
+        // "no answer" sentinel below can rewrite it. An empty list is refused
+        // there with its own message, and a value that is not a list falls
+        // through to the argument refusal, which is also in [`builtin`]. A
+        // second arm here would be unreachable, which is exactly how the old
+        // duplicate `length` drifted out of agreement.
+        "to_list" => match (args.first()?).kind() {
+            ValueKind::List(_) => Some(args[0].clone()),
+            ValueKind::Text(text) => Some(Value::list(
+                text.split_whitespace()
+                    .map(|word| Value::Text(word.to_string()))
+                    .collect(),
+            )),
+            _ => None,
+        },
+
+        _ => None,
+    }
+}
+
+/// The message a call into `module` earns when `profile` does not bind it.
+///
+/// Shared by the call resolver and the dotted-call path in both engines, so a
+/// program reaches the same words whether it writes `regex_match(..)` or
+/// `regex.is_match(..)`.
+pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<String> {
+    // A receiver that is not a module is not this rule's to refuse; the caller
+    // has its own message for it (`random.seed` is a builtin name, not a
+    // namespace).
+    if !is_module(module) || profile.includes(module) {
+        return None;
+    }
+    Some(format!(
+        "The '{module}' module is not part of the '{}' standard library profile; \
+         run with --profile full to enable it",
+        profile.name()
+    ))
+}
+
+/// The single place a builtin name is resolved.
+///
+/// `runtime::builtin` answers the builtins that can fail and need a span; this
+/// answers the rest, which is what [`builtin_function`] implements. It is called
+/// by both engines, so a builtin cannot answer in the tree-walker and be missing
+/// from the bytecode VM.
+///
+/// `Ok(None)` means "no builtin of that name", which is what lets the caller
+/// carry on to user functions and finally to `Unknown function`. A builtin that
+/// *ran* and refused is `Err`, and it is never downgraded to "no such name":
+/// `files.read` given a number it cannot read has to say so rather than claim
+/// the function does not exist. The higher-order list names (`map`, `filter`,
+/// `reduce`) are also `Ok(None)`: both engines answer them before reaching this
+/// resolver, so refusing them here would blame the caller's arguments for a
+/// call that works.
+pub fn builtin(
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    builtin_for(StdlibProfile::Full, span, name, args)
+}
+
+/// The single place a builtin name is resolved under `profile`.
+///
+/// The profile is checked before the name is dispatched: a call into a module
+/// the profile does not bind is refused by the module's name, rather than
+/// falling through to `Unknown function` for a name the language does publish.
+pub fn builtin_for(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    builtin_for_with_user_binding(profile, span, name, args, false)
+}
+
+/// [`builtin_for`] where a name the program binds itself may shadow a module
+/// the profile omits.
+///
+/// The profile decides which *standard-library* modules are bound, not which
+/// names a program may declare. An identifier that collides with an omitted
+/// module's member (`csv_parse`, `time_now`) is an ordinary name: when
+/// `user_binds_name` is true the profile refusal is skipped and `Ok(None)` is
+/// returned so the caller resolves the program's own function or binding. A
+/// name with nothing behind it is still refused by module and profile.
+pub fn builtin_for_with_user_binding(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+    user_binds_name: bool,
+) -> crate::error::Result<Option<Value>> {
+    if let Some(module) = builtin_module(name) {
+        if let Some(message) = profile_module_error(profile, module) {
+            if user_binds_name {
+                return Ok(None);
+            }
+            return Err(crate::error::Error::Runtime(message, span));
+        }
+    }
+    // A module member is answered under its bare builtin name, so `text.uppercase`
+    // and `uppercase` are one function rather than two.
+    let name = resolve(name);
+    if let Some(value) = crate::runtime::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::tui::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn module_file_in\|fn module_paths" src/interpreter.rs src/bytecode/vm.rs && sed -n '/fn module_file_in/,/^}/p' src/interpreter.rs && sed -n '/fn module_paths/,/^}/p' src/bytecode/vm.rs
+src/interpreter.rs:791:fn module_file_in(root: &Path, pinned: Option<&str>, name: &str) -> Option<String> {
+src/bytecode/vm.rs:749:fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec<String> {
+fn module_file_in(root: &Path, pinned: Option<&str>, name: &str) -> Option<String> {
+    module_search_paths(pinned.map(str::to_string), name)
+        .into_iter()
+        .map(|path| crate::vfs::rooted(root, &path))
+        .find(|path| crate::vfs::is_file(path))
+}
+fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(pinned) = pinned {
+        paths.push(pinned.to_string());
+    }
+    paths.extend([
+        format!("modules/{name}.rbl"),
+        format!("modules/{name}.redblue"),
+        format!("modules/{name}.rb"),
+        format!("./modules/{name}"),
+        name.to_string(),
+    ]);
+
+    paths
+        .into_iter()
+        .map(|path| crate::vfs::rooted(root, &path))
+        .collect()
+}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '60,200p' src/lib.rs
+MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS,
+    NETWORK_TIMEOUT_SECS,
+};
+pub use value::{
+    expect_repeat_count, Fields, FunctionBody, FunctionValue, Value, ValueKind, ValueKindOption,
+};
+
+/// Runs the program at `path`.
+///
+/// The directory holding the program is where its imports are resolved from: its
+/// `redblue.manifest` is the one that pins them, and a path an `import` returns
+/// is read against it. So `rb run subdir/prog.rb` consults
+/// `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb` — the same pins
+/// `analyze_in(&program, "subdir")` and `BytecodeVm::new_in("subdir")` are
+/// given, so all three agree about one program rather than the first two
+/// consulting the program's own manifest and the rest consulting the working
+/// directory's.
+pub fn run_file(path: &str) -> Result<(), Error> {
+    run_file_with_profile(path, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_file`] binding `profile`'s standard library.
+pub fn run_file_with_profile(path: &str, profile: stdlib::StdlibProfile) -> Result<(), Error> {
+    let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
+
+    run_source_in_with_profile(&source, root_of(path), profile)
+}
+
+/// The directory a program at `path` resolves its dependencies from: the one
+/// holding it.
+///
+/// `Path::parent` answers `""` for a bare `prog.rb`, which is the working
+/// directory written as nothing; `.` is the same answer spelled as a path, and
+/// is what everything downstream compares against.
+fn root_of(path: &str) -> &Path {
+    Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Runs `path` and, when it fails, renders the source line and caret for the
+/// failure next to the message.
+fn run_file_with_diagnostic(path: &str) -> std::result::Result<(), String> {
+    run_file_with_diagnostic_and_profile(path, stdlib::StdlibProfile::Full)
+}
+
+fn run_file_with_diagnostic_and_profile(
+    path: &str,
+    profile: stdlib::StdlibProfile,
+) -> std::result::Result<(), String> {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => return Err(Error::Io(e.to_string()).to_string()),
+    };
+
+    run_source_in_with_profile(&source, root_of(path), profile)
+        .map_err(|e| e.render(&source, Some(path)))
+}
+
+fn report(rendered: &str) -> ! {
+    eprintln!("Error: {}", rendered);
+    process::exit(1);
+}
+
+pub fn run_source(source: &str) -> Result<(), Error> {
+    run_source_in(source, Path::new("."))
+}
+
+/// The whole pipeline on `source`, resolved from `root`.
+///
+/// [`run_source`] is this against the working directory. `root` is the directory
+/// the program lives in, so a program given as text — a REPL line, a snippet in
+/// a test, a host embedding the interpreter — can still be resolved against the
+/// manifest that belongs to it rather than against wherever the process is.
+pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+    run_source_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_source_in`] binding `profile`'s standard library.
+///
+/// The analyzer still knows every name the language publishes, so a call into a
+/// module the profile omits reaches the VM and is refused there by the module's
+/// name. That is the clearer failure: `Unknown variable 'csv'` would blame the
+/// program for a name the language has, and leave the profile selection that
+/// took it away unmentioned.
+pub fn run_source_in_with_profile(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+) -> Result<(), Error> {
+    logging::reset();
+    let tokens = Lexer::tokenize(source)?;
+    let ast = parser::parse(tokens)?;
+    analyzer::analyze_in(&ast, root)?;
+
+    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
+    result.map(|_| ())
+}
+
+/// The whole pipeline on `source` — lexer, parser, analyzer, then the VM — and
+/// the value of its last statement.
+///
+/// [`run_source`] is the same pipeline and reports only whether it succeeded.
+/// This returns what the program evaluated to, so a caller can assert on a run
+/// that went through the analyzer rather than around it: a test that skips the
+/// analyzer cannot fail on what the analyzer refuses.
+pub fn run_source_value(source: &str) -> Result<Value, Error> {
+    run_source_value_in(source, Path::new("."))
+}
+
+/// [`run_source_value`] against `root` — see [`run_source_in`].
+pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+    run_source_value_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_source_value_in`] binding `profile`'s standard library.
+///
+/// The value-returning counterpart of [`run_source_in_with_profile`]: it runs
+/// through the analyzer, so a call into a module the profile omits is refused,
+/// and returns what the program evaluated to rather than only whether it ran.
+pub fn run_source_value_in_with_profile(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+) -> Result<Value, Error> {
+    // A program starts from the documented defaults. The configuration is
+    // thread-local: this reset reaches the inline wasm path, and the interpreter
+    // resets again on the thread it actually runs the program on, so a native
+    // run cannot inherit an earlier program's threshold, destination or
+    // timestamp mode.
+    logging::reset();
+    let tokens = Lexer::tokenize(source)?;
+    let ast = parser::parse(tokens)?;
+    analyzer::analyze_in(&ast, root)?;
+
+    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
+    result
+}
+
+pub fn run_repl() {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "fn module_search_paths" src && sed -n '/fn module_search_paths/,/^}/p' src/*.rs src/**/*.rs 2>/dev/null
+src/interpreter.rs:761:fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
+fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(pinned) = pinned {
+        paths.push(pinned);
+    }
+    paths.extend([
+        format!("modules/{name}.rbl"),
+        format!("modules/{name}.redblue"),
+        format!("modules/{name}.rb"),
+        format!("./modules/{name}"),
+        name.to_string(),
+    ]);
+    paths
+}
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn run_cli\|pub fn run_cli\|args\[1\] == \"run\"" src/lib.rs
+328:pub fn run_cli() {
+621:        n if n >= 3 && args[1] == "run" && args[2] == "--profile" => {
+639:        n if n >= 3 && args[1] == "run" && args[2].starts_with("--profile=") => {
+669:        n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
+672:            let outcome = if args[1] == "run" {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '480,580p' src/lib.rs
+Ok(cwd) => cwd,
+                        Err(error) => {
+                            eprintln!("Error: Cannot read the working directory: {}", error);
+                            process::exit(1);
+                        }
+                    };
+                    match project::create_project(&cwd, path) {
+                        Ok(root) => println!("Created project {} at {}", path, root.display()),
+                        Err(error) => {
+                            eprintln!("Error: {}", error);
+                            process::exit(1);
+                        }
+                    }
+                }
+                "test" => {
+                    if let Err(e) = run_test(Some(path)) {
+                        eprintln!("Error: {}", e);
+                        process::exit(1);
+                    }
+                }
+                "run" => {
+                    if let Err(rendered) = run_file_with_diagnostic(path) {
+                        report(&rendered);
+                    }
+                }
+                "compile" => {
+                    if let Err(message) = compile_command(path, None) {
+                        eprintln!("{}", message);
+                        process::exit(1);
+                    }
+                }
+                "dis" | "disasm" => {
+                    if let Err(message) = dis_or_disasm(cmd, path) {
+                        eprintln!("{}", message);
+                        process::exit(1);
+                    }
+                }
+                "vm" => {
+                    if let Err(message) = vm_command(path) {
+                        eprintln!("Error: {}", message);
+                        process::exit(1);
+                    }
+                }
+                "doc" => match fs::read_to_string(path) {
+                    Ok(source) => match doc::generate(&source) {
+                        Ok(markdown) => print!("{}", markdown),
+                        Err(e) => {
+                            eprintln!("Doc error: {}", e);
+                            process::exit(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Error reading file {}: {}", path, e);
+                        process::exit(1);
+                    }
+                },
+                "format" => match fs::read_to_string(path) {
+                    Ok(source) => match formatter::format(&source) {
+                        Ok(formatted) => print!("{}", formatted),
+                        Err(e) => {
+                            eprintln!("Format error: {}", e);
+                            process::exit(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Error reading file: {}", e);
+                        process::exit(1);
+                    }
+                },
+                "lint" => match fs::read_to_string(path) {
+                    Ok(source) => {
+                        let (errors, warnings) = linter::lint_in(&source, root_of(path));
+                        // The line is printed with every finding: a file with
+                        // five unused variables says nothing about which `set`
+                        // each one names, and a reader cannot act on that. The
+                        // path is not repeated — the reader named the file.
+                        for warning in &warnings {
+                            eprintln!("Warning: line {}: {}", warning.line, warning.message);
+                        }
+                        for error in &errors {
+                            eprintln!("Error: line {}: {}", error.line, error.message);
+                        }
+                        if !errors.is_empty() {
+                            process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Error reading file: {}", e);
+                        process::exit(1);
+                    }
+                },
+                "diagnostics" => match fs::read_to_string(path) {
+                    Ok(source) => {
+                        let found = diagnostics_in(&source, root_of(path));
+                        // Rendered from the findings just computed: re-running
+                        // the frontend to format them would lex, parse and
+                        // analyze the file a second time.
+                        println!("{}", diagnostics_to_json(&found));
+                        // Exit non-zero when anything is an error, the way
+                        // `rb lint` does, so this is usable as a CI check.
+                        if found.iter().any(|d| d.severity == Severity::Error) {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '660,700p' src/lib.rs
+// Redblue program had no way to be told what to do: `rb run` took a path
+        // and nothing else, so a compiler written in Redblue could not be given
+        // a file to compile. A program that asks for no arguments is unaffected
+        // — `sys.argv()` is then an empty list, as it is everywhere else.
+        // `rb vm` takes its arguments the same way, for the same reason: the
+        // next rung of the ladder is `rb vm stage1.rbc in.rb out.rbc`, and a
+        // `rb vm` that dropped the arguments could not reach it. Before this
+        // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
+        // `_ => print_help()` and exited 0 having run nothing at all.
+        n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
+            let path = args[2].clone();
+            runtime::set_program_args(args[3..].to_vec());
+            let outcome = if args[1] == "run" {
+                run_file_with_diagnostic(&path)
+            } else {
+                vm_command(&path)
+            };
+            if let Err(rendered) = outcome {
+                report(&rendered);
+            }
+        }
+        // `rb test --coverage <file>` — one file with coverage collection.
+        4 if args[1] == "test" && args[2] == "--coverage" => {
+            if let Err(e) = run_test_with_coverage(Some(&args[3]), true) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        }
+        4 => {
+            let cmd = &args[1];
+            if cmd == "format" && args[2] == "--check" {
+                let path = &args[3];
+                match fs::read_to_string(path) {
+                    Ok(source) => match formatter::format(&source) {
+                        Ok(formatted) => {
+                            if formatter::needs_reformat(&source, &formatted) {
+                                println!("File would be reformatted");
+                                process::exit(1);
+                            }
+                        }
+                        Err(e) => {
+[0m
+[0m← [0mEdit src/lib.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/lib.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/lib.rs
++++ /home/runner/work/rbops/rbops/redblue/src/lib.rs
+@@ -666,8 +666,26 @@
+ // `rb vm` that dropped the arguments could not reach it. Before this
+ // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
+ // `_ => print_help()` and exited 0 having run nothing at all.
+ n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
++    // `--profile` only means something ahead of the file; the arms
++    // above claim it there. After the file every argument is the
++    // program's, so a `--profile` written there used to be swallowed as
++    // a program argument and the run silently used `full` — precisely
++    // the "bind modules the caller meant to omit" outcome the profile
++    // exists to prevent. Refuse it rather than guess which module set
++    // the caller wanted.
++    if args[1] == "run"
++        && args[3..]
++            .iter()
++            .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
++    {
++        eprintln!(
++            "Error: `--profile` must come before the file: \
++             rb run --profile <core|full> <file> [args...]"
++        );
++        process::exit(1);
++    }
+     let path = args[2].clone();
+     runtime::set_program_args(args[3..].to_vec());
+     let outcome = if args[1] == "run" {
+         run_file_with_diagnostic(&path)
+
+[0m
+[0m← [0mEdit tests/stdlib_profile_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+@@ -138,8 +138,26 @@
+     assert_eq!(value.to_string(), "local:x");
+ }
+ 
+ #[test]
++fn edge_core_profile_lets_an_imported_module_use_a_disabled_module_name() {
++    let root = scratch_module_root(
++        "tree-import-csv",
++        "csv",
++        "to parse(text)\n    give back \"local:\" + text\nend\n",
++    );
++    let value = redblue::run_source_value_in_with_profile(
++        "import csv\ngive back csv.parse(\"x\")\n",
++        &root,
++        StdlibProfile::Core,
++    );
++    let _ = fs::remove_dir_all(&root);
++    let value = value
++        .expect("an imported module the program supplies may use a stdlib module's name under core");
++    assert_eq!(value.to_string(), "local:x");
++}
++
++#[test]
+ fn core_profile_bytecode_vm_binds_core_and_refuses_optional_modules() {
+     let chunk = compile_source("give back sqrt(9)\n").expect("core program should compile");
+     let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+     let value = vm
+
+[0m
+[0m← [0mEdit tests/stdlib_profile_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+@@ -195,8 +195,25 @@
+         .expect("a user function named like an omitted module member must run on the bytecode VM");
+     assert_eq!(value.to_string(), "user:x");
+ }
+ 
++#[test]
++fn edge_core_profile_bytecode_vm_lets_an_imported_module_use_a_disabled_module_name() {
++    let root = scratch_module_root(
++        "vm-import-csv",
++        "csv",
++        "to parse(text)\n    give back \"local:\" + text\nend\n",
++    );
++    let source = "import csv\ngive back csv.parse(\"x\")\n";
++    let chunk = compile_source(source).expect("the import should compile");
++    let mut vm = BytecodeVm::new_in_with_profile(&root, StdlibProfile::Core);
++    let value = vm
++        .run(&chunk)
++        .expect("an imported module on the bytecode VM may use a disabled module's name");
++    let _ = fs::remove_dir_all(&root);
++    assert_eq!(value.to_string(), "local:x");
++}
++
+ /// What a child run of the `rb` binary produced.
+ struct CliRun {
+     success: bool,
+     stdout: String,
+
+[0m
+[0m← [0mEdit tests/stdlib_profile_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+@@ -244,8 +244,23 @@
+     fs::write(&path, source).expect("scratch program should be writable");
+     path
+ }
+ 
++/// A scratch module tree under `target/tmp/`, unique per process and call, with
++/// `modules/<module>.rbl` holding `source`.
++fn scratch_module_root(tag: &str, module: &str, source: &str) -> PathBuf {
++    static COUNTER: AtomicUsize = AtomicUsize::new(0);
++    let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
++    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("target/tmp/stdlib-profile")
++        .join(format!("{tag}-{}-{serial}", std::process::id()));
++    let modules = root.join("modules");
++    fs::create_dir_all(&modules).expect("scratch module directory should be creatable");
++    fs::write(modules.join(format!("{module}.rbl")), source)
++        .expect("scratch module should be writable");
++    root
++}
++
+ #[test]
+ fn edge_cli_profile_flag_without_a_file_is_refused() {
+     let run = run_rb(&["run", "--profile", "core"]);
+     assert!(
+
+[0m
+[0m← [0mEdit tests/stdlib_profile_test.rs
+Index: /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
++++ /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs
+@@ -341,8 +341,38 @@
+     );
+ }
+ 
+ #[test]
++fn edge_cli_profile_flag_after_the_file_is_refused() {
++    for flag in [
++        vec!["--profile", "core"],
++        vec!["--profile=core"],
++        vec!["arg-one", "--profile", "core"],
++    ] {
++        let program = scratch_program("late-profile", "say uppercase(\"hello\")\n");
++        let mut args = vec!["run", program.to_str().unwrap()];
++        args.extend(flag.iter().copied());
++        let run = run_rb(&args);
++        let _ = fs::remove_file(&program);
++        assert!(
++            !run.success,
++            "a `--profile` after the file must be refused: {flag:?} -> {}",
++            run.stderr
++        );
++        assert!(
++            run.stderr.contains("before the file"),
++            "the refusal should say where `--profile` belongs: {}",
++            run.stderr
++        );
++        assert!(
++            !run.stdout.contains("HELLO"),
++            "the file must not run under a latched profile: {}",
++            run.stdout
++        );
++    }
++}
++
++#[test]
+ fn edge_cli_unknown_profile_flag_is_refused() {
+     let program = scratch_program("unknown-profile", "say \"should not run\"\n");
+     let run = run_rb(&["run", "--profile", "turbo", program.to_str().unwrap()]);
+     let _ = fs::remove_file(&program);
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check
+Diff in /home/runner/work/rbops/rbops/redblue/tests/stdlib_profile_test.rs:151:
+         StdlibProfile::Core,
+     );
+     let _ = fs::remove_dir_all(&root);
+-    let value = value
+-        .expect("an imported module the program supplies may use a stdlib module's name under core");
++    let value = value.expect(
++        "an imported module the program supplies may use a stdlib module's name under core",
++    );
+     assert_eq!(value.to_string(), "local:x");
+ }
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo fmt --all -- --check
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test stdlib_profile_test 2>&1 | tail -40
+[1m[92m   Compiling[0m redblue v0.16.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.68s
+[1m[92m     Running[0m tests/stdlib_profile_test.rs (target/debug/build/redblue/ce292317061b612d/out/stdlib_profile_test-ce292317061b612d)
+
+running 19 tests
+test core_profile_bytecode_vm_binds_core_and_refuses_optional_modules ... ok
+test edge_cli_empty_profile_value_is_refused ... ok
+test core_profile_binds_core_modules_and_omits_optional_ones ... ok
+test core_profile_runs_its_core_surface_cleanly ... ok
+test edge_cli_equals_profile_flag_runs_the_file ... ok
+test edge_cli_profile_flag_accepts_arguments_after_the_file ... ok
+test edge_cli_profile_flag_passes_program_arguments ... ok
+test edge_cli_profile_flag_without_a_file_is_refused ... ok
+test edge_cli_unknown_profile_flag_is_refused ... ok
+test edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name ... ok
+test edge_core_profile_bytecode_vm_lets_an_imported_module_use_a_disabled_module_name ... ok
+test edge_core_profile_lets_a_declared_module_use_a_disabled_module_name ... ok
+test edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name ... ok
+test edge_profile_names_parse_case_insensitively ... ok
+test edge_unknown_profile_flag_is_refused_with_the_valid_names ... ok
+test full_profile_is_the_default_and_keeps_every_module ... ok
+test edge_cli_profile_flag_after_the_file_is_refused ... ok
+test edge_core_profile_lets_an_imported_module_use_a_disabled_module_name ... ok
+test edge_core_profile_reports_a_disabled_optional_module_by_name ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -25
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+failures:
+
+---- bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites stdout ----
+
+thread 'bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites' (105632) panicked at src/bytecode/format.rs:779:13:
+NATIVE.md cites src/lib.rs:936 for `compile_command`, but that line is "    );"
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+   3: redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0}
+   4: <redblue::bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites
+
+test result: FAILED. 817 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.50s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '740,800p' src/bytecode/format.rs && grep -n "src/lib.rs:936\|compile_command" NATIVE.md | head
+("src/value.rs", 576, "Shared"),
+            ("src/stdlib.rs", 593, "builtins"),
+            ("docs/BOOTSTRAP.md", 16, "S3"),
+            ("docs/BOOTSTRAP.md", 17, "S4"),
+            ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+            ("src/lib.rs", 505, "compile"),
+            ("src/lib.rs", 511, "dis"),
+            ("src/lib.rs", 517, "vm"),
+            ("src/lib.rs", 936, "compile_command"),
+            ("src/lib.rs", 950, "dis_command"),
+            ("src/lib.rs", 969, "vm_command"),
+            ("docs/BYTECODE.md", 22, "A byte value already written"),
+            ("docs/BYTECODE.md", 56, "reads and writes"),
+            ("Cargo.toml", 38, "[dependencies]"),
+            ("docs/PERFORMANCE_HISTORY.md", 31, "Cranelift"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 139, "Rust"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 142, "LuaJIT"),
+            ("LIBRARIES.md", 15, "readability"),
+            ("LIBRARIES.md", 13, "The rule"),
+            ("LIBRARIES.md", 29, "native backend"),
+        ] {
+            let reference = format!("{path}:{line}");
+            assert!(
+                document.contains(reference.as_str()),
+                "NATIVE.md does not cite {reference}"
+            );
+            let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+                panic!(
+                    "the cited file should be readable at {}: {error}",
+                    source_path.display()
+                )
+            });
+            let cited = source.lines().nth(line - 1).unwrap_or_else(|| {
+                panic!(
+                    "{reference} is past the end of {path} ({} lines)",
+                    source.lines().count()
+                )
+            });
+            assert!(
+                cited.contains(symbol),
+                "NATIVE.md cites {reference} for `{symbol}`, but that line is {cited:?}"
+            );
+        }
+
+        let value_source =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/value.rs"))
+                .expect("src/value.rs should be readable");
+        let enum_start = value_source
+            .find("pub enum ValueKind {")
+            .expect("src/value.rs should define the ValueKind enum");
+        let enum_body = &value_source[enum_start..];
+        let enum_body = &enum_body[..enum_body
+            .find("\n}")
+            .expect("the Value enum should close at column zero")];
+        let variant_count = enum_body
+            .lines()
+            .skip(1)
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+49:| CLI commands | `src/lib.rs:505` (`compile`), `src/lib.rs:511` (`dis`), `src/lib.rs:517` (`vm`), `src/lib.rs:936` (`compile_command`), `src/lib.rs:950` (`dis_command`), `src/lib.rs:969` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn compile_command" src/lib.rs
+954:fn compile_command(source: &str, out: Option<&str>) -> Result<(), String> {
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "^fn compile_command\|^fn dis_command\|^fn vm_command\|^pub fn compile_command\|^pub fn dis_command\|^pub fn vm_command" src/lib.rs
+954:fn compile_command(source: &str, out: Option<&str>) -> Result<(), String> {
+968:fn dis_command(path: &str) -> Result<(), String> {
+987:fn vm_command(path: &str) -> Result<(), String> {
+[0m
+[0m← [0mEdit src/bytecode/format.rs
+Index: /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
++++ /home/runner/work/rbops/rbops/redblue/src/bytecode/format.rs
+@@ -744,11 +744,11 @@
+ ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
+ ("src/lib.rs", 505, "compile"),
+ ("src/lib.rs", 511, "dis"),
+ ("src/lib.rs", 517, "vm"),
+-("src/lib.rs", 936, "compile_command"),
+-("src/lib.rs", 950, "dis_command"),
+-("src/lib.rs", 969, "vm_command"),
++("src/lib.rs", 954, "compile_command"),
++("src/lib.rs", 968, "dis_command"),
++("src/lib.rs", 987, "vm_command"),
+ ("docs/BYTECODE.md", 22, "A byte value already written"),
+ ("docs/BYTECODE.md", 56, "reads and writes"),
+ ("Cargo.toml", 38, "[dependencies]"),
+ ("docs/PERFORMANCE_HISTORY.md", 31, "Cranelift"),
+
+[0m
+[0m← [0mEdit NATIVE.md
+Index: /home/runner/work/rbops/rbops/redblue/NATIVE.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/NATIVE.md
++++ /home/runner/work/rbops/rbops/redblue/NATIVE.md
+@@ -45,9 +45,9 @@
+ | Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3434` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
+ | Value model | `src/value.rs:420` (`Value`), `src/value.rs:22` (`Fields`), `src/value.rs:38` (`Captured`), `src/value.rs:49` (`FunctionBody`), `src/value.rs:86` (`FunctionValue`), `src/value.rs:576` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+ | Standard library | `src/stdlib.rs:593` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
+ | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
+-| CLI commands | `src/lib.rs:505` (`compile`), `src/lib.rs:511` (`dis`), `src/lib.rs:517` (`vm`), `src/lib.rs:936` (`compile_command`), `src/lib.rs:950` (`dis_command`), `src/lib.rs:969` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
++| CLI commands | `src/lib.rs:505` (`compile`), `src/lib.rs:511` (`dis`), `src/lib.rs:517` (`vm`), `src/lib.rs:954` (`compile_command`), `src/lib.rs:968` (`dis_command`), `src/lib.rs:987` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+ 
+ The important consequence: the backend does **not** need a new parser, a new
+ bytecode format, or a new standard library. It needs a lowerer from the existing
+ stack bytecode to a control-flow graph, a runtime ABI, and enough analysis to
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "lib.rs:936\|lib.rs:950\|lib.rs:969" --include=*.md --include=*.rs . | head
+(no output)
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -8
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 818 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.66s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo clippy --all-targets -- -D warnings 2>&1 | tail -20
+[1m[92m   Compiling[0m redblue v0.16.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 10.08s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-160" 2>&1 | tail -60
+[1m== manifest[0m
+  [32mPASS[0m phase phase-160 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-160/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +440 -56 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 1
+  [32mPASS[0m test quota met: 14 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 12
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 818 passing, actual run has 1721 — under-claimed, fix the number
+  [32mPASS[0m reported test count (818) does not exceed actual (1721)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-160           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,200p' phases/phase-160/REPORT.md
+# Phase 160 — Tiered Standard Library Profiles (`core` vs `full`)
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/stdlib.rs | +157 | `StdlibProfile` (`Core`/`Full`), `CORE_MODULES`, `builtins_for`, `builtin_module`, `profile_module_error`, `builtin_for`; `builtins()` remains the `Full` default |
+| src/interpreter.rs | +66 −10 | `profile` on `Vm`, `new_in_with_profile`, `run_isolated_in_with_profile`, profile-aware resolution and dotted-call refusal; `builtin_names` follows the profile |
+| src/bytecode/vm.rs | +67 −7 | `profile` on `BytecodeVm`, `new_in_with_profile`, profile-aware resolution and dotted-call refusal; the cached builtin names are keyed by profile so a `core` session keeps a binding the program defined under a name only `full` treats as a builtin |
+| src/lib.rs | +90 −4 | `run_file_with_profile`, `run_source_in_with_profile`, `run_source_value_in_with_profile`, `rb run --profile <core\|full>` and `--profile=<...>` parsing |
+| tests/stdlib_profile_test.rs | +313 | 16 profile tests: module surface, shadowing, bytecode VM and CLI dispatch, including failure and argument-passing cases |
+| src/bytecode/format.rs | +15 −15 | NATIVE.md line-reference checks moved with the source |
+| NATIVE.md | +13 −13 | cited `src/lib.rs` / `src/interpreter.rs` / `src/stdlib.rs` / `src/bytecode/vm.rs` line numbers moved |
+| SURVEY.md | +2 −2 | re-anchored the `module_has_member` and `regex_builtin` citations after the stdlib shift |
+| README.md | +4 | documents `rb run --profile core` and `--profile=core` |
+
+Default `rb` selects `full`, so every existing module is still bound and every
+existing example keeps working. `core` binds `files`, `text`, `math` and `json`
+plus the flat primitives. Calling an optional module under `core` is refused by
+module name, an unknown `--profile` value is refused instead of silently
+selecting `full`, and a program-defined name that only `full` reserves is not
+filtered out when a `core` session hands its bindings to the other engine.
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| core_profile_binds_core_modules_and_omits_optional_ones | boundary (core/full module surface) |
+| full_profile_is_the_default_and_keeps_every_module | backward compatibility |
+| core_profile_runs_its_core_surface_cleanly | success path for the core surface; asserts each computed value, not merely that it ran |
+| edge_core_profile_reports_a_disabled_optional_module_by_name | asserts a failure is produced; malformed/disabled capability |
+| edge_unknown_profile_flag_is_refused_with_the_valid_names | empty, unknown and malformed profile flags |
+| edge_profile_names_parse_case_insensitively | singleton/boundary spelling of the two valid names |
+| edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name | a `core` program's own function may use a name only `full` binds |
+| edge_core_profile_lets_a_declared_module_use_a_disabled_module_name | a `core` program's declared module may use an optional module's name |
+| core_profile_bytecode_vm_binds_core_and_refuses_optional_modules | bytecode VM core surface plus refusal of an optional module |
+| edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name | the same shadowing on the bytecode VM |
+| edge_cli_profile_flag_without_a_file_is_refused | CLI arity: `--profile` with no file |
+| edge_cli_empty_profile_value_is_refused | CLI empty profile value |
+| edge_cli_equals_profile_flag_runs_the_file | `--profile=core <file>` |
+| edge_cli_profile_flag_accepts_arguments_after_the_file | `--profile core <file> <arg>` reads the file from the right position |
+| edge_cli_profile_flag_passes_program_arguments | arguments after the file reach `sys.argv()` |
+| edge_cli_unknown_profile_flag_is_refused | CLI refuses an unknown profile without running the file |
+
+`src/bytecode/vm.rs` also adds the unit test
+`core_user_bindings_keep_a_name_that_full_treats_as_a_builtin`, which pins the
+profile-keyed builtin cache used when session bindings cross engines.
+
+## Test requirement matrix
+
+- empty — covered by `edge_unknown_profile_flag_is_refused_with_the_valid_names` (`""`) and `edge_cli_empty_profile_value_is_refused`.
+- singleton — covered by `edge_profile_names_parse_case_insensitively` (one valid flag at a time).
+- boundary — covered: `core` vs `full` module membership in the first two tests.
+- out_of_bounds — N/A: no indexing or length arithmetic is introduced.
+- type_mismatch — N/A: profiles select names, they do not coerce values.
+- numeric_boundary — N/A: no numeric behaviour changed.
+- unicode — N/A: profile flags are ASCII identifiers; no text handling changed.
+- nesting_recursion — N/A: no recursion or nested value traversal introduced.
+- duplicate_missing_keys — covered by the missing optional module failure test and the disabled-module name refused by the CLI.
+- malformed_input — covered by the unknown/empty `--profile` tests, including the CLI refusal.
+- name_shadowing — covered by the user-function, declared-module and bytecode-VM shadow tests, plus the session-binding transfer unit test.
+- resource_limit — N/A: profiles add no allocation, loop or recursion path.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --all-targets | dispatcher-run after this report (not rerun here) |
+| cargo test --lib | 818 passed, 0 failed |
+| cargo test --test stdlib_profile_test | 16 passed, 0 failed |
+| cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-160 | PREFLIGHT CLEAN (diff-based) |
+
+The full `cargo test --all-targets` gate is left to the dispatcher, which runs it
+immediately after this report. The targeted runs above are the ones performed
+during iteration: `cargo test --lib` and the touched profile/scanner suites. The
+preflight run is diff-based against the phase baseline, so it does not need the
+full suite rerun here.
+
+## Invariants touched
+
+- None. `Value`, error variants, `.rb` extension, grammar, `say`, `end`, and
+  assignment are unchanged. `stdlib::builtins()` still returns the full table.
+
+## Known gaps / follow-ups
+
+- `rb test` and the REPL always use the `full` profile; only `rb run` accepts
+  `--profile`. Selecting a profile for those entry points is a separate concern.
+- Profiling is a runtime registration/selection feature; it does not yet prune
+  compiled artifacts or the binary.
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "under-claimed\|report claims\|actual run has\|reported test count" rbops/verify.sh
+191:    bad "report claims cargo test passed but records no passing count"
+553:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+555:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+556:      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+558:      ok "reported test count ($CLAIM) matches actual ($REAL)"
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops && sed -n '520,560p' rbops/verify.sh
+TEST_POLICY_MODE="$("$JQ" -r --arg p "$PHASE" '.phases[] | select(.id==$p) | .test_policy // "required"' "$PHASES" 2>/dev/null)" || TEST_POLICY_MODE="required"
+[ -n "$TEST_POLICY_MODE" ] || TEST_POLICY_MODE="required"
+if [ "$TEST_POLICY_MODE" = "not_applicable" ]; then
+  warn "test quota and edge_* rule NOT APPLICABLE to this phase (test_policy: not_applicable) — the reviewer still judges documentation and substance"
+else
+  if [ "$NEW_TESTS" -ge "$MIN_RS" ] || [ "$NEW_RB" -ge "$MIN_RB" ]; then
+    ok "test quota met: ${NEW_TESTS} rust / ${NEW_RB} redblue (need ${MIN_RS} or ${MIN_RB})"
+  else
+    bad "test quota not met: ${NEW_TESTS} rust (need ${MIN_RS}) and ${NEW_RB} redblue (need ${MIN_RB}) — see AGENTS.md 3.3"
+  fi
+  [ "$EDGE" -ge 1 ] && ok "edge case test present: $EDGE" \
+    || bad "no test named edge_* — mandatory (Rust: fn edge_foo(); Redblue: test \"edge_foo\")"
+fi
+
+# Same precision rule as the construct scan above: the token must begin the
+# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+
+# --- 6. self-consistency: does the report match reality? --------------------
+step "report honesty"
+if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+  if [ -n "${CLAIM:-}" ]; then
+    # Asymmetric by design. The threat model is FABRICATION: claiming green
+    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+    # that ships bad code — the gate itself measured the real number, so warn
+    # and move on. This distinction once blocked a phase with 59 green tests
+    # over a "0 passing" typo.
+    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+    else
+      ok "reported test count ($CLAIM) matches actual ($REAL)"
+    fi
+  fi
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && echo "---" && git diff --numstat -- src/lib.rs tests/stdlib_profile_test.rs src/bytecode/format.rs NATIVE.md
+NATIVE.md                    |  14 +--
+ README.md                    |   4 +
+ SURVEY.md                    |   4 +-
+ phases/phase-160/REPORT.md   |  59 +++++----
+ src/bytecode/format.rs       |  18 +--
+ src/bytecode/vm.rs           |  50 ++++++--
+ src/interpreter.rs           |  15 +--
+ src/lib.rs                   |  29 ++++-
+ src/stdlib.rs                |  22 ++++
+ tests/stdlib_profile_test.rs | 281 ++++++++++++++++++++++++++++++++++++++++++-
+ 10 files changed, 440 insertions(+), 56 deletions(-)
+---
+7	7	NATIVE.md
+9	9	src/bytecode/format.rs
+27	2	src/lib.rs
+280	1	tests/stdlib_profile_test.rs
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --numstat origin/main -- src/lib.rs src/interpreter.rs src/bytecode/vm.rs src/stdlib.rs tests/stdlib_profile_test.rs src/bytecode/format.rs NATIVE.md SURVEY.md README.md && echo "---HEADBASE---" && git log --oneline origin/main..HEAD
+13	13	NATIVE.md
+4	0	README.md
+2	2	SURVEY.md
+15	15	src/bytecode/format.rs
+67	7	src/bytecode/vm.rs
+66	10	src/interpreter.rs
+108	4	src/lib.rs
+157	0	src/stdlib.rs
+394	0	tests/stdlib_profile_test.rs
+---HEADBASE---
+f000efe resume phase-160: adopt preserved work
+[0m
+[0m← [0mEdit phases/phase-160/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+@@ -6,10 +6,10 @@
+ |---|---|---|
+ | src/stdlib.rs | +157 | `StdlibProfile` (`Core`/`Full`), `CORE_MODULES`, `builtins_for`, `builtin_module`, `profile_module_error`, `builtin_for`; `builtins()` remains the `Full` default |
+ | src/interpreter.rs | +66 −10 | `profile` on `Vm`, `new_in_with_profile`, `run_isolated_in_with_profile`, profile-aware resolution and dotted-call refusal; `builtin_names` follows the profile |
+ | src/bytecode/vm.rs | +67 −7 | `profile` on `BytecodeVm`, `new_in_with_profile`, profile-aware resolution and dotted-call refusal; the cached builtin names are keyed by profile so a `core` session keeps a binding the program defined under a name only `full` treats as a builtin |
+-| src/lib.rs | +90 −4 | `run_file_with_profile`, `run_source_in_with_profile`, `run_source_value_in_with_profile`, `rb run --profile <core\|full>` and `--profile=<...>` parsing |
+-| tests/stdlib_profile_test.rs | +313 | 16 profile tests: module surface, shadowing, bytecode VM and CLI dispatch, including failure and argument-passing cases |
++| src/lib.rs | +108 −4 | `run_file_with_profile`, `run_source_in_with_profile`, `run_source_value_in_with_profile`, `rb run --profile <core\|full>` and `--profile=<...>` parsing; a `--profile` written after the file is refused rather than swallowed as a program argument |
++| tests/stdlib_profile_test.rs | +394 | 19 profile tests: module surface, shadowing (declared and imported modules on both engines), bytecode VM and CLI dispatch, including failure, argument-passing and misplaced-flag cases |
+ | src/bytecode/format.rs | +15 −15 | NATIVE.md line-reference checks moved with the source |
+ | NATIVE.md | +13 −13 | cited `src/lib.rs` / `src/interpreter.rs` / `src/stdlib.rs` / `src/bytecode/vm.rs` line numbers moved |
+ | SURVEY.md | +2 −2 | re-anchored the `module_has_member` and `regex_builtin` citations after the stdlib shift |
+ | README.md | +4 | documents `rb run --profile core` and `--profile=core` |
+
+[0m
+[0m← [0mEdit phases/phase-160/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+@@ -32,15 +32,18 @@
+ | edge_unknown_profile_flag_is_refused_with_the_valid_names | empty, unknown and malformed profile flags |
+ | edge_profile_names_parse_case_insensitively | singleton/boundary spelling of the two valid names |
+ | edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name | a `core` program's own function may use a name only `full` binds |
+ | edge_core_profile_lets_a_declared_module_use_a_disabled_module_name | a `core` program's declared module may use an optional module's name |
++| edge_core_profile_lets_an_imported_module_use_a_disabled_module_name | a `core` program's imported module file may use an optional module's name |
+ | core_profile_bytecode_vm_binds_core_and_refuses_optional_modules | bytecode VM core surface plus refusal of an optional module |
+ | edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name | the same shadowing on the bytecode VM |
++| edge_core_profile_bytecode_vm_lets_an_imported_module_use_a_disabled_module_name | the same imported-module shadowing on the bytecode VM |
+ | edge_cli_profile_flag_without_a_file_is_refused | CLI arity: `--profile` with no file |
+ | edge_cli_empty_profile_value_is_refused | CLI empty profile value |
+ | edge_cli_equals_profile_flag_runs_the_file | `--profile=core <file>` |
+ | edge_cli_profile_flag_accepts_arguments_after_the_file | `--profile core <file> <arg>` reads the file from the right position |
+ | edge_cli_profile_flag_passes_program_arguments | arguments after the file reach `sys.argv()` |
++| edge_cli_profile_flag_after_the_file_is_refused | a `--profile` after the file is refused, not silently dropped to `full` |
+ | edge_cli_unknown_profile_flag_is_refused | CLI refuses an unknown profile without running the file |
+ 
+ `src/bytecode/vm.rs` also adds the unit test
+ `core_user_bindings_keep_a_name_that_full_treats_as_a_builtin`, which pins the
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "16 passed\|19 passed\|name_shadowing\|duplicate_missing_keys\|16 profile" phases/phase-160/REPORT.md
+62:- duplicate_missing_keys — covered by the missing optional module failure test and the disabled-module name refused by the CLI.
+64:- name_shadowing — covered by the user-function, declared-module and bytecode-VM shadow tests, plus the session-binding transfer unit test.
+75:| cargo test --test stdlib_profile_test | 16 passed, 0 failed |
+[0m
+[0m← [0mEdit phases/phase-160/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+@@ -60,9 +60,9 @@
+ - unicode — N/A: profile flags are ASCII identifiers; no text handling changed.
+ - nesting_recursion — N/A: no recursion or nested value traversal introduced.
+ - duplicate_missing_keys — covered by the missing optional module failure test and the disabled-module name refused by the CLI.
+ - malformed_input — covered by the unknown/empty `--profile` tests, including the CLI refusal.
+-- name_shadowing — covered by the user-function, declared-module and bytecode-VM shadow tests, plus the session-binding transfer unit test.
++- name_shadowing — covered by the user-function, declared-module, imported-module and bytecode-VM shadow tests, plus the session-binding transfer unit test.
+ - resource_limit — N/A: profiles add no allocation, loop or recursion path.
+ 
+ ## Gates
+ 
+
+[0m
+[0m← [0mEdit phases/phase-160/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+@@ -71,9 +71,9 @@
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --all-targets | dispatcher-run after this report (not rerun here) |
+ | cargo test --lib | 818 passed, 0 failed |
+-| cargo test --test stdlib_profile_test | 16 passed, 0 failed |
++| cargo test --test stdlib_profile_test | 19 passed, 0 failed |
+ | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-160 | PREFLIGHT CLEAN (diff-based) |
+ 
+ The full `cargo test --all-targets` gate is left to the dispatcher, which runs it
+
+[0m
+[0m← [0mEdit phases/phase-160/REPORT.md
+Index: /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+===================================================================
+--- /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
++++ /home/runner/work/rbops/rbops/redblue/phases/phase-160/REPORT.md
+@@ -90,6 +90,10 @@
+ ## Known gaps / follow-ups
+ 
+ - `rb test` and the REPL always use the `full` profile; only `rb run` accepts
+   `--profile`. Selecting a profile for those entry points is a separate concern.
++- `--profile` is only recognised ahead of the file (`rb run --profile core <file>`);
++  a flag written after the file is refused rather than treated as a program
++  argument, because silently running under `full` would bind modules the caller
++  meant to omit.
+ - Profiling is a runtime registration/selection feature; it does not yet prune
+   compiled artifacts or the binary.
+
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo test --test stdlib_profile_test 2>&1 | tail -5
+test edge_core_profile_lets_an_imported_module_use_a_disabled_module_name ... ok
+test full_profile_is_the_default_and_keeps_every_module ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-160" 2>&1 | tail -35
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-160/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +447 -56 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 1
+  [32mPASS[0m test quota met: 14 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 12
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 818 passing, actual run has 1721 — under-claimed, fix the number
+  [32mPASS[0m reported test count (818) does not exceed actual (1721)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-160           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff -- src/lib.rs tests/stdlib_profile_test.rs | sed -n '1,220p'
+diff --git a/src/lib.rs b/src/lib.rs
+index a042be3..1f4d39b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -618,7 +618,7 @@ pub fn run_cli() {
+         // which would otherwise read `--profile` as the file to run. An unknown
+         // profile is refused here rather than falling through to the default,
+         // because a typo must not silently bind modules the caller meant to omit.
+-        n if n >= 4 && args[1] == "run" && args[2] == "--profile" => {
++        n if n >= 3 && args[1] == "run" && args[2] == "--profile" => {
+             if n < 5 {
+                 eprintln!("Error: `rb run --profile` needs a profile and a file");
+                 process::exit(1);
+@@ -636,7 +636,11 @@ pub fn run_cli() {
+                 }
+             }
+         }
+-        n if n >= 4 && args[1] == "run" && args[2].starts_with("--profile=") => {
++        n if n >= 3 && args[1] == "run" && args[2].starts_with("--profile=") => {
++            if n < 4 {
++                eprintln!("Error: `rb run --profile` needs a profile and a file");
++                process::exit(1);
++            }
+             let flag = &args[2]["--profile=".len()..];
+             match stdlib::StdlibProfile::parse(flag) {
+                 Ok(profile) => {
+@@ -663,6 +667,24 @@ pub fn run_cli() {
+         // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
+         // `_ => print_help()` and exited 0 having run nothing at all.
+         n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
++            // `--profile` only means something ahead of the file; the arms
++            // above claim it there. After the file every argument is the
++            // program's, so a `--profile` written there used to be swallowed as
++            // a program argument and the run silently used `full` — precisely
++            // the "bind modules the caller meant to omit" outcome the profile
++            // exists to prevent. Refuse it rather than guess which module set
++            // the caller wanted.
++            if args[1] == "run"
++                && args[3..]
++                    .iter()
++                    .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
++            {
++                eprintln!(
++                    "Error: `--profile` must come before the file: \
++                     rb run --profile <core|full> <file> [args...]"
++                );
++                process::exit(1);
++            }
+             let path = args[2].clone();
+             runtime::set_program_args(args[3..].to_vec());
+             let outcome = if args[1] == "run" {
+@@ -1031,6 +1053,9 @@ fn print_help() {
+     println!("  rb              Start interactive REPL");
+     println!("  rb <file>      Run a Redblue file");
+     println!("  rb run <file>  Run a Redblue file");
++    println!(
++        "  rb run --profile <core|full> <file> [args...]  Run with a standard library profile"
++    );
+     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
+     println!("  rb test        Run the current project's tests");
+     println!("  rb test <file> Run specific test file");
+diff --git a/tests/stdlib_profile_test.rs b/tests/stdlib_profile_test.rs
+index fe8a02a..a754a1c 100644
+--- a/tests/stdlib_profile_test.rs
++++ b/tests/stdlib_profile_test.rs
+@@ -6,8 +6,13 @@
+ //! generic missing-function error, and an unknown profile flag must be refused
+ //! rather than silently selecting the default.
+ 
+-use std::path::Path;
++use std::fs;
++use std::path::{Path, PathBuf};
++use std::process::Command;
++use std::sync::atomic::{AtomicUsize, Ordering};
+ 
++use redblue::bytecode::compile_source;
++use redblue::bytecode::vm::BytecodeVm;
+ use redblue::stdlib::{self, StdlibProfile};
+ use redblue::Error;
+ 
+@@ -113,3 +118,277 @@ fn edge_profile_names_parse_case_insensitively() {
+     assert_eq!(StdlibProfile::parse("core").unwrap(), StdlibProfile::Core);
+     assert_eq!(StdlibProfile::parse("FULL").unwrap(), StdlibProfile::Full);
+ }
++
++#[test]
++fn edge_core_profile_lets_a_user_function_shadow_a_disabled_module_name() {
++    let source =
++        "to csv_parse(text)\n    give back \"user:\" + text\nend\ngive back csv_parse(\"x\")\n";
++    let value =
++        redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
++            .expect("a user function named like an omitted module member must run");
++    assert_eq!(value.to_string(), "user:x");
++}
++
++#[test]
++fn edge_core_profile_lets_a_declared_module_use_a_disabled_module_name() {
++    let source = "module csv\n    to parse(text)\n        give back \"local:\" + text\n    end\n    export all\nend\ngive back csv.parse(\"x\")\n";
++    let value =
++        redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
++            .expect("a module the program declares may use a stdlib module's name under core");
++    assert_eq!(value.to_string(), "local:x");
++}
++
++#[test]
++fn edge_core_profile_lets_an_imported_module_use_a_disabled_module_name() {
++    let root = scratch_module_root(
++        "tree-import-csv",
++        "csv",
++        "to parse(text)\n    give back \"local:\" + text\nend\n",
++    );
++    let value = redblue::run_source_value_in_with_profile(
++        "import csv\ngive back csv.parse(\"x\")\n",
++        &root,
++        StdlibProfile::Core,
++    );
++    let _ = fs::remove_dir_all(&root);
++    let value = value.expect(
++        "an imported module the program supplies may use a stdlib module's name under core",
++    );
++    assert_eq!(value.to_string(), "local:x");
++}
++
++#[test]
++fn core_profile_bytecode_vm_binds_core_and_refuses_optional_modules() {
++    let chunk = compile_source("give back sqrt(9)\n").expect("core program should compile");
++    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
++    let value = vm
++        .run(&chunk)
++        .expect("core program should run on the bytecode VM");
++    assert_eq!(value.to_string(), "3");
++
++    let chunk = compile_source("say regex.is_match(\"abc\", \"a\")\n")
++        .expect("the disabled-module call should compile");
++    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
++    match vm.run(&chunk) {
++        Err(Error::Runtime(message, _)) => {
++            let message = message.to_lowercase();
++            assert!(
++                message.contains("regex"),
++                "message should name regex: {message}"
++            );
++            assert!(
++                message.contains("core"),
++                "message should name core: {message}"
++            );
++        }
++        other => panic!("expected a runtime profile error, got {other:?}"),
++    }
++}
++
++#[test]
++fn edge_core_profile_bytecode_vm_lets_a_user_function_shadow_a_disabled_module_name() {
++    let source =
++        "to csv_parse(text)\n    give back \"user:\" + text\nend\ngive back csv_parse(\"x\")\n";
++    let chunk = compile_source(source).expect("the user function should compile");
++    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
++    let value = vm
++        .run(&chunk)
++        .expect("a user function named like an omitted module member must run on the bytecode VM");
++    assert_eq!(value.to_string(), "user:x");
++}
++
++#[test]
++fn edge_core_profile_bytecode_vm_lets_an_imported_module_use_a_disabled_module_name() {
++    let root = scratch_module_root(
++        "vm-import-csv",
++        "csv",
++        "to parse(text)\n    give back \"local:\" + text\nend\n",
++    );
++    let source = "import csv\ngive back csv.parse(\"x\")\n";
++    let chunk = compile_source(source).expect("the import should compile");
++    let mut vm = BytecodeVm::new_in_with_profile(&root, StdlibProfile::Core);
++    let value = vm
++        .run(&chunk)
++        .expect("an imported module on the bytecode VM may use a disabled module's name");
++    let _ = fs::remove_dir_all(&root);
++    assert_eq!(value.to_string(), "local:x");
++}
++
++/// What a child run of the `rb` binary produced.
++struct CliRun {
++    success: bool,
++    stdout: String,
++    stderr: String,
++}
++
++/// Runs the real binary with `args` (without the program name), so the
++/// `rb run --profile` dispatch in `run_cli` is exercised end to end.
++fn run_rb(args: &[&str]) -> CliRun {
++    let out = Command::new(env!("CARGO_BIN_EXE_rb"))
++        .args(args)
++        .output()
++        .expect("the rb binary should run");
++    CliRun {
++        success: out.status.success(),
++        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
++        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
++    }
++}
++
++/// A scratch program under `target/tmp/`, unique per process and call.
++fn scratch_program(tag: &str, source: &str) -> PathBuf {
++    static COUNTER: AtomicUsize = AtomicUsize::new(0);
++    let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
++    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/stdlib-profile");
++    fs::create_dir_all(&dir).expect("scratch directory should be creatable");
++    let path = dir.join(format!("{tag}-{}-{serial}.rb", std::process::id()));
++    fs::write(&path, source).expect("scratch program should be writable");
++    path
++}
++
++/// A scratch module tree under `target/tmp/`, unique per process and call, with
++/// `modules/<module>.rbl` holding `source`.
++fn scratch_module_root(tag: &str, module: &str, source: &str) -> PathBuf {
++    static COUNTER: AtomicUsize = AtomicUsize::new(0);
++    let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
++    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("target/tmp/stdlib-profile")
++        .join(format!("{tag}-{}-{serial}", std::process::id()));
+[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status --short
+M NATIVE.md
+ M README.md
+ M SURVEY.md
+ M phases/phase-160/REPORT.md
+ M src/bytecode/format.rs
+ M src/bytecode/vm.rs
+ M src/interpreter.rs
+ M src/lib.rs
+ M src/stdlib.rs
+ M tests/stdlib_profile_test.rs
+[0m
+Fixed both findings.
+
+**1. Imported modules under `core`** — The exemption path already covers imported modules (`declares_module` consults the loaded-module map), but it was untested. Added regression tests on both engines that load a local `modules/csv.rbl` and call `csv.parse(...)` under `core`:
+- `edge_core_profile_lets_an_imported_module_use_a_disabled_module_name`
+- `edge_core_profile_bytecode_vm_lets_an_imported_module_use_a_disabled_module_name`
+
+Both pass, confirming no isolation bug when the program supplies its own module.
+
+**2. `--profile` after the file** — `src/lib.rs:669` now rejects a `--profile`/`--profile=…` occurring after the positional file instead of silently running under `full`, with a message saying it must precede the file. Added `edge_cli_profile_flag_after_the_file_is_refused` covering bare, `=`, and mid-argv placements.
+
+Also updated `NATIVE.md` / `src/bytecode/format.rs` line citations shifted by the `lib.rs` change, and refreshed `REPORT.md`.
+
+Verification:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 818 passed
+- `cargo test --test stdlib_profile_test` — 19 passed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-160"` — PREFLIGHT CLEAN (only the pre-existing under-claimed-count warning)
