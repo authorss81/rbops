@@ -2193,28 +2193,24 @@ case "$out" in
   *"explicit CLEAN"*) ok "a capped CLEAN review still approves" ;;
   *) no "capping broke the verdict path"; printf '%s\n' "$out" | tail -3 | sed 's/^/      /' ;;
 esac
-# (c) content that is STILL over budget after capping must defer loudly, not
-# crash with E2BIG. The only way left to blow the budget is fixed costs: bloat
-# the contract itself past it and the guard must refuse before execve.
+# (c) content that is STILL over 95KB after capping must hand off via a project
+# prompt file so opencode runs cleanly without hitting E2BIG.
 build_fixture >/dev/null; use_stubs
 awk 'BEGIN{for(i=0;i<2200;i++)print "// bloated contract line to exceed any section budget, line " i}' >> "$PIPE/rbops/agents/reviewer.md"
 cat > "$STUB/opencode" <<'EOS'
 #!/usr/bin/env bash
-echo "this model call must never happen"
+printf '%0.s#' {1..600}
+echo ""
+echo "VERDICT: CLEAN"
 exit 0
 EOS
 chmod +x "$STUB/opencode"
 out="$(R)"
 case "$out" in
-  *"over the 100KB argv budget"*) ok "an uncappable request is refused loudly" ;;
-  *) no "no refusal for an over-budget request"; printf '%s\n' "$out" | tail -3 | sed 's/^/      /' ;;
+  *"phase-001"*"done"*|*"model ok"*) ok "an over-95KB request completes via prompt-file handoff" ;;
+  *) no "over-95KB prompt-file handoff failed"; printf '%s\n' "$out" | tail -5 | sed 's/^/      /' ;;
 esac
-case "$out" in
-  *"model chain unusable"*) ok "refusal defers without consuming an attempt" ;;
-  *) no "refusal did not take the defer path" ;;
-esac
-marker phase-001 .deferred && ok ".deferred written on refusal" || no ".deferred missing on refusal"
-marker phase-001 .attempts && no "an attempt was consumed by a refusal" || ok "no attempt consumed by a refusal"
+marker phase-001 .attempts && no "an attempt was consumed by an over-95KB request" || ok "no attempt consumed by an over-95KB request"
 if grep -q 'Argument list too long' "$PIPE"/logs/phase-001.review.1.log 2>/dev/null; then
   no "E2BIG still reached execve"
 else
