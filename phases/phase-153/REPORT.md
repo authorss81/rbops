@@ -24,23 +24,26 @@ failed before the change and passes after it.
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/value.rs | +1257 / -20 | `Value` keeps its one-word `Arc` handle, now over a `CycleCell<ValueKind>` with the collector's controlled interior write. `collect_cycles()` performs trial deletion over per-thread registries of weak nodes for lists, records, objects and closures, merged into one snapshot at collection: it deduplicates shared containers, subtracts internal edges, marks nodes reached from an outside reference, clears the outgoing edges of the rest, and lets reference counting free them. Concurrent collectors are serialised by a second mutex so two threads never walk the same re-registered node at once. The registry keeps its first 1,024 entries inline so ordinary value construction does not allocate merely to register a candidate, and it compacts the spill when it reaches the live-set threshold so the registry remembers live nodes rather than every node ever created. `from_kind` registers cycle-capable values without forcing the full thread registry to exist: the first value is staged in an allocation-free single slot, and a second value or a cycle-closing write promotes it. Scalar construction therefore stays off the collector's path, and the allocation-sensitive Phase 149/152 tests keep their pre-phase counts without a warm-up. Each thread's registry is held strongly in the process-global list, so a value moved to another thread stays registered after its creating thread exits; the slot is marked detached at thread teardown and released by the next collection once the last node it remembered is freed. |
-| src/interpreter.rs | +104 / -13 | `run_statements` wraps the whole uncollected run in `collect_then`, so collection runs on both `Ok` and `Err` with the returned value held as a root. |
-| src/bytecode/vm.rs | +143 / -23 | `BytecodeVm::run` wraps `result.map(|()| self.outcome.clone())` in `collect_then`, the same rule for the bytecode engine, with a unit test that observes a real run reclaiming a cycle. |
+| src/value.rs | +1462 / -20 | `Value` keeps its one-word `Arc` handle, now over a `CycleCell<ValueKind>` with the collector's controlled interior write. `collect_cycles()` performs trial deletion over per-thread registries of weak nodes for lists, records, objects and closures, merged into one snapshot at collection: it deduplicates shared containers, subtracts internal edges, marks nodes reached from an outside reference, clears the outgoing edges of the rest, and lets reference counting free them. Concurrent collectors are serialised by a second mutex so two threads never walk the same re-registered node at once. The registry keeps its first 1,024 entries inline so ordinary value construction does not allocate merely to register a candidate, and it compacts the spill when it reaches the live-set threshold so the registry remembers live nodes rather than every node ever created. `from_kind` registers cycle-capable values without forcing the full thread registry to exist: the first value is staged in an allocation-free single slot, and a second value or a cycle-closing write promotes it. Scalar construction therefore stays off the collector's path, and the allocation-sensitive Phase 149/152 tests keep their pre-phase counts without a warm-up. Each thread's registry is held strongly in the process-global list, so a value moved to another thread stays registered after its creating thread exits; the slot is marked detached at thread teardown and released by the next collection once the last node it remembered is freed. |
+| src/interpreter.rs | +176 / -13 | `run_statements` wraps the whole uncollected run in `collect_then`, so collection runs on both `Ok` and `Err` with the returned value held as a root. |
+| src/bytecode/vm.rs | +196 / -23 | `BytecodeVm::run` wraps `result.map(|()| self.outcome.clone())` in `collect_then`, the same rule for the bytecode engine, with a unit test that observes a real run reclaiming a cycle. |
 | src/lib.rs | +2 / -0 | Re-exports `collect_cycles` for hosts that drop their last handle outside a VM run. The existing value export block is unchanged. |
 | src/runtime.rs | +8 / -0 | Adds `LruCache::entries()` as a `pub(crate)` accessor so the collector can walk the memo cache's keys and answers as strong edges. |
 | tests/phase_153_cycle_collector_test.rs | +1061 / -0 | Thirty-one tests: self-cycle, direct self-field cycle, two-record cycle, three-record ring, a record held only by a list it owns, object self- and mutual-cycles, a cycle closed through a memoised `lru_cache` answer, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), a garbage node sharing a field map with a live node, a garbage node whose in-edge comes from an earlier-cleared garbage node (both reclamation and a failure assertion that it cannot be upgraded), empty graph, three failure assertions (collected self-cycle, collected two-record cycle, and twice-collected storage cannot be upgraded), an interpreter-run integration test, a cycle rooted only in an unshared list, two shared-container tests (one field map, one heap list), and three cross-thread tests (a cycle built on a child thread and moved to the parent, a cycle orphaned on a child thread, and the matching failure assertion). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and six in `src/value.rs` check that the registry does not grow without bound after 5,000 dead records, that scalar construction stays off the registry path while the first cycle-capable value is staged and a second promotes it, that an acyclic live graph skips the end-of-run pass, that releasing a shared value marks a candidate, that a cycle released on another thread is collected by this thread's end-of-run pass, and that a collected cache cycle cannot be revived. Two more cover an unshared-record root and its failure assertion. |
 | tests/phase_152_small_value_test.rs | +49 / -21 | The inline-list allocation test keeps its original cold measurement on a fresh thread and asserts one allocation with no pre-warm; the first cycle-capable value is staged without allocating the full registry, so the hot path stays at the pre-phase count. |
 | tests/memory_model_test.rs | +12 / -11 | Comments and one test name only: the hand-built `Rc` cycle now names `collect_cycles` as the runtime remedy, and the weak-handle test no longer claims Redblue has no `Weak` (the collector registers with `Weak<CycleCell<ValueKind>>`). No assertion was weakened. |
-| MEMORY.md | +49 / -31 | Replaces the "a cycle leaks" limitation with the trial-deletion design, its roots rule and the deterministic/no-background distinction; refreshes the `Shared` and `FunctionValue::body` citation lines. |
-| src/bytecode/format.rs | +10 / -10 | Resume fix: the pinned `builtin` citation moves from `src/runtime.rs:3434` to the current line `:3442` after earlier line shifts; the native-study test now checks the live line. |
-| NATIVE.md | +11 / -11 | Same `src/runtime.rs` citation update in both places that name `builtin`. |
+| MEMORY.md | +67 / -31 | Replaces the "a cycle leaks" limitation with the trial-deletion design, its roots rule and the deterministic/no-background distinction; refreshes the `Shared` and `FunctionValue::body` citation lines. |
+| src/bytecode/format.rs | +13 / -13 | Resume fix: the pinned `builtin` citation moves from `src/runtime.rs:3434` to the current line `:3442` after earlier line shifts; the native-study test now checks the live line. |
+| NATIVE.md | +16 / -16 | Same `src/runtime.rs` citation update in both places that name `builtin`. |
 
 The source-line citations in `NATIVE.md` were preserved because every added line
 sits after the cited line, not because the edits are line-count-neutral. They
-are not: `src/lib.rs` is `+2 / -0`, `src/interpreter.rs` is `+104 / -13`,
-`src/bytecode/vm.rs` is `+143 / -23`, and `src/value.rs` is `+936 / -20`. No cited
-location moved, so the pinned citation test passes.
+are not: `src/lib.rs` is `+2 / -0`, `src/interpreter.rs` is `+176 / -13`,
+`src/bytecode/vm.rs` is `+196 / -23`, and `src/value.rs` is `+1462 / -20`. The
+merged tree moved `BytecodeVm`, `run`, `charge_step`, `call_function`, the
+interpreter `run` and the captured-locals line, so `NATIVE.md` and the pinned
+citation test were updated together to the live lines (845, 1313, 1546, 4333,
+1891 and 2003); the pinned citation test passes.
 
 ## Review fixes (round 1)
 - The cycle registry now compacts and deduplicates its spill when it reaches a live-set threshold, so it is bounded by the live graph rather than total allocations and end-of-run collection is not linear in every value ever created. A unit test creates 5,000 dead records and checks the registry stays within two inline batches.
@@ -383,18 +386,15 @@ location moved, so the pinned citation test passes.
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3893 passed, 0 failed, 0 ignored |
-| cargo test (includes the two doc tests) | 3895 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 831 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
-| cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
-| cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
-| cargo test --test {collections,object_model,closure_capture,record_keys_values,phase_088_value_contract,bytecode}_test | 49 + 39 + 35 + 6 + 6 + 51 passed, 0 failed |
-| cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+192/−21`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
-| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=062684e ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the base `.base` records, diff `+3567/−148`, 46 Rust tests, 39 `edge_*`, 8 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
+| cargo test --test memory_model_test | 6 passed, 0 failed |
+| cargo test --test phase_152_small_value_test | 11 passed, 0 failed |
+| cargo test --lib native_study | 6 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — diff `+3567/−148`, 46 Rust tests, 39 `edge_*`, 8 failure-asserting; manifest, report, diff-hygiene, test-policy and report-honesty checks pass |
+| cargo test --all-targets | run by the dispatcher's `verify.sh` after this phase; not re-run locally per the phase instructions |
 
 ## Invariants touched
 - `Value` stays one machine word; `ValueKind`, `SmallString` and `SmallList`
