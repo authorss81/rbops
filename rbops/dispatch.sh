@@ -446,11 +446,6 @@ run_agent() {
   # ctx fails loudly, not obscurely.
   msg=""
   if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
-    local bytes; bytes="$(wc -c < "$prompt_file")"
-    if [ "$bytes" -gt 100000 ]; then
-      log "prompt file is ${bytes} bytes — over the 100KB argv budget, deferring"
-      return 75
-    fi
     msg="$(cat "$prompt_file")"
   fi
   # A model killed before it could have started fixing did no work at all.
@@ -495,6 +490,13 @@ run_agent() {
       call_msg="$msg"
       [ -n "$nowork_note" ] && call_msg="$nowork_note
 $msg"
+      local pfile="" msg_bytes
+      msg_bytes="$(printf '%s' "$call_msg" | wc -c)"
+      if [ "$msg_bytes" -gt 95000 ]; then
+        pfile="$PROJECT_DIR/.rbops_prompt.$$.txt"
+        printf '%s' "$call_msg" > "$pfile"
+        call_msg="Read and execute the full task instructions stored in ${pfile}."
+      fi
       timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1 &
       ag_pid=$!
     else
@@ -541,6 +543,7 @@ $msg"
     done
     wait "$ag_pid" 2>/dev/null
     code=$?
+    [ -z "${pfile:-}" ] || rm -f "$pfile"
     [ "$stalled" -eq 1 ] && [ "$code" -eq 0 ] && code=124
     call_elapsed=$(( $(date +%s) - call_started ))
     tree_after="$(tree_fingerprint)"
