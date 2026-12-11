@@ -320,3 +320,40 @@ Non-negotiable rules for any phase in the S2–S4 range:
 - Never fabricate a file:line. If you did not read the line, do not cite it.
 - Prefer the smallest correct change. A 400-line refactor in a bug-fix phase
   is a review BLOCKER.
+
+---
+
+## 9. Execution speed discipline
+
+Runner time is the scarcest resource in the pipeline. Be fast without
+weakening evidence.
+
+- **Iterate narrow, gate once.** While editing, use `cargo check --lib` and the
+  single failing test filter. Run `rbops/verify.sh` once, when the change is
+  complete.
+- **Never re-run an unchanged command.** If the tree, flags, and environment
+  are the same, reuse the previous output.
+- **Batch edits.** One coherent patch is cheaper than five runs that each pay
+  the same compile cost.
+- **Do not run the full suite "for confidence".** The gate already runs it.
+  A second full pass is only justified after a gate failure and a code change.
+- **Do not poll.** Start a command, let it finish, then read its output.
+- **Report what you ran.** A command you believe would pass is not evidence.
+
+---
+
+## 10. Fleet-wide fix propagation
+
+The ecosystem runs the same generated `worker.yml` and `ops-core/` in every ops
+repository. A fix is not done until every repo that needs it has it.
+
+- **One source of truth.** Change workflows through
+  `scripts/sync_ecosystem_repos.py` in `redblue`, then regenerate. Never hand-edit
+  one repo's `worker.yml` and call the fix complete.
+- **Propagate to every ops repo**, including paused and suspended targets:
+  the nine `rb-pkg-*` orgs, `rb-apps-org/ops`, `rb-lean/rean-ops`,
+  `authorss81/rb-ide-ops`, `authorss81/rbos-ops`, and the `authorss81`
+  fallback ops repos. A suspended org still gets the change so it is correct
+  the day access returns.
+- **Verify, don't assume.** Read each repo's file back after pushing and
+  confirm the new marker is present. Report any repo that refused the push.
