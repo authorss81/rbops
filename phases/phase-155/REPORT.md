@@ -28,7 +28,7 @@ After the change the same test target passes.
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/intrusive.rs | +496 −0 | New `RcHeader` (`repr(C, align(16))`: strong/weak atomics, `type_id: u16`, `flags: AtomicU8`, `mark: AtomicU8`) and the owning `Shared<T>` / non-owning `SharedWeak<T>` handles. Header is allocated immediately before the payload, so `is_unique` is one atomic load beside the data. `get_mut` / `try_get_mut` / `make_mut` / `downgrade` / `upgrade` / `ptr_eq` mirror `Arc` semantics; overflow aborts rather than wrapping. |
+| src/intrusive.rs | +496 −0 | New `RcHeader` (`repr(C, align(16))`: strong/weak atomics, `type_id: u16`, `flags: AtomicU8`, `mark: AtomicU8`) and the owning `Shared<T>` / non-owning `SharedWeak<T>` handles. Header is allocated immediately before the payload, so `is_unique` is one atomic load beside the data. `get_mut` / `try_get_mut` / `make_mut` / `downgrade` / `upgrade` / `ptr_eq` mirror `Arc` semantics; overflow aborts rather than wrapping. `make_mut` copies when an external `SharedWeak` exists, so no aliased `&mut` can escape while a weak handle can still upgrade. |
 | src/value.rs | +67 −49 | `Shared<T>` now re-exports the intrusive handle instead of the `Arc` alias. Record/object field maps and heap list `Vec`s are allocated with `TYPE_RECORD` / `TYPE_LIST`. All collector `Arc::as_ptr` / `Arc::strong_count` / `Arc::downgrade` calls on field maps became the matching `Shared` calls. `Value`'s own handle and `FunctionValue` captures/caches remain `Arc`, which is outside this phase's container scope. |
 | src/lib.rs | +3 −1 | Exposes `pub mod intrusive` and re-exports `Shared`. |
 | src/runtime.rs, src/interpreter.rs, src/bytecode/vm.rs, src/repl/weight.rs | +24 −14 | Use `Shared::as_ptr` / `Shared::downgrade` for field-map identity and cycle tests; no behavioural change. |
@@ -55,6 +55,7 @@ liveness without keeping a payload alive.
 | edge_records_and_lists_report_distinct_type_ids | empty / type identity |
 | edge_empty_payload_still_has_a_header | empty (unit test in src/intrusive.rs) |
 | edge_weak_handle_does_not_keep_the_payload_alive | resource / weak liveness (unit test) |
+| edge_make_mut_copies_when_an_external_weak_handle_exists | boundary / aliasing safety (weak forces copy) |
 | make_mut_copies_when_shared_and_writes_in_place_when_unique | uniqueness transition (unit test) |
 
 ## Edge-case matrix
@@ -77,7 +78,7 @@ liveness without keeping a payload alive.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 837 passed, 0 failed |
+| cargo test --lib | 840 passed, 0 failed |
 | cargo test --test phase_155_intrusive_rc_test | 8 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test collections_test | 49 passed, 0 failed |
