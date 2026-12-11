@@ -50,6 +50,24 @@ build_fixture() {
   # start from a clean queue or it silently inherits a satisfied phase-001.
   find "$PIPE/phases" -name '.*' -type f -delete 2>/dev/null || true
   rm -f "$PIPE/phases/.stop" 2>/dev/null || true
+  # The selection tests assert the first 12 fixture phases. A real
+  # `priority: "unblock"` phase (e.g. phase-203) sorts ahead of phase-001
+  # and would fail the suite for a reason unrelated to the code under test.
+  # Retire every manifest phase beyond the fixture range so the queue these
+  # tests exercise is deterministic.
+  python3 - "$PIPE/rbops/phases.json" "$PIPE/phases" <<'PY'
+import json, sys
+from pathlib import Path
+manifest, root = Path(sys.argv[1]), Path(sys.argv[2])
+data = json.loads(manifest.read_text(encoding="utf-8"))
+def num(p):
+    raw = str(p.get("id", "")).removeprefix("phase-")
+    return int(raw) if raw.isdigit() else 0
+for phase in sorted(data.get("phases", []), key=num)[12:]:
+    d = root / phase["id"]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ".done").touch()
+PY
 
   mkdir -p "$PROJ/src" "$PROJ/tests" "$PROJ/examples" "$PROJ/modules" "$PROJ/target/debug"
   printf '[package]\nname="redblue"\nversion="0.1.0"\nedition="2021"\n' > "$PROJ/Cargo.toml"
