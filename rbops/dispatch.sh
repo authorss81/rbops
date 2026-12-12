@@ -517,6 +517,19 @@ $msg"
     while kill -0 "$ag_pid" 2>/dev/null; do
       sleep 15
       kill -0 "$ag_pid" 2>/dev/null || break
+      # An exhausted free-tier key makes the CLI retry internally for the whole
+      # idle cap (~20-30 min). Detect the limit on the first tick and abort so
+      # the chain moves on in seconds instead of burning half an hour. The
+      # existing infra_failure classification then advances or rotates exactly
+      # as it does for any other 429.
+      if tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
+          '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
+        log "model $m reported an exhausted key (quota/rate limit) — aborting the call instead of waiting out the idle cap"
+        kill -TERM "$ag_pid" 2>/dev/null || true
+        sleep 2
+        kill -KILL "$ag_pid" 2>/dev/null || true
+        break
+      fi
       now_ts="$(date +%s)"
       cur_bytes="$(wc -c < "$logfile" 2>/dev/null || echo 0)"
       cur_tree="$last_tree"
