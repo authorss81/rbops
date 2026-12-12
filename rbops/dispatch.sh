@@ -425,6 +425,48 @@ cmd_select() {
   printf '\n'
 }
 
+# ------------------------------------------------------------------- key pool
+# Every model on the free tier draws on the same account quota, so an exhausted
+# key fails every model in the chain identically. Without a pool the whole job
+# spends one full idle cap per model on the same dead key and the phase is
+# retried by the next cron tick with the same key - which is exactly the loop
+# that kept phase-155 from ever finishing. Rotation is cheap and bounded.
+rotate_key() {
+  local pool="${RBOPS_KEY_POOL:-}"
+  [ -n "$pool" ] || return 1
+  local pick
+  # The key currently in use counts as already tried, so a rotation can never
+  # hand back the key the call just died on.
+  if [ -n "${OPENCODE_API_KEY:-}" ]; then
+    case " ${_RBOPS_TRIED:-} " in
+      *" $OPENCODE_API_KEY "*) ;;
+      *) _RBOPS_TRIED="${_RBOPS_TRIED:-} $OPENCODE_API_KEY" ;;
+    esac
+  fi
+  # Walk the pool in order and never reuse a key already found exhausted in
+  # this job. Picking "the first key that is not the current one" would bounce
+  # between the first two entries forever and never reach a working third key.
+  while IFS= read -r pick; do
+    pick="$(printf '%s' "$pick" | tr -d ' \r')"
+    [ -n "$pick" ] || continue
+    [ "$pick" = "${OPENCODE_API_KEY:-}" ] && continue
+    case " ${_RBOPS_TRIED:-} " in *" $pick "*) continue ;; esac
+    _RBOPS_TRIED="${_RBOPS_TRIED:-} $pick"
+    export OPENCODE_API_KEY="$pick"
+    log "rotated OPENCODE_API_KEY (…${pick: -6}) after an exhausted key"
+    return 0
+  done <<EOF
+$(printf '%s' "$pool" | tr ',' '\n')
+EOF
+  return 1
+}
+
+# Narrow classifier: the key/account is spent. Deliberately excludes generic
+# 5xx/stream errors, which are transient and must not consume a rotation.
+key_exhausted() {
+  grep -qiE 'free usage limit|balance is empty|insufficient[ _-]?quota|quota exceeded|HTTP[ /]?429|too many requests|rate[ _-]?limit' "${1:--}"
+}
+
 # ------------------------------------------------------------------- execution
 # Runs the implementer agent against a chain of models, advancing on
 # infrastructure failure only. A real work error is kept, never swallowed.
@@ -475,12 +517,20 @@ run_agent() {
     esac
   fi
   local nowork_count=0 nowork_note="" prev_model="" prev_elapsed=0
-  for m in $models; do
+  # The chain is a comma-separated queue so a quota abort can put the SAME model
+  # back at its head after rotating the key (3 rotations), instead of silently
+  # treating an exhausted key as a bad model and advancing past good ones.
+  local queue="$models" rotations=0
+  while [ -n "$queue" ]; do
+    case "$queue" in
+      *,*) m="${queue%%,*}"; queue="${queue#*,}" ;;
+      *)   m="$queue"; queue="" ;;
+    esac
     m="$(printf '%s' "$m" | tr -d ' \r')"
     [ -n "$m" ] || continue
     log "model → $m"
     pre="$(wc -c < "$logfile")"
-    local call_started call_elapsed call_msg tree_before tree_after ag_pid=0 stalled=0
+    local call_started call_elapsed call_msg tree_before tree_after ag_pid=0 stalled=0 quota_stalled=0
     call_started="$(date +%s)"
     tree_before="$(tree_fingerprint)"
     if [ -n "$msg" ]; then
@@ -525,6 +575,7 @@ $msg"
       if tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
           '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
         log "model $m reported an exhausted key (quota/rate limit) — aborting the call instead of waiting out the idle cap"
+        quota_stalled=1
         kill -TERM "$ag_pid" 2>/dev/null || true
         sleep 2
         kill -KILL "$ag_pid" 2>/dev/null || true
@@ -561,6 +612,22 @@ $msg"
     call_elapsed=$(( $(date +%s) - call_started ))
     tree_after="$(tree_fingerprint)"
     post="$(wc -c < "$logfile")"; growth=$((post-pre))
+    # An exhausted key is neither a bad model nor "no work": the model never got
+    # to try. Rotate and retry the SAME model up to three times, then let the
+    # chain advance. This branch must come before the no-work classification,
+    # otherwise a quota abort counts as "killed before starting", two of them
+    # block the phase for a human, and a spent key blocks work instead of
+    # costing seconds.
+    if [ "$quota_stalled" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | key_exhausted -; then
+      if [ "$rotations" -lt 3 ] && rotate_key; then
+        rotations=$((rotations + 1))
+        queue="$m,$queue"
+        log "retrying $m on the rotated key (rotation $rotations/3)"
+        continue
+      fi
+      log "no usable key left for $m — advancing the model chain"
+      continue
+    fi
     # Two independent questions, and either one being yes means NO WORK.
     #
     # The tree is the better question. A model that owes the phase a change and
