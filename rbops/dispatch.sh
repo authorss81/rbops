@@ -662,7 +662,10 @@ $msg"
         no_work=1
         log "model $m ran and changed nothing - the tree is exactly as it found it - so it did NO WORK"
       fi
-    elif [ "$code" -eq 124 ] || [ "$code" -eq 137 ] || [ "$code" -eq 141 ] || [ "$code" -eq 143 ]; then
+    elif [ "$code" -eq 143 ]; then
+      log "model $m interrupted by SIGTERM (runner shutdown/cancel) — aborting chain without .blocked"
+      return 143
+    elif [ "$code" -eq 124 ] || [ "$code" -eq 137 ] || [ "$code" -eq 141 ]; then
       if [ "$call_elapsed" -lt "$no_work_seconds" ]; then
         no_work=1
         log "model $m was killed after ${call_elapsed}s - before it could have started fixing (${no_work_seconds}s) - so it did NO WORK"
