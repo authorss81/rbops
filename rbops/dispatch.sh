@@ -557,10 +557,10 @@ $msg"
         printf '%s' "$call_msg" > "$pfile"
         call_msg="Read and execute the full task instructions stored in ${pfile}."
       fi
-      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${fwd_args[@]}" "$call_msg") >>"$logfile" 2>&1 &
+      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level warn --model "$m" "${fwd_args[@]}" "$call_msg") >>"$logfile" 2>&1 &
       ag_pid=$!
     else
-      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${fwd_args[@]}") >>"$logfile" 2>&1 &
+      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level warn --model "$m" "${fwd_args[@]}") >>"$logfile" 2>&1 &
       ag_pid=$!
     fi
     # Quick probe loop first so sub-second stub runs in smoke tests do not wait 15s.
