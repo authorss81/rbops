@@ -116,7 +116,6 @@ need_jq() { command -v "$JQ" >/dev/null 2>&1 || die "jq is required (set JQ=/pat
 # opencode look like a crash instead of a blocked phase.
 toolchain_ok() {
   command -v opencode >/dev/null 2>&1 || { printf 'opencode CLI not on PATH'; return 3; }
-  [ -n "${OPENCODE_API_KEY:-}" ]        || { printf 'OPENCODE_API_KEY is not set'; return 3; }
   return 0
 }
 
