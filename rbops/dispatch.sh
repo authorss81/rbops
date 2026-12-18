@@ -629,14 +629,8 @@ $msg"
     # block the phase for a human, and a spent key blocks work instead of
     # costing seconds.
     if [ "$quota_stalled" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | key_exhausted -; then
-      if [ "$rotations" -lt 3 ] && rotate_key; then
-        rotations=$((rotations + 1))
-        queue="$m,$queue"
-        log "retrying $m on the rotated key (rotation $rotations/3)"
-        continue
-      fi
-      log "no usable key left for $m — advancing the model chain"
-      continue
+      log "quota/rate limit hit on $m — terminating turn immediately to respawn on a fresh VM (no key/model fallback)"
+      return 1
     fi
     # Two independent questions, and either one being yes means NO WORK.
     #
