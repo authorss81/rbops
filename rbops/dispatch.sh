@@ -501,6 +501,17 @@ run_agent() {
   # in the pipeline repo, not the project. Only the build agent - the one that
   # owes the phase a change - can be judged by the tree.
   local role="${RBOPS_AGENT_ROLE:-build}"
+  local run_dir="."
+  local fwd_args=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--dir" ] && [ "$#" -ge 2 ]; then
+      run_dir="$2"
+      shift 2
+    else
+      fwd_args+=("$1")
+      shift
+    fi
+  done
   local no_work_seconds="${RBOPS_NO_WORK_SECONDS:-2700}"
   local call_timeout="${RBOPS_MODEL_TIMEOUT:-3000}"
   local idle_cap="${RBOPS_IDLE_TIMEOUT:-1200}"
@@ -546,10 +557,10 @@ $msg"
         printf '%s' "$call_msg" > "$pfile"
         call_msg="Read and execute the full task instructions stored in ${pfile}."
       fi
-      timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "$@" "$call_msg" >>"$logfile" 2>&1 &
+      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${fwd_args[@]}" "$call_msg") >>"$logfile" 2>&1 &
       ag_pid=$!
     else
-      timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "$@" >>"$logfile" 2>&1 &
+      (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${fwd_args[@]}") >>"$logfile" 2>&1 &
       ag_pid=$!
     fi
     # Quick probe loop first so sub-second stub runs in smoke tests do not wait 15s.
