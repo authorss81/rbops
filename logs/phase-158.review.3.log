@@ -1,0 +1,39 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=2340, limit=200][0m
+[0m→ [0mRead src/value.rs [90m[offset=1900, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[limit=200, offset=2740][0m
+[0m→ [0mRead src/value.rs [90m[limit=200, offset=2540][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_158_purple_roots_test.rs [90m[limit=160][0m
+[0m✱ [0mGrep "note_released_value|note_released_optional|hold_cycle_collection|collect_then\b|collect_then_step" [90min src · 50 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_158_purple_roots_test.rs [90m[limit=150, offset=161][0m
+[0m→ [0mRead src/interpreter.rs [90m[limit=70, offset=2015][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[limit=180, offset=3440][0m
+[0m✱ [0mGrep "CYCLE_COLLECTION_INTERVAL" [90min src · 10 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[limit=70, offset=1540][0m
+[0m→ [0mRead src/value.rs [90m[limit=130, offset=3619][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn remember|with_cache|fn register_cycle_candidate|remember_cycle_answer" [90min src/value.rs · 9 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "mark_cycle_candidate\(\)|register_cycle_node\(" [90min src/value.rs · 10 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [MAJOR] src/value.rs:2592 — `collect_cycles()` is no longer complete: the registry backstop runs only when `untracked || examined == 0`, i.e. only when the purple buffer happened to be *empty* or a backstop flag happened to be armed — not when the graph actually needs it. A registered cycle that was never buffered survives an explicit `collect_cycles()` as long as some unrelated root is in the buffer. `remember_cycle_answer` (src/value.rs:2027) is exactly such a path: it calls `mark_cycle_candidate()` and never `buffer_purple_root()`, so a memoised self-referential function (the case `edge_collected_cache_cycle_cannot_be_revived`, src/value.rs:3686, depends on) is reclaimed only because the buffer is empty at that instant. This contradicts the REPORT's "`collect_cycles()` still reclaims every registered cycle" and makes collection completeness a function of unrelated buffer state. — Why it matters: an order-dependent leak in a GC, hidden by the fact that the backstop flags are usually armed by unrelated releases; the existing test passes for the wrong reason and would fail if any root were buffered first. — Fix: run `full_registry_sweep_locked()` unconditionally at the end of the explicit/end-of-run drain (it is not the hot path), or buffer the node in `remember_cycle_answer`. Add the missing test: buffer one root, then build the memo cycle, then `collect_cycles()` and assert the watch is dead. What would settle it definitively is whether the memoised function node is ever registered; if it is not, this becomes a pre-existing gap rather than a new one.
+
+2. [MAJOR] src/value.rs:2009-2013 with src/value.rs:2629-2633 — the phase's central claim is not delivered: `note_released_value` arms `UNTRACKED_RELEASE` on *every* release whose `Arc::strong_count` is 1, which is the normal case for a locally-created list/record/closure leaving a scope (`pop_scope`, src/interpreter.rs:2033-2034, notes the value while the scope map is still its only owner) and for any overwritten global. Every such release makes the next cadence tick run `full_registry_sweep_locked()` — the exact O(live heap) snapshot this phase says it removed — *in addition to* the bounded step. So a mid-run tick is now strictly more work than before the phase for any program that drops a container, and the REPORT's invariant "a running program's pause is bounded by the candidate set" is false. — VERIFIED: traced `pop_scope` (interpreter.rs:2034) → `note_released_value` (value.rs:2009-2012, `else` branch stores `UNTRACKED_RELEASE`) → `collect_cycles_step_locked` (value.rs:2629-2633, `if backstop { full_registry_sweep_locked(); }`). — Fix: distinguish "unshared container that owns a shared descendant" from "ordinary last-handle release" (the old walk was removed for cost, but the flag could be set only when the released value is known to hold a cycle-capable child), or accept and document in REPORT.md that the mid-run pause is still O(live heap) for these programs.
+
+3. [MINOR] src/value.rs:1983-1998 — the doc comment on `note_released_value` still argues "Marking the candidate is a single atomic store, O(1) in the size of the value", but the body now also takes the process-global purple-buffer `Mutex` and does a `HashMap` lookup/insert per release (src/value.rs:2483-2487). This is the exact comment that explains why the O(n) walk was removed; leaving it stale hides that the release path regained a shared-lock cost. — Fix: update the comment to state the new cost and why a deduplicated global lock is acceptable.
+
+4. [MINOR] tests/phase_158_purple_roots_test.rs:228-234 — `edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps` claims per-step survival but its only in-loop assertion is `report.examined <= PURPLE_SWEEP_BUDGET`, which cannot fail: `take_purple_batch` (src/value.rs:2501) takes `min(len, PURPLE_SWEEP_BUDGET)` by construction. The survival property is only checked after a full `collect_cycles()`, so nothing pins "each bounded step leaves the live cycle alone". — Fix: assert `report.examined >= 1` per step and assert `watch.upgrade().is_some()` inside the loop.
+
+5. [MINOR] src/value.rs:2362-2368 and src/value.rs:2425-2433 — the overflow cap counts *roots*, not retained memory, and the oldest half is dropped first — precisely the candidates most likely to be a long-dead cycle's last outside root. A single candidate at the head of a large component (the 1,000-node case the tests exercise) means up to `PURPLE_BUFFER_CAPACITY` roots can hold arbitrarily large garbage between ticks, where the old cadence reclaimed everything each tick. The backstop only fires on the *next* tick, so the retained set can be much larger than 4096 nodes. — Fix: document this retention bound in REPORT.md's Known gaps (it currently only mentions the walk bound), or cap by nodes reached rather than roots taken.
+
+6. [STYLE] src/lib.rs:1107-1110 — `collect_cycles_step`, `try_collect_cycles_step`, `purple_roots_buffered`, `PURPLE_SWEEP_BUDGET`, `PurpleSweepReport` and `CycleSweepError` are added to the crate's public surface solely so tests can observe the buffer; `purple_roots_buffered` even acquires a process-global lock from the public API. This is public-API scope creep in a collector-internals phase. — Fix: gate the observability helpers behind `#[cfg(test)]`/a `test-util` feature, keeping only what a host genuinely needs.
+
+REVIEW VERDICT: FINDINGS 6
