@@ -367,10 +367,17 @@ if [ -f "tests/differential_test.rs" ] && [ -f "tests/bootstrap_selfhost_test.rs
       _fast_args+=(--test "$_tn")
     done
     _trc=0
-    timeout 3600 cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 || _trc=1
-    timeout 3600 cargo test --test differential_test >/tmp/test.diff.log 2>&1 || _trc=1
-    timeout 3600 cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 || _trc=1
-    timeout 3600 cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 || _trc=1
+    _fail_detail=""
+    timeout 900 cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="fast suites (rc=$_rc)"; }
+    if [ "${RBOPS_FULL_SUITE:-0}" = "1" ]; then
+      timeout 3600 cargo test --test differential_test >/tmp/test.diff.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }differential_test (rc=$_rc)"; }
+      timeout 3600 cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }bootstrap_selfhost_test (rc=$_rc)"; }
+      timeout 3600 cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }bootstrap_ship_test (rc=$_rc)"; }
+    else
+      echo "[skip] differential_test, bootstrap_selfhost_test, bootstrap_ship_test deferred to nightly_full_test.yml (set RBOPS_FULL_SUITE=1 to run)" > /tmp/test.diff.log
+      : > /tmp/test.self.log
+      : > /tmp/test.ship.log
+    fi
     cat /tmp/test.fast.log /tmp/test.diff.log /tmp/test.self.log /tmp/test.ship.log >> /tmp/test.log 2>/dev/null || true
     if [ "$_trc" -eq 0 ]; then
       PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
@@ -378,7 +385,8 @@ if [ -f "tests/differential_test.rs" ] && [ -f "tests/bootstrap_selfhost_test.rs
       if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
       else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
     else
-      bad "cargo test"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+      bad "cargo test (${_fail_detail:-unknown})"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+      tail -n 20 /tmp/test.fast.log 2>/dev/null || true
     fi
   fi
 elif cargo test --all-targets >/tmp/test.log 2>&1; then
