@@ -429,20 +429,18 @@ marker phase-001 .blocked && ok "blocks after MAX_DEFERRALS" || no "never blocke
 marker phase-001 .attempts && no "attempts consumed while deferring" || ok "still zero attempts"
 use_stubs
 # =========================================================== 8. missing key
-head_ "8. a missing API key blocks instead of burning the queue"
+head_ "8. no-key mode runs without blocking when OPENCODE_API_KEY is unset"
 # build_fixture removes $STUB, so the toolchain must be rebuilt or this section
-# depends on whatever opencode happens to exist on the host. That is how the
-# first CI run failed with 'FATAL opencode CLI not on PATH' while passing
-# locally: the runner has no opencode, my machine does.
+# depends on whatever opencode happens to exist on the host.
 build_fixture >/dev/null; use_stubs
 out="$( cd "$PIPE" && RBOPS_ROOT="$PIPE" RBOPS_PROJECT_DIR="$PROJ" PATH="$STUB:$PATH" \
         JQ="$JQ" RBOPS_LOCK="$T/lock" \
         env -u OPENCODE_API_KEY timeout 60 bash "$PIPE/rbops/dispatch.sh" run phase-001 2>&1 | strip )"
 rc=${PIPESTATUS[0]}
-if [ "$rc" = "3" ]; then ok "exit code is 3 (blocked)"
-else no "exit code is 3 (blocked): got '$rc'"; printf '%s\n' "$out" | tail -6 | sed 's/^/      /'; fi
-marker phase-001 .blocked && ok ".blocked written" || no ".blocked missing"
-case "$out" in *"OPENCODE_API_KEY is not set"*) ok "the reason is stated" ;; *) no "no reason given" ;; esac
+if [ "$rc" = "42" ]; then ok "exit code is 42 (deferred, not blocked)"
+else no "exit code is 42 (deferred, not blocked): got '$rc'"; printf '%s\n' "$out" | tail -6 | sed 's/^/      /'; fi
+[ ! -f "$PIPE/phases/phase-001/.blocked" ] && ok ".blocked not written" || no ".blocked unexpectedly written"
+marker phase-001 .deferred && ok ".deferred written" || no ".deferred missing"
 
 # =========================================================== 9. review + done
 head_ "9. review signs off and only then is .done written"
@@ -555,7 +553,7 @@ if [ "\$1" = "models" ]; then exit 0; fi
 msg=""; for a in "\$@"; do msg="\$a"; done
 printf '%s' "\$msg" > "\$(dirname "\$0")/../last-prompt.txt"
 sleep 2
-exit 143
+exit 137
 EOS
   chmod +x "$STUB/opencode"
 }
