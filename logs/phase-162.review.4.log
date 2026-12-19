@@ -1,0 +1,51 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core new module and the wiring points, emitting findings as I go.
+[0m→ [0mRead src/capability.rs [90m[limit=200][0m
+[0m✱ [0mGrep "capability::|guard\(|check_read|module_read_refusal" [90min src · 37 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Reading the enforcement core (scope checks, path comparison, and the NEEDS table).
+[0m→ [0mRead src/capability.rs [90m[limit=200, offset=200][0m
+[0m→ [0mRead src/capability.rs [90m[limit=200, offset=400][0m
+> reviewer · deepseek-v4.1-flash-free
+Reading the remaining guard logic and the drift-test allowlists — this is where a sandbox bypass would hide.
+[0m→ [0mRead src/capability.rs [90m[limit=200, offset=599][0m
+[0m✱ [0mGrep "UNGUARDED_EFFECTFUL|PURE_BUILTINS|const .*: &\[" [90min src/capability.rs · 16 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/capability.rs [90m[limit=170, offset=799][0m
+[0m✱ [0mGrep ""(files_|network_|sqlite|db_|http_|process_|shell_|env_|sys_|zip_|tar_|csv_write|json_write|toml_write|bytes_|logging_set_destination|temp_|dir_)" [90min src/stdlib.rs · 109 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Now the integration points: flag parsing/install lifetime in `lib.rs`, and whether any dispatch path bypasses `runtime::builtin`.
+[0m→ [0mRead src/lib.rs [90m[limit=180, offset=600][0m
+[0m✱ [0mGrep ""files_read"|"files_write"|"network_get"|"files_delete"|"bytes_write"" [90min src · 46 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=60, offset=3425][0m
+[0m→ [0mRead src/stdlib.rs [90m[limit=110, offset=2525][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the highest-value target: whether the 635-line test file can actually fail (skip logic, binary resolution, network dependence).
+[0m→ [0mRead tests/capability_test.rs [90m[limit=120][0m
+[0m✱ [0mGrep "fn rb_binary|exists\(\)|return;|eprintln!|127\.0\.0\.1|localhost|http://|127\.0|skip|ignore" [90min tests/capability_test.rs · 6 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lib.rs [90m[limit=175, offset=100][0m
+[0m✱ [0mGrep "^\s+(\d+|n)\s*(if .*)?=>|args\[1\] ==" [90min src/lib.rs · 14 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn text_of" [90min src/path.rs · 1 match[0m
+[0m→ [0mRead src/interpreter.rs [90m[limit=60, offset=805][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/capability_test.rs [90m[limit=55, offset=236][0m
+> reviewer · deepseek-v4.1-flash-free
+I've traced the enforcement point end to end. Summary of what I verified:
+
+- `runtime::builtin` (runtime.rs:3442-3446) calls `capability::guard` **before** every sub-dispatch, and neither `interpreter.rs` nor `bytecode/vm.rs` holds its own `files_*`/`network_*` dispatch (grep found those names only in `runtime.rs`, `stdlib.rs`, `capability.rs`, `repl/*`) — so there is genuinely one enforcement point, as the REPORT claims.
+- `lib.rs:739` (`n if n >= 3 && args[1] == "run"`) is reached for `rb run --allow-read f.rb` (n=4); the bare `4 =>` arm is at lib.rs:782, *after* it, so the new parser is not shadowed.
+- Tests use `env!("CARGO_BIN_EXE_rb")` (tests/capability_test.rs:30) with no skip/early-return, and assert real stdout/stderr/`!out.exists()` — no fake-completion skip path.
+- `guard_with` indexes args with `args.get` (capability.rs:574), `canonicalize_for_scope` is depth-bounded at 40 (capability.rs:352), and the mutex poison path uses `unwrap_or_else` (capability.rs:413-415) — no reachable panic.
+
+FINDINGS:
+1. [MINOR] src/lib.rs:743 — a lone `--allow-env` installs **no sandbox at all** (`if !options.sandbox.is_empty()` combined with `Sandbox::is_empty()` at src/capability.rs:198-200 ignoring `self.env`), so `rb run --allow-env untrusted.rb` runs with full ambient filesystem *and* network authority — the narrowest-sounding grant is the weakest one, and it is fail-open. I note this is deliberate: it is documented in the module docs and pinned by `capability.rs:645-648` and `edge_allow_env_alone_does_not_deny_files`, so I am not claiming the code disagrees with its tests. The objection is that a security flag should fail closed: install the sandbox whenever *any* `--allow-*` is given and have `is_empty()` include `env`. Flagging for a later phase rather than as a defect against this one.
+2. [MINOR] src/lib.rs:132-135 vs src/lib.rs:169-182 — a `--` written *before* the file is not remembered: line 132-135 breaks out of the flag loop without recording that a separator was seen, and the post-file scan at 169-170 only looks for `--` inside `arguments`, so `rb run -- prog.rb --allow-read` is refused with "must come before the file" even though the user used the documented escape hatch. Trace: tokens `["--","prog.rb","--allow-read"]` → file=`prog.rb`, `arguments=["--allow-read"]`, `separator=None`, `checked=1`, `capability_spelling` matches → `Err`. No test covers a leading `--` (`edge_program_arguments_after_a_double_dash_pass_through_verbatim` covers only the after-file form), so this row is untested.
+3. [MINOR] tests/capability_test.rs:247-259 — `edge_allow_net_grants_network_get` blocks on `listener.accept()` with no timeout and `server.join()` at line 265 is unbounded, while `run_rb` (line 29-33) also has no timeout. If loopback is unavailable in a CI sandbox the `rb` child never connects and the *whole suite hangs* instead of failing, which is worse than a red test. AGENTS.md 3.1.4 also requires "no network" in tests. Fix: set a read/accept timeout on the listener and wrap the child in a timeout, or drop this to a denial-only test.
+4. [MINOR] src/capability.rs:393 — `canonicalize_for_scope` returns `to_string_lossy().into_owned()`, so when any component of the resolved path (or of the granted root, resolved at grant time via line 121) contains non-UTF-8 bytes, the string compared by `starts_with` at line 281 is not byte-identical to the path the builtin will open. In practice this fails closed (mangled → denial), but the REPORT's edge matrix declares the unicode/non-UTF-8 row `N/A`, and AGENTS.md 3.2 lists "non-UTF8 bytes" explicitly; no test creates a non-UTF-8 directory component. Either scope on `Path`/`OsStr` instead of lossy `String`, or add a test pinning the denial.
+5. [STYLE] src/capability.rs:456 — the public `check_read` hardcodes the call name `"import"`, and `check_write` (line 462) delegates to `Sandbox::check_write` which hardcodes `"files.write"` (line 214). Both are public API (`pub mod capability`), so the first non-import caller produces a denial naming the wrong call. Pass the call name in as `check_read_call` already does.
+
+REVIEW VERDICT: FINDINGS 5

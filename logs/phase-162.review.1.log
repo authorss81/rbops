@@ -1,0 +1,42 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by reading the core new module, focusing on the guard table and path scoping logic.
+[0m→ [0mRead src/capability.rs [90m[offset=300, limit=200][0m
+[0m→ [0mRead src/capability.rs [90m[offset=100, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me check the builtin dispatch surface for gaps in the capability table, and read the CLI flag parsing.
+[0m✱ [0mGrep "BUILTIN_NAMES|"files_|"network_|"path_|"zip_|"tar_|"bytes_|"sys_" [90min src/runtime.rs · 25 matches[0m
+[0m✱ [0mGrep "capability::|run_options|allow-read|allow-net" [90min src · 28 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the CLI parsing and the import-boundary code, and verify the claimed `BUILTIN_NAMES` completeness test exists.
+[0m→ [0mRead src/interpreter.rs [90m[limit=60, offset=805][0m
+[0m→ [0mRead src/lib.rs [90m[limit=120, offset=100][0m
+[0m✱ [0mGrep "BUILTIN_NAMES" [90min . · 40 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+The doc comment claims a `BUILTIN_NAMES`-walking test guards the capability table. Let me verify that test exists, and audit the full builtin registry for filesystem/exec capabilities missing from the `need()` table.
+[0m→ [0mRead src/capability.rs [90m[limit=110, offset=490][0m
+[0m→ [0mRead src/stdlib.rs [90m[limit=185, offset=2659][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the highest-risk item: whether the sandbox is installed unconditionally (which would break default compatibility mode), plus whether any registry-drift test actually exists.
+[0m✱ [0mGrep "BUILTIN_NAMES|stdlib|symlink|is_empty|fn edge_|fn capability" [90min tests/capability_test.rs · 12 matches[0m
+[0m→ [0mRead src/lib.rs [90m[limit=55, offset=700][0m
+> reviewer · deepseek-v4.1-flash-free
+Last check: whether any filesystem/network side effect bypasses `runtime::builtin` (which would defeat the guard entirely).
+[0m✱ [0mGrep "std::fs::(write|read_to_string|remove_file|create_dir|rename|copy)|vfs::(write|remove|create_dir|rename|copy)|TcpStream|Command::new" [90min src · 50 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I have enough. Findings below, emitted as inspected.
+
+FINDINGS:
+1. [BLOCKER] src/capability.rs:248 — scoped read/write enforcement is purely lexical, so any symlink inside a granted root escapes the sandbox — `require_path` calls `lexical_absolute` (capability.rs:292), which only rejects `..` components and then calls `crate::path::resolve`, documented in this very file (capability.rs:103-106) as folding `.` "without consulting the filesystem"; the result is compared with `Path::new(&resolved).starts_with(root)` and never canonicalized. `files.read("data/evil/passwd")` where `data/evil -> /etc` passes the check and `vfs::read_to_string` follows the link. That defeats the phase's stated purpose (running third-party code), and no test pins it: `grep symlink tests/capability_test.rs` returns nothing, and the edge matrix in REPORT.md claims `out_of_bounds` is "covered" by `..` only. Fix: canonicalize the requested path (and the granted roots) with `std::fs::canonicalize`/`crate::path::realpath` before the `starts_with` compare, refusing when the real path is outside, and add an `edge_*` test that creates a symlink inside the root pointing out and asserts denial. VERIFIED: traced capability.rs:285-293 → capability.rs:246-249; `lexical_absolute` is the only gate, `std::fs` appears in capability.rs only in the test scratch helper at line 489.
+
+2. [MAJOR] src/capability.rs:384 — the doc comment claims "the test that walks `crate::stdlib::BUILTIN_NAMES` is what keeps that from happening silently", but no such test exists — the module's test block (capability.rs:493-597) contains exactly the five `edge_*` tests, none of which references `stdlib`/`BUILTIN_NAMES`, and tests/capability_test.rs contains exactly the twelve `edge_*` functions listed in the report, also with no registry walk. The `need()` table (capability.rs:403-430) is therefore the unguarded security boundary: any future `files_*`/`network_*`/`path_*` builtin added to `runtime::builtin` without a row here silently keeps full ambient authority under a sandbox. Fix: add the drift test the comment promises — iterate `stdlib::BUILTIN_NAMES` (plus module-only names) and assert every name whose dispatch arm touches the filesystem or network has a `need()` row, or fail loudly with the missing name.
+
+3. [MINOR] src/interpreter.rs:826 — `crate::capability::check_read(&path, crate::Span::new(0, 0))?` constructs the import denial with a fabricated zero span, so a runtime `import` refused by the sandbox renders at line 0, column 0 instead of at the `import`. The analyzer path (`module_read_refusal`, interpreter.rs:839-847) correctly threads the statement span; this fallback does not. Fix: pass the import statement's span into `module_source` (or return the refusal and let the caller attach the span).
+
+4. [MINOR] src/capability.rs:235-245 — every `None` from `lexical_absolute` is reported as "it contains a '..' segment that could escape the paths granted", but `lexical_absolute` returns `None` in two distinct cases: a real `ParentDir` (line 286-291) and *any* failure of `crate::path::resolve(path).ok()` (line 292), which swallows the resolver error. An empty or unresolvable path under a scoped grant is therefore told it contains a `..` segment it does not contain, which is not actionable. Fix: keep the two cases apart and surface the resolver's own message, or only emit the `..` text from the `ParentDir` branch.
+
+5. [MINOR] src/capability.rs:420 — `need()` maps `"sys_env"` to `Need::Env`, but no `sys_env` arm exists in `runtime::builtin` (the `sys` arms I read are `sys_exit` at runtime.rs:4212, `sys_argv` at 5036, `sys_parse` at 5042), and REPORT.md itself states the language has no environment-reading builtin. Consequently `capability::check_env` is unreachable from any Redblue program, `--allow-env` enforces nothing, and the "asserts a failure" unit test at capability.rs:494-514 asserts on the invented call name `"sys.env"` — a test that cannot fail for the shipped product while counting toward the phase's quota. Fix: either wire the capability to a real surface or drop `sys_env`/the env test and mark `--allow-env` as accepted-but-inert in a test that says so.
+
+6. [MINOR] src/lib.rs:163-175 — arguments after the file are now refused when they equal `--profile` or start with `--allow-`, so a Redblue CLI that previously received `--profile`/`--allow-*` in `sys.argv()` (the arm's own comment at lib.rs:730-735 says "whatever follows the path belongs to the program") now exits with a CLI error before running. That is a behaviour break for existing programs, and the only test (`edge_capability_flag_after_the_file_is_refused`) pins the refusal rather than the pass-through. Fix: require a `--` separator before program arguments, or only reject the exact capability spellings the parser would otherwise have honoured.
+
+REVIEW VERDICT: FINDINGS 6

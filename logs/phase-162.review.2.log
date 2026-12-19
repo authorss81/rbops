@@ -1,0 +1,45 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn |NEEDS|capability::|allow-" [90min src/capability.rs · 73 matches[0m
+[0m→ [0mRead src/capability.rs [90m[limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/capability.rs [90m[offset=200, limit=200][0m
+[0m→ [0mRead src/capability.rs [90m[offset=400, limit=180][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/capability.rs [90m[limit=120, offset=600][0m
+[0m✱ [0mGrep "allow-|run_options|capability::|fn run" [90min src/lib.rs · 29 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lib.rs [90m[limit=40, offset=725][0m
+[0m→ [0mRead src/lib.rs [90m[limit=135, offset=100][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "capability::|pub fn builtin|fn module_program" [90min src/runtime.rs · 4 matches[0m
+[0m✱ [0mGrep "capability::|fn module_source|fn load_module|fn module_read_refusal|fn module_bound_names" [90min src/interpreter.rs · 6 matches[0m
+[0m✱ [0mGrep "MODULE_ONLY_BUILTINS|EFFECTFUL_BUILTINS" [90min src/stdlib.rs · 6 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fs::|Command::|std::env" [90min src/stdlib.rs · 0 matches[0m
+[0m✱ [0mGrep "fs::|Command::|std::env" [90min src/interpreter.rs · 7 matches[0m
+[0m→ [0mRead src/interpreter.rs [90m[limit=70, offset=815][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep ""(process|shell|exec|spawn|sqlite|template|image|glob|env|sys|git|http|url|os)[a-z_]*"" [90min src/stdlib.rs · 15 matches[0m
+[0m→ [0mRead src/stdlib.rs [90m[limit=60, offset=3615][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "logging_set_destination|fn destination|OpenOptions|fs::write|File::create" [90min src · 40 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=60, offset=4700][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=50, offset=4868][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [BLOCKER] src/capability.rs:492 (NEEDS table) with src/runtime.rs:4721 — `logging_set_destination` is a registered, effectful, filesystem-touching builtin (src/stdlib.rs:2554 `MODULE_ONLY_BUILTINS`, src/stdlib.rs:3653 `EFFECTFUL_BUILTINS`, dispatch arm at src/runtime.rs:4721 which maps `crate::logging::set_destination(destination)`'s `Err` into a `Runtime` error — i.e. it opens/touches the host filesystem) but it has **no row in `NEEDS`**. `guard` therefore returns `Ok(())` at src/capability.rs:542-544 (`let Some((need, call)) = need(name) else { return Ok(()) };`), so under `rb run --allow-read=x prog.rb` (write denied) a program can still call `logging.set_destination("/anywhere/out.log")` and have the logger write there. That is precisely the ambient-authority escape this phase exists to close, and it means the sandbox is not a sandbox. — Fix: add `("logging_set_destination", Need::Write(0))` to `NEEDS`, and add a test asserting it is refused under a read-only sandbox. — VERIFIED: traced — `NEEDS` (src/capability.rs:492-515) has no `logging_set_destination` entry; `need()` returns `None` for it (src/capability.rs:518-519); `guard` returns `Ok(())` on `None` (src/capability.rs:542-544); the dispatch arm that performs the write is src/runtime.rs:4721-4733. Residual uncertainty: I did not read `crate::logging::set_destination` itself, so I cannot say whether it opens the file immediately or only stores the path — but either way the builtin is unguarded, and the `Result` it returns shows it reaches the filesystem.
+
+2. [MAJOR] src/capability.rs:614-619 — the drift test that is supposed to guarantee "a builtin added without a row here is a builtin with ambient authority … is what keeps that from happening silently" (src/capability.rs:470-476) does not do that. It classifies by *name prefix* (`files_`, `network_`, `zip_`, `tar_`, `bytes_write`, effectful `path_`), so any filesystem-reaching builtin outside those prefixes is invisible to it — which is exactly how finding 1 slipped past a green gate. The test's own floor (`checked >= 22`, line 629) is satisfied by the prefixes alone. — Fix: derive the set from `EFFECTFUL_BUILTINS` and require every member to be either in `NEEDS` or in an explicit, commented `UNGUARDED_EFFECTFUL` allowlist (`sys_exit`, `time_*`, `console_*`, `logging_*`, `input`, `random*`), then assert `EFFECTFUL_BUILTINS ⊆ NEEDS ∪ UNGUARDED_EFFECTFUL`. A prefix list cannot fail on a new name.
+
+3. [MAJOR] src/capability.rs:186 with src/lib.rs:743 — `--allow-env` is documented as "parsed and accepted … but is inert in this phase" (src/capability.rs:18 and the REPORT's "Known gaps" section), and it is not inert. `is_empty()` counts `self.env`, so `--allow-env` makes the sandbox non-empty, and src/lib.rs:743 installs it — flipping the process out of compatibility mode into deny-by-default, where `files.read`, `files.write` and `network.*` are all refused. `rb run --allow-env prog.rb` therefore silently removes filesystem and network access from a program that had it, while the flag claims to grant nothing. — Fix: either exclude `env` from `is_empty()` until an env-reading builtin exists, or correct the doc/REPORT to say that any flag activates deny-by-default and `--allow-env` alone denies read/write/net. Missing test: `edge_allow_env_alone_does_not_deny_files` (the existing `edge_allow_env_flag_is_accepted_and_inert` only proves the flag parses, per the REPORT's Tests-added table).
+
+4. [MINOR] src/capability.rs:313-319 — `lexical_absolute` refuses *any* path containing a `..` component, including one that stays inside the granted root, and reports it as "it contains a '..' segment that could escape the paths granted by …". So `files.read("data/sub/../notes.txt")` under `--allow-read=data` is denied with a message that is factually wrong about that path, and a program that computes a path with a redundant `..` is refused. — Fix: fold `..` lexically first and reject only if the folded result leaves the roots (the roots are already canonicalized), or at least reword the message to say `..` segments are never accepted inside a scoped grant.
+
+5. [MINOR] src/capability.rs:335 with 259-267 — the symlink-walk depth cap of 40 is surfaced as `PermissionError: … its real path cannot be resolved: too many levels of symbolic links`, i.e. a genuine filesystem condition is reported to the program as a permission denial with the capability named, which is not what happened. — Fix: let `canonicalize_for_scope`'s `io::Error` propagate as an `Io`/plain `Runtime` error rather than wrapping every failure in `PermissionError:`.
+
+6. [MINOR] src/capability.rs:113 — `grant` resolves and canonicalizes the scoped path *before* the `if *self == Scope::All { return Ok(()) }` early-out, so `--allow-read --allow-read=<path-that-cannot-be-resolved>` fails the whole run on a grant that would have been a no-op. The early-out belongs before the resolution. — Fix: move the `Scope::All` check above the `crate::path::resolve` call.
+
+REVIEW VERDICT: FINDINGS 6
