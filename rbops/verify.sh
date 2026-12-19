@@ -366,15 +366,11 @@ if [ -f "tests/differential_test.rs" ] && [ -f "tests/bootstrap_selfhost_test.rs
       esac
       _fast_args+=(--test "$_tn")
     done
-    cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 & _p1=$!
-    cargo test --test differential_test >/tmp/test.diff.log 2>&1 & _p2=$!
-    cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 & _p3=$!
-    cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 & _p4=$!
     _trc=0
-    wait "$_p1" || _trc=1
-    wait "$_p2" || _trc=1
-    wait "$_p3" || _trc=1
-    wait "$_p4" || _trc=1
+    timeout 3600 cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 || _trc=1
+    timeout 3600 cargo test --test differential_test >/tmp/test.diff.log 2>&1 || _trc=1
+    timeout 3600 cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 || _trc=1
+    timeout 3600 cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 || _trc=1
     cat /tmp/test.fast.log /tmp/test.diff.log /tmp/test.self.log /tmp/test.ship.log >> /tmp/test.log 2>/dev/null || true
     if [ "$_trc" -eq 0 ]; then
       PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
