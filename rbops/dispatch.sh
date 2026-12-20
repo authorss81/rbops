@@ -1241,7 +1241,7 @@ TPL
 # and select are real minutes that are not the agent's, and charging them to the
 # budget is how a watchdog fires on an attempt that has barely begun.
 RBOPS_ATTEMPT_START="$(date +%s)"
-if [ "${resumed:-0}" -eq 1 ] && [ "$(in_project git rev-parse HEAD 2>/dev/null || echo "")" != "$base" ]; then
+if [ "${resumed:-0}" -eq 1 ] && { [ "$(in_project git rev-parse HEAD 2>/dev/null || echo "")" != "$base" ] || [ -n "$(in_project git status --porcelain 2>/dev/null)" ]; }; then
   export RBOPS_ALLOW_CLEAN_RESUME=1
 else
   unset RBOPS_ALLOW_CLEAN_RESUME
