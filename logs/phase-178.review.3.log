@@ -1,0 +1,47 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core changed file — `src/value.rs` — since it holds the new `structural_eq` and the iterative `Drop`.
+[0m✱ [0mGrep "structural_eq|fn eq|impl PartialEq|impl Drop|queue_scope|fn drop" [90min src/value.rs · 32 matches[0m
+[0m✱ [0mGrep "into_inner|fn drop|Strong|compare_exchange" [90min src/intrusive.rs · 5 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the new `structural_eq`, `queue_scope`, and the iterative `Drop`.
+[0m→ [0mRead src/value.rs [90m[offset=500, limit=200][0m
+[0m→ [0mRead src/value.rs [90m[offset=700, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the runtime side — `equality`, `find_mixed_kinds`, and the pair budget.
+[0m✱ [0mGrep "fn equality|fn membership|fn find_mixed_kinds|fn group_value_hash|SCAN|2_000_000|budget|fn deques_equal" [90min src/runtime.rs · 41 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=110, offset=795][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=150, offset=660][0m
+> reviewer · deepseek-v4.1-flash-free
+Two suspicious areas: the pair budget being charged for the *paired* prefix, and the new `Shared::into_inner` unsafe path. Let me check both plus `group_value_hash`.
+[0m→ [0mRead src/intrusive.rs [90m[limit=70, offset=270][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=70, offset=595][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=110, offset=2455][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me verify `CycleCell::into_inner` bookkeeping (the dismantle path bypasses `ValueKind`'s normal drop) and whether the new tests pin the budget behavior.
+[0m✱ [0mGrep "fn edge_|assert|2_000_001|budget|MAX_MIXED" [90min tests/phase_178_structural_equality_test.rs · 58 matches[0m
+[0m✱ [0mGrep "struct CycleCell|impl.*CycleCell|fn into_inner|fn new\(|registry|fn get\(" [90min src/value.rs · 75 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me verify `SmallList::identity` (the fast-path equality key) and `node_identity`'s use, since a shared/constant identity would make distinct lists compare equal.
+[0m✱ [0mGrep "fn identity" [90min src/value.rs · 1 match[0m
+[0m→ [0mRead src/value.rs [90m[limit=60, offset=1400][0m
+> reviewer · deepseek-v4.1-flash-free
+I've hit the tool budget. Synthesizing what I traced.
+
+**What I verified by reading:** the new `structural_eq` walk (`src/value.rs:737-899`), the iterative `Drop`/`dismantle` (`src/value.rs:508-652`), `Shared::into_inner` (`src/intrusive.rs:283-305`), the rewritten `find_mixed_kinds`/`queue_unpaired`/pair budget (`src/runtime.rs:660-856`), `equality`/`membership` (`src/runtime.rs:601-651`), and `group_value_hash` (`src/runtime.rs:2466-2564`).
+
+```
+FINDINGS:
+1. [MAJOR] src/runtime.rs:834 — the 2,000,000-pair scan budget is charged for the *index-aligned prefix*, not just the unpaired tail. `for index in (0..common).rev() { push_mixed_pair(&mut work, (&a[index], &b[index]), &mut budget)?; }` decrements the budget once per *paired* element, and `push_mixed_pair` (src/runtime.rs:699) returns `Err(MIXED_KIND_SCAN_LIMIT)` when it hits zero. So `[x] * 2_000_001 is [y] * 2_000_001` — two lists with **zero** unpaired elements, whose answer is already determined — is refused with `"Cannot compare these values: too many unpaired elements to scan for mixed kinds"` (src/runtime.rs:663-664), a message that describes a situation that does not exist. `structural_eq` itself answers this same comparison without scanning at all (src/value.rs:775 checks length, then zips), so `is` and the underlying `Value == Value` now disagree. This is an error regression: the recursive predecessor queued the same pairs but had no budget and answered `yes`. No test pins the equal-length-prefix case — `edge_unpaired_container_scan_reports_a_clean_limit_error` only covers the genuinely unpaired cross product, so the regression is unpinned on either side. Fix: charge the budget only inside `queue_unpaired`/the unpaired cross product (or start the budget after the prefix), and reword the message to name what actually overflowed. VERIFIED: traced src/runtime.rs:699-702 (`if *budget == 0 { return Err(...) }`), 807 (`budget = MAX_MIXED_KIND_PAIRS`), 827-836 (prefix loop calls `push_mixed_pair` per paired index) — with `common == 2_000_001` the 2,000,001st call sees `budget == 0`.
+
+2. [MAJOR] src/runtime.rs:731 — the "linear tail queue" collapses repeated *scalar* kinds but keeps **every** container, so the unpaired cross product stays quadratic exactly where it is most likely to be hit: `if matches!(tag, 4..=6) { kept.push(item); }` keeps all containers, and src/runtime.rs:756-771 pairs each one with *every* element of the other list. `[record] * 1_000 is [record] * 3_000` therefore queues 2,000 × 1,000 = 2,000,000 pairs and refuses with a hard `Runtime` error instead of answering `no` — a comparison of two record lists of different lengths, which is ordinary data-processing code (the repo ships `csv.parse`), and which previously answered `no`. The collapse is sound for scalars precisely because `direct_mixed_kinds` (src/runtime.rs:633-643) depends only on the top-level kind; the same argument holds for containers (`(kind, object name)` is all `find_mixed_kinds`'s match arm at 820-853 needs), so keeping one representative per `(kind, name)` would make the tail linear and this class of input never reach the budget. Fix: collapse containers by `(mixed_kind_tag, object name)` like scalars rather than pushing every element.
+
+3. [MAJOR] src/runtime.rs:2466 — `group_value_hash` still has no cycle guard while this same phase made `Value` equality coinductive (src/value.rs:728-732: "A pair of containers already being compared is assumed equal when it is reached again"). The phase therefore ships two traversals that disagree on termination for the identical value: `structural_eq` answers `true` for a host-built cycle, `group_value_hash` (`HashTask::Visit` at 2471 re-pushing `item.clone()` at 2490) never terminates and grows `tasks`/`results` without bound. Any path that hashes a value it just compared — `collections.counter`, duplicate-key detection, `lru_cache` keys — hangs and exhausts memory rather than erroring. `phases/phase-178/FINDINGS.md` records this honestly, but the REPORT's "What changed" row for `src/runtime.rs` claims the hashing walk was rewritten, and the phase title is "Stable Hashing", so this is in the definition of done, not out of scope. A cheap guard (a visited `node_identity` set, or a depth cap returning a clean `Runtime` error) makes it terminate even if the canonical hash is deferred. What would settle it: a test hashing a host-built cycle and asserting a clean error instead of a hang.
+
+4. [MINOR] src/value.rs:512 — `if Arc::strong_count(&handle) > 1 { drop(handle); return; }` duplicates a decision `dismantle` makes again at src/value.rs:554 (`Arc::into_inner(handle)`). Between the check and the take, the count can change, so the guard buys nothing except an extra atomic load on every `Value` drop; `Arc::into_inner` alone would give the same behaviour and one fewer racy read. Not a correctness bug on a single thread, but the check reads as if it were load-bearing when it is not.
+
+5. [MINOR] src/value.rs:742 — the visited set is documented as "created lazily … so a comparison of scalars … never allocates it", but for any container comparison it inserts one `(usize, usize)` per container pair with no upper bound (src/value.rs:858-861). Comparing two lists of 2,000,000 records builds a 2,000,000-entry `HashSet` plus 2,000,000 cloned child `Value`s in `work` (src/value.rs:781) — unbounded memory for an acyclic value that needs no cycle bookkeeping at all. A depth cap or a "only start tracking after N containers" threshold would keep the common wide case linear in the input with a small constant.
+```
+
+REVIEW VERDICT: FINDINGS 5

@@ -1,0 +1,3651 @@
+[0m
+> build · deepseek-v4.1-flash-free
+I'll start by reproducing the finding.
+[0m$ [0msed -n 620,660p docs/FUTURE_ROADMAP_AND_DEFERRED.md
+- **Target Flaws**: Multi-byte emoji slicing, combining accent corruption, shallow list copies, and non-deterministic map iteration orders.
+
+### Phase 174: Systems, Network, VFS & Concurrency Audit
+- **Modules**: `files`, `path`, `vfs`, `network`, `logging`, `crypto`, `cli`.
+- **Target Flaws**: Unbuffered large file reads, socket timeout leaks, unmasked secrets in error messages, and cross-platform path separator inconsistencies.
+
+### Phase 175: Unicode Grapheme Cluster & Scalar Slicing Rigor
+- **Goal**: Upgrade string operations (`split`, `slice`, `length`, `at`) from naive UTF-8 byte or code unit indexing to **Unicode Extended Grapheme Clusters**.
+- **Why**: Prevents corrupting multi-byte emoji sequences (👨‍👩‍👧‍👦), accented characters (é formed by `e` + combining acute), and non-Latin scripts.
+
+### Phase 176: Control Flow Unwinding Integrity, Early Return & Parser Depth Remediation
+- **Goal**: Implement complete call-frame unwinding for `give back` / `return` across `if`, `while`, `for`, `repeat`, and `try/finally` blocks in the tree-walking interpreter ([`src/interpreter.rs`](file:///c:/Users/USER/3D%20Objects/wsl/redblue/src/interpreter.rs)), enforce per-iteration loop variable lexical binding isolation, and make `bootstrap/compiler.rb`'s `parse_statements` iterative.
+- **Why (Verified Findings)**:
+  - **Phase 006 Findings §5 & Phase 073 Findings §1**: `give back` inside an `if` block or loop yields a statement value but does not leave the enclosing block; execution falls through to whatever follows. The tree-walker must propagate an unwinding signal (`return_value: Option<Value>`) across statement blocks, halting iterations immediately while preserving `finally` execution.
+  - **Eliminating Go/Python Late-Binding**: Loop variables in `for each` and `repeat` are re-bound per iteration so closures do not mistakenly capture a single mutating pointer.
+  - **Phase 074 Findings §1 (1,000+ Stmt Scale)**: Compiling a flat program with $\ge 1,000$ sequential statements fails with `RuntimeError: Maximum call depth of 1000 reached while calling 'token_kind'`. Iterative parsing ensures large generated sources compile cleanly without requiring an arbitrary increase in the runtime recursion limit.
+
+### Phase 177: Streaming Large-File I/O & Zero-Copy Iterators
+- **Goal**: Introduce memory-mapped and streaming line iterators (`files.stream_lines`, `files.stream_bytes`) alongside the existing `files.read`.
+- **Why**: Prevents out-of-memory crashes when processing multi-gigabyte server logs or CSV datasets.
+
+### Phase 178: Structural Deep Equality & Cycle-Safe Hashing
+- **Goal**: Guarantee that equality (`==`) and hashing over recursive records, nested lists, and objects terminate cleanly with cycle detection.
+- **Why**: Prevents runtime stack overflow panics when comparing self-referential or cyclic data structures.
+
+### Phase 179: Explicit Numeric Boundary Safety & BigInt Promotion
+- **Goal**: Formalize the numeric threshold where numbers transition past $2^{53}$ (`MAX_EXACT_INT`).
+- **Behavior**: Refuse silent float roundoff of integers past $2^{53}$ unless explicitly converted, or seamlessly promote large whole numbers to an exact arbitrary-precision integer (`BigInt`) representation.
+
+### Phase 180: Documentation Drift, Parameter Order & Standard Library Consistency Normalization
+- **Goal**: Strict audit of all 24+ standard library modules to guarantee standard parameter order (`target, pattern` or `collection, predicate`) across all methods, and correct normative documentation drift recorded in the master ledger (starting with the stale `docs/BYTECODE.md` format version).
+- **Why**: Completely avoids the PHP/C "argument order lottery" where developers must constantly look up whether `needle` or `haystack` comes first, and prevents readers of normative documents from following an obsolete specification.
+
+---
+
+### 14.2 The Dependency Invariant: Why Remediations Must Precede Optimization and Bootstrapping
+
+A critical architectural question is: **If the shallow implementation audits (Phases 172–174) discover new bugs, can remediation phases be scheduled after the speedup (Phases 186–193) or bootstrapping (Phase 201) passes?**
+
+**The Answer is Strictly NO. All remediations must precede optimization and bootstrapping.**
+[0m$ [0mgrep -n "PartialEq\|fn eq\|impl PartialEq" src/value.rs | head -50
+227:impl PartialEq for FunctionValue {
+228:    fn eq(&self, other: &Self) -> bool {
+549:impl PartialEq for Value {
+550:    fn eq(&self, other: &Self) -> bool {
+877:impl PartialEq for SmallString {
+878:    fn eq(&self, other: &Self) -> bool {
+903:impl PartialEq<str> for SmallString {
+904:    fn eq(&self, other: &str) -> bool {
+909:impl PartialEq<&str> for SmallString {
+910:    fn eq(&self, other: &&str) -> bool {
+915:impl PartialEq<String> for SmallString {
+916:    fn eq(&self, other: &String) -> bool {
+1278:impl PartialEq for SmallList {
+1279:    fn eq(&self, other: &Self) -> bool {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 540,620p src/value.rs
+/// made by `collections` compare by the items they hold, in order.
+///
+/// A deque's `front` and `back` are persistent stack trees, and the same
+/// sequence can be split across them differently depending on how it was built.
+/// Comparing those fields structurally would make a deque from
+/// `collections.deque([1, 2])` unequal to one made by two `push_right` calls,
+/// leaking the construction history through `is`, `==`, Counter keys and
+/// `collections.get`. The runtime answers the logical comparison; an object that
+/// is not a well-formed deque falls back to the structural rule below.
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.kind(), other.kind()) {
+            (ValueKind::Nothing, ValueKind::Nothing) => true,
+            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+            (ValueKind::List(left), ValueKind::List(right)) => left == right,
+            (ValueKind::Record(left), ValueKind::Record(right)) => left == right,
+            (ValueKind::Object(object), ValueKind::Text(text)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+            }
+            (ValueKind::Text(text), ValueKind::Object(object)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+            }
+            (ValueKind::Object(left), ValueKind::Object(right)) => {
+                if left.name == "deque" && right.name == "deque" {
+                    if let Some(equal) = crate::runtime::deques_equal(self, other) {
+                        return equal;
+                    }
+                }
+                left.name == right.name && left.fields == right.fields
+            }
+            (ValueKind::Function(left), ValueKind::Function(right)) => left == right,
+            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Storage a list or a record's contents live in, shared rather than owned.
+///
+/// This is the one place Redblue's value semantics are implemented, and the
+/// reason a *copy* of a list is not a *traversal* of it. Every value a program
+/// binds is copied when it is read — a variable read, an argument, a returned
+/// value — and with an owned `Vec` each of those copies walked the whole list,
+/// so a loop that indexes a list of n cost n per index and a loop that appended
+/// to one cost n per append. Redblue has no way to observe the difference: an
+/// append still produces a new list for every other binding to see, because
+/// [`Arc::make_mut`] copies whenever the storage is shared and only writes
+/// through when the value holds the last handle.
+///
+/// The rule that keeps the meaning of a program unchanged is therefore: **read
+/// by cloning the handle, write through [`Shared::make_mut`] and never through
+/// `&mut`**. A `&mut Vec` reaching an element of a shared list is the one way
+/// to make a change a program cannot see through the name it made it with.
+///
+/// [`Shared`] is the runtime's intrusive reference-counted handle (see
+/// [`crate::intrusive`]): its control block is a header embedded immediately
+/// before the payload, so [`Shared::is_unique`] is one atomic load beside the
+/// data rather than a second pointer hop.
+pub use crate::intrusive::Shared;
+
+/// How many bytes a [`SmallString`] can hold without allocating.
+pub const SMALL_STRING_CAPACITY: usize = 24;
+
+/// How many items a [`SmallList`] can hold without allocating.
+///
+/// Two is the largest inline list that fits in the same 24-byte payload a text
+/// value uses. A four-item array would be 32 bytes and would push
+/// `size_of::<ValueKind>()` from 32 to 40, growing *every* scalar allocation
+/// (a bare number, `yes`, `nothing`) to make short lists cheaper. This phase
+/// keeps the scalar footprint unchanged and inlines the two-item case instead.
+pub const SMALL_LIST_CAPACITY: usize = 2;
+
+/// A byte that never appears in valid UTF-8, used as the inline end marker.
+///
+/// An inline string stores its bytes first and fills the rest of the slot with
+/// this marker, so its length is the index of the first marker. Valid UTF-8
+[0m$ [0mgrep -rn "fn values_equal\|fn deep_equal\|fn eq_values" src/ | head -20
+(no output, exit code 0)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "cycle\|cyclic\|self-referential" src/value.rs | head -30
+211:    /// marks a cycle candidate for the automatic end-of-run pass.
+216:        remember_cycle_answer(cache, args, value);
+1107:    /// A process-unique address for cycle detection.
+1319:    /// cycle-capable node, so this always copies the variant into a fresh node
+1342:    /// Construction of a record, list or object does not register a cycle
+1343:    /// node. Such a value that is only built and read cannot close a cycle:
+1344:    /// every cycle needs an edge written after both endpoints exist, and the
+1350:    /// path that closes a cycle without `kind_mut`, so a function registers
+1356:            register_cycle_node(&value.0);
+1373:    /// Registers this value as a cycle node.
+1378:    /// cycle on a node other bindings already share. The host must call it
+1381:    pub fn register_cycle_candidate(&self) {
+1382:        register_cycle_node(&self.0);
+1511:/// A cell whose contents only [`collect_cycles`] mutates through a shared
+1546:/// cycle collection when the borrow ends.
+1551:/// a guard that published a cycle-capable node also arms the next end-of-run
+1552:/// pass. A write can close a cycle on the node it just installed, and that
+1553:/// cycle may then lose its last outside binding through a path that never calls
+1556:/// that could close the cycle, means those paths cannot hide a cycle behind the
+1581:        let cycle_capable = is_cycle_node(self.value.kind());
+1582:        register_cycle_node(&self.value.0);
+1583:        if cycle_capable {
+1584:            // A write can close a cycle, and the cycle can then be torn down
+1587:            mark_cycle_candidate();
+1614:/// The cycle registry for one thread.
+1621:/// program whose first write closes a cycle does not allocate just to remember
+1622:/// it. A thread that mutates more cycle-capable values than
+1656:    /// thread, remembering every cycle-capable value ever created rather than
+1701:/// A `Value` is `Send`, so a cycle built on one thread can be moved to another
+1724:/// the creating thread exits and make a cycle moved to another thread invisible
+[0m$ [0msed -n 1270,1300p src/value.rs; grep -n "pub struct Record\|type Record\|Record =" src/value.rs | head -20
+}
+
+impl FromIterator<Value> for SmallList {
+    fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
+        SmallList::from_values(values)
+    }
+}
+
+impl PartialEq for SmallList {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl fmt::Debug for SmallList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallList {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// The hidden binding a method call puts beside `this`, holding the name of
+/// the object type the receiver is an instance of.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rln "cycle" tests/ | head -20
+tests/repl_test.rs
+tests/text_utilities_test.rs
+tests/ffi_test.rs
+tests/object_model_test.rs
+tests/memory_model_test.rs
+tests/phase_153_cycle_collector_test.rs
+tests/test_object_model.rb
+tests/bytecode_vm_test.rs
+tests/phase_155_intrusive_rc_test.rs
+tests/discovery_test.rs
+tests/phase_152_small_value_test.rs
+[0m$ [0mgrep -rn "cycle" tests/*.rs | grep -i "fn \|create\|self" | head -30
+tests/bytecode_vm_test.rs:4426:        "the declaration itself is the cycle, so it is refused before its body runs"
+tests/memory_model_test.rs:63:fn a_reference_cycle_never_reaches_zero() {
+tests/memory_model_test.rs:84:fn a_weak_handle_can_break_the_scaffolding_cycle() {
+tests/object_model_test.rs:392:fn edge_self_extending_object_is_a_reported_cycle() {
+tests/object_model_test.rs:524:fn edge_object_a_nested_declaration_extending_its_own_name_is_a_cycle() {
+tests/phase_153_cycle_collector_test.rs:61:fn self_cycle() -> (Value, SharedWeak<Fields>) {
+tests/phase_153_cycle_collector_test.rs:67:    let closure = closure_capturing("self_cycle", captured);
+tests/phase_153_cycle_collector_test.rs:74:/// self-cycle through the record's already-owned field map.
+tests/phase_153_cycle_collector_test.rs:85:/// two-record or self-capturing cycle. A host embedding the runtime, or a future
+tests/phase_153_cycle_collector_test.rs:149:fn two_record_cycle() -> (Value, Value, SharedWeak<Fields>, SharedWeak<Fields>) {
+tests/phase_153_cycle_collector_test.rs:168:fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
+tests/phase_153_cycle_collector_test.rs:202:fn edge_self_cycle_is_reclaimed_by_trial_deletion() {
+tests/phase_153_cycle_collector_test.rs:204:    let (record, watch) = self_cycle();
+tests/phase_153_cycle_collector_test.rs:211:        "the self-cycle's field storage must be freed, not left alive by its own reference"
+tests/phase_153_cycle_collector_test.rs:216:fn edge_cycle_created_on_a_finished_thread_is_collected() {
+tests/phase_153_cycle_collector_test.rs:221:    let record = std::thread::spawn(|| self_cycle().0)
+tests/phase_153_cycle_collector_test.rs:231:        "a cycle created on a thread that has since exited must still be collected"
+tests/phase_153_cycle_collector_test.rs:236:fn edge_cycle_orphaned_on_a_finished_thread_is_collected() {
+tests/phase_153_cycle_collector_test.rs:242:        let (record, watch) = self_cycle();
+tests/phase_153_cycle_collector_test.rs:264:fn edge_collected_cycle_from_a_finished_thread_cannot_be_upgraded() {
+tests/phase_153_cycle_collector_test.rs:266:    let record = std::thread::spawn(|| self_cycle().0)
+tests/phase_153_cycle_collector_test.rs:278:fn edge_two_record_cycle_is_reclaimed() {
+tests/phase_153_cycle_collector_test.rs:362:fn edge_deep_cycle_is_reclaimed_without_recursion() {
+tests/phase_153_cycle_collector_test.rs:381:fn integration_tree_walk_run_reclaims_a_dropped_cycle() {
+tests/phase_153_cycle_collector_test.rs:387:    let (record, watch) = self_cycle();
+tests/phase_153_cycle_collector_test.rs:413:fn edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end() {
+tests/phase_153_cycle_collector_test.rs:423:    let (record, watch) = self_cycle();
+tests/phase_153_cycle_collector_test.rs:449:fn edge_cycle_rooted_only_in_an_unshared_record_is_collected_at_run_end() {
+tests/phase_153_cycle_collector_test.rs:458:    let (record, watch) = self_cycle();
+tests/phase_153_cycle_collector_test.rs:486:fn edge_cycle_rooted_only_in_an_unshared_list_cannot_be_revived() {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 1,110p tests/phase_153_cycle_collector_test.rs
+//! Phase 153 — structural cycle-break collection for reference-counted records.
+//!
+//! A record can reach itself through a field that holds a function value whose
+//! captured scope holds the record again. Value semantics copies on read, so a
+//! graph with a cycle is built deliberately; the collector must reclaim it
+//! without a tracing GC and without recursing down a deep chain.
+//!
+//! Everything is observed through `SharedWeak<Fields>`, so a test can tell that the
+//! storage was actually freed instead of merely becoming unreachable. No test
+//! reads a wall clock, the network or the filesystem.
+
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
+
+use redblue::intrusive::SharedWeak;
+use redblue::parser::Stmt;
+use redblue::{collect_cycles, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind};
+
+/// Serialises the tests in this file.
+///
+/// The cycle registry is process-wide, so a collector run by one test can walk a
+/// value another test is still building with the raw-map `force_insert` escape
+/// hatch. Running the tests one at a time keeps those writes from racing a
+/// reader on another test thread; the production code has no such
+/// unsynchronised writer.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The fields storage behind a record value.
+fn fields_of(value: &Value) -> &Shared<Fields> {
+    match value.kind() {
+        ValueKind::Record(fields) => fields,
+        other => panic!("expected a record, got {other:?}"),
+    }
+}
+
+/// A function value that closes over one scope.
+fn closure_capturing(name: &str, captured: Fields) -> Value {
+    let body = Arc::new(Vec::<Stmt>::new());
+    let scopes = Arc::new(vec![captured]);
+    Value::Function(Box::new(FunctionValue::new(
+        name.to_string(),
+        Vec::new(),
+        FunctionBody::Statements(body),
+        scopes,
+    )))
+}
+
+/// Build `record.self` back to `record` through a captured closure and return
+/// the weak handle that observes whether the record's fields were freed.
+///
+/// The edge goes through [`force_insert`] rather than [`Value::set_field`]:
+/// capturing `record` makes the node shared, so `set_field` would copy the
+/// field map and leave the closure pointing at the pre-copy node instead of at
+/// the record that holds it. Inserting through the node's owned map closes the
+/// cycle on the same node the closure captured.
+fn self_cycle() -> (Value, SharedWeak<Fields>) {
+    let record = Value::record(Fields::new());
+    let watch = Shared::downgrade(fields_of(&record));
+
+    let mut captured = Fields::new();
+    captured.insert("record".to_string(), record.clone());
+    let closure = closure_capturing("self_cycle", captured);
+    force_insert(&record, "self", closure);
+
+    (record, watch)
+}
+
+/// Adds a `name` field holding a closure that captures `record`, closing a
+/// self-cycle through the record's already-owned field map.
+fn add_self_capture(record: &mut Value, name: &str) {
+    let mut captured = Fields::new();
+    captured.insert("record".to_string(), record.clone());
+    let closure = closure_capturing(name, captured);
+    force_insert(record, name, closure);
+}
+
+/// Writes a field through the map a record already owns.
+///
+/// The language surface deliberately copies before writing, so it cannot build a
+/// two-record or self-capturing cycle. A host embedding the runtime, or a future
+/// FFI edge, can, so the collector must survive the shape. This is the one place
+/// the tests step past copy-on-write: the value may also be held by a clone in
+/// a captured scope, but the whole test is single-threaded and no map is
+/// borrowed across the call.
+fn force_insert(value: &Value, name: &str, item: Value) {
+    let fields = Shared::as_ptr(fields_of(value)) as *mut Fields;
+    // SAFETY: this test is the only thread touching the record, and the map is
+    // not borrowed across the call. Writing through the owned map instead of
+    // copying is what lets the inserted edge land on the node a captured clone
+    // still points at.
+    unsafe {
+        (*fields).insert(name.to_string(), item);
+    }
+    // The runtime's own writes register through `kind_mut`; this escape hatch
+    // steps past the guard to keep the shared node's identity, so it must
+    // register the node it wrote through.
+    value.register_cycle_candidate();
+}
+
+/// The fields storage behind an object value.
+fn object_fields_of(value: &Value) -> &Shared<Fields> {
+    match value.kind() {
+        ValueKind::Object(object) => &object.fields,
+        other => panic!("expected an object, got {other:?}"),
+    }
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 200,260p src/value.rs
+pub fn cached(&self, args: &[Value]) -> Option<Value> {
+        let cache = self.cache.get()?;
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.get(args)
+    }
+
+    /// Records `value` as this function's answer for `args`.
+    ///
+    /// A remembered answer can point back at this function, so filling a cache
+    /// marks a cycle candidate for the automatic end-of-run pass.
+    pub fn remember(&self, args: &[Value], value: Value) {
+        let Some(cache) = self.cache.get() else {
+            return;
+        };
+        remember_cycle_answer(cache, args, value);
+    }
+}
+
+/// Two function values are the same function when they were declared with the
+/// same name and parameters and closed over equal bindings.
+///
+/// The body is not compared: `Stmt` has no equality, and every function value
+/// built by one declaration shares that body anyway. Under capture-by-value two
+/// closures from the same declaration over equal environments are the same
+/// function value, which is what comparing them answers.
+impl PartialEq for FunctionValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.params == other.params && self.captured == other.captured
+    }
+}
+
+/// Drops every `lru_cache` answer reachable from `value`.
+///
+/// A run starts with empty memories even when the VM still holds a function it
+/// declared in an earlier run. The caches live in the function values now, so
+/// clearing them means walking the bindings a program can still reach rather
+/// than clearing one table on the VM.
+pub fn reset_caches(value: &Value) {
+    let mut seen = std::collections::HashSet::new();
+    reset_caches_in(value, &mut seen);
+}
+
+fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
+    match value.kind() {
+        ValueKind::Function(function) => {
+            if !seen.insert(function.id) {
+                return;
+            }
+            function.reset_cache();
+            for scope in function.captured.iter() {
+                for captured in scope.values() {
+                    reset_caches_in(captured, seen);
+                }
+            }
+        }
+        ValueKind::List(items) => {
+            for item in items.iter() {
+                reset_caches_in(item, seen);
+            }
+[0m$ [0mgrep -rn "impl PartialEq for Fields\|pub type Fields\|struct Fields" src/*.rs | head
+src/value.rs:24:pub type Fields = IndexMap<String, Value>;
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "fn values_equal\|fn is_equal\|== Value\|Value::eq\|left == right" src/interpreter.rs src/bytecode/*.rs src/runtime.rs 2>/dev/null | head -30; grep -rn "NaN\|nan" SPEC.md | head -20
+src/runtime.rs:608:    let equal = left == right;
+src/runtime.rs:2073:        _ => left == right,
+src/runtime.rs:2749:            (Some(left), Some(right)) if left == right => {}
+200:unknown, so an unannotated program behaves exactly as before. See "Explicit
+310:1. **A number is always finite.** `NaN`, `infinity` and `-infinity` cannot
+1403:set occurrences to text.count("banana", "a")  // 3
+1931:It does **not** support date and time values, non-finite floats (`inf`, `nan`),
+2161:set stamp to time.now()                  // a record: seconds, nanoseconds
+2170:`time.now()` is a record of `seconds` and `nanoseconds` since
+2255:`minute`, `second`, `nanosecond`, and `weekday` (Monday is `1`, Sunday is `7`). The components
+2257:the last day, hour and minute), `total_seconds`, and `nanoseconds`. A negative
+2259:`-1` and its `nanoseconds` is `-500000000`; the components sum to
+2294:| fraction | `2024-02-29T23:59:58.123456789` | the fraction is kept to the nanosecond |
+2403:failure rather than stored as `NaN` or infinity, so an overflowing product cannot
+[0m$ [0mls src/; grep -rn "pub fn equals\|fn structural" src/*.rs | head
+analyzer.rs
+bootstrap.rs
+bundle.rs
+bytecode
+capability.rs
+cli.rs
+debug_cli.rs
+debugger.rs
+decimal.rs
+doc.rs
+error.rs
+failure.rs
+ffi.rs
+formats.rs
+formatter.rs
+interpreter.rs
+intrusive.rs
+lexer.rs
+lib.rs
+linter.rs
+logging.rs
+lsp.rs
+main.rs
+manifest.rs
+matrix.rs
+parser.rs
+path.rs
+project.rs
+repl
+runtime.rs
+statistics.rs
+stdlib.rs
+suggest.rs
+testing
+tui.rs
+upgrade.rs
+value.rs
+vfs.rs
+wasm.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 2030,2090p src/runtime.rs
+self.entries.push((args.to_vec(), value));
+    }
+}
+
+/// Whether two argument lists are the same `lru_cache` key.
+///
+/// The language's `is` compares two function values by name, parameters and
+/// captured bindings, because two closures from one declaration over equal
+/// environments are interchangeable. A cache key cannot use that equality: two
+/// different declarations can produce functions with the same name, parameters
+/// and captures but different bodies, and one must never answer from the
+/// other's entry. A function in a key is therefore matched by its identity, and
+/// the rule reaches through lists and records because a function can be an
+/// item or a field. Every other kind of value keeps the language's equality.
+fn cache_key_eq(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| cache_value_eq(a, b))
+}
+
+fn cache_value_eq(left: &Value, right: &Value) -> bool {
+    match ((left).kind(), (right).kind()) {
+        (ValueKind::Function(a), ValueKind::Function(b)) => a.id == b.id,
+        (ValueKind::List(a), ValueKind::List(b)) => cache_key_eq(a, b),
+        (ValueKind::Record(a), ValueKind::Record(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(name, value)| {
+                    b.get(name)
+                        .is_some_and(|other| cache_value_eq(value, other))
+                })
+        }
+        (ValueKind::Object(a), ValueKind::Object(b)) => {
+            if a.name == "deque" && b.name == "deque" {
+                if let Some(equal) = deque_cache_equal(left, right) {
+                    return equal;
+                }
+            }
+            a.name == b.name
+                && a.fields.len() == b.fields.len()
+                && a.fields.iter().all(|(name, value)| {
+                    b.fields
+                        .get(name)
+                        .is_some_and(|other| cache_value_eq(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+/// A `take`/`skip` count as a whole number of items.
+///
+/// A positive count that is not a whole number is refused rather than silently
+/// truncated: there is no such thing as "the first 1.9 items", and rounding
+/// would make the caller's arithmetic disappear without a word. The ends are
+/// clamped rather than refused: a negative count is zero and a count past the
+/// end is the whole list, which is what makes `take(xs, 0)` empty and
+/// `skip(xs, 999)` empty without either being an error. A count that is not a
+/// finite number is refused, because `NaN` and an infinity have no place in
+/// "the first n items".
+fn iteration_count(name: &str, count: f64, span: Span) -> Result<usize> {
+    if !count.is_finite() {
+        return Err(Error::Runtime(
+            format!("{name} requires a finite number of items, got {count}"),
+[0m$ [0msed -n 560,640p src/runtime.rs
+with_article(left),
+            with_article(right)
+        ),
+        span,
+    )
+}
+
+/// `date + duration` and `duration + date`, refusing a span that leaves the
+/// calendar.
+fn date_add(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> {
+    date.checked_add_signed(delta)
+        .map(|d| Value::Date(Box::new(d)))
+        .ok_or_else(|| {
+            Error::Runtime(
+                "The date is too far from the calendar this language can name".to_string(),
+                span,
+            )
+        })
+}
+
+/// `date - duration`, refusing a span that leaves the calendar.
+fn date_sub(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> {
+    date.checked_sub_signed(delta)
+        .map(|d| Value::Date(Box::new(d)))
+        .ok_or_else(|| {
+            Error::Runtime(
+                "The date is too far from the calendar this language can name".to_string(),
+                span,
+            )
+        })
+}
+
+/// `is` and `is not`, refusing a date, duration or decimal mixed with a number.
+///
+/// Ordering already treats the kinds as incomparable, and equality is the same
+/// question: `date is 5` used to answer a silent `no`, which looks like a real
+/// answer to a program that compared the wrong kinds. The refusal names both
+/// kinds, exactly as ordering does, so a `try … catch error of Runtime` can
+/// report it. It reaches through lists, records and objects, because a list
+/// holding a decimal and one holding a number are just as mixed as their
+/// elements, and answering `no` there would hide the same mistake.
+fn equality(span: Span, left: Value, right: Value, negated: bool) -> Result<Value> {
+    if let Some((left_kind, right_kind)) = mixed_kinds(&left, &right) {
+        return Err(Error::Runtime(
+            format!("Cannot compare a {left_kind} with a {right_kind}"),
+            span,
+        ));
+    }
+    let equal = left == right;
+    Ok(Value::YesNo(if negated { !equal } else { equal }))
+}
+
+/// Whether `left` is one of the members, refusing only the decimal/number mix.
+///
+/// Membership asks whether a value equals an element, not whether the two are
+/// comparable in every kind: `date in [5, date]` has a `yes` answer even though
+/// `date is 5` is refused. The decimal/number mix is different because the
+/// phase that added decimals made every operation between them explicit, so a
+/// membership answer of `no` would hide a conversion the program did not write.
+fn membership(span: Span, left: &Value, item: &Value) -> Result<bool> {
+    if let Some((left_kind, right_kind)) = decimal_mixed_kinds(left, item) {
+        return Err(Error::Runtime(
+            format!("Cannot compare a {left_kind} with a {right_kind}"),
+            span,
+        ));
+    }
+    Ok(left == item)
+}
+
+/// The first pair of directly mixed kinds found at or below `left` and `right`.
+fn mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+    find_mixed_kinds(left, right, direct_mixed_kinds)
+}
+
+/// The first decimal/number mix found at or below `left` and `right`.
+fn decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+    find_mixed_kinds(left, right, direct_decimal_mixed_kinds)
+}
+
+fn direct_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+    match ((left).kind(), (right).kind()) {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 2090,2180p src/runtime.rs
+format!("{name} requires a finite number of items, got {count}"),
+            span,
+        ));
+    }
+    if count <= 0.0 {
+        return Ok(0);
+    }
+    if count.fract() != 0.0 {
+        return Err(Error::Runtime(
+            format!("{name} requires a whole number of items, got {count}"),
+            span,
+        ));
+    }
+    Ok(count.trunc() as usize)
+}
+
+/// The value `sort` compares for one item: the item itself, or the named field
+/// when a field was given.
+fn sort_key(span: Span, value: &Value, field: Option<&str>) -> Result<Value> {
+    let Some(field) = field else {
+        return Ok(value.clone());
+    };
+    let fields = match (value).kind() {
+        ValueKind::Record(fields) => fields,
+        ValueKind::Object(object) => &object.fields,
+        _ => {
+            return Err(Error::Runtime(
+                format!(
+                    "sort with a field requires records, but was given a {}",
+                    value.type_name()
+                ),
+                span,
+            ))
+        }
+    };
+    fields.get(field).cloned().ok_or_else(|| {
+        Error::Runtime(
+            format!("sort has no field '{field}' on a {}", value.type_name()),
+            span,
+        )
+    })
+}
+
+/// Whether `sort` has a natural ascending order for a value of this kind.
+fn sortable_kind(value: &Value) -> bool {
+    matches!(
+        (value).kind(),
+        ValueKind::Number(_)
+            | ValueKind::Text(_)
+            | ValueKind::YesNo(_)
+            | ValueKind::Decimal(_)
+            | ValueKind::Date(_)
+            | ValueKind::Duration(_)
+    )
+}
+
+/// The ascending order of two values of the same kind.
+///
+/// The caller has already refused a mixed list, so this compares like with
+/// like. `None` from `partial_cmp` cannot happen for a `Value::Number`, because
+/// `Value::number` refuses a non-finite number, but it is reported rather than
+/// treated as equal so a future value cannot sort by accident.
+fn sort_order(span: Span, left: &Value, right: &Value) -> Result<std::cmp::Ordering> {
+    let ordering = match ((left).kind(), (right).kind()) {
+        (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(b),
+        (ValueKind::Text(a), ValueKind::Text(b)) => Some(a.cmp(b)),
+        (ValueKind::YesNo(a), ValueKind::YesNo(b)) => Some(a.cmp(b)),
+        (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Some(
+            a.compare(**b)
+                .map_err(|message| Error::Runtime(message, span))?,
+        ),
+        (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(b)),
+        (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(b)),
+        _ => {
+            return Err(Error::Runtime(
+                format!("sort cannot order a {}", left.type_name()),
+                span,
+            ))
+        }
+    };
+    ordering.ok_or_else(|| Error::Runtime("sort cannot order these numbers".to_string(), span))
+}
+
+/// `sort(list)` and `sort(list, field)`, with a stable sort.
+///
+/// Rust's `sort_by` is stable, so two records sharing a field value keep the
+/// order they had in the input. A list that mixes kinds is refused by name
+/// instead of being ordered across kinds: there is no defensible answer to
+/// "is a text before a number", and inventing one would make the answer depend
+/// on the shape of the list rather than on its values.
+fn sorted_list(span: Span, items: &[Value], field: Option<&str>) -> Result<Value> {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "fn find_mixed_kinds" -A 40 src/runtime.rs
+659:fn find_mixed_kinds(
+660-    left: &Value,
+661-    right: &Value,
+662-    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+663-) -> Option<(&'static str, &'static str)> {
+664-    if let Some(found) = direct(left, right) {
+665-        return Some(found);
+666-    }
+667-    match ((left).kind(), (right).kind()) {
+668-        (ValueKind::List(a), ValueKind::List(b)) => find_list_mixed(a, b, direct),
+669-        (ValueKind::Record(a), ValueKind::Record(b)) => a.iter().find_map(|(name, value)| {
+670-            b.get(name)
+671-                .and_then(|other| find_mixed_kinds(value, other, direct))
+672-        }),
+673-        (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
+674-            a.fields.iter().find_map(|(name, value)| {
+675-                b.fields
+676-                    .get(name)
+677-                    .and_then(|other| find_mixed_kinds(value, other, direct))
+678-            })
+679-        }
+680-        _ => None,
+681-    }
+682-}
+683-
+684-/// Finds a mixed pair even when the two lists are different lengths.
+685-///
+686-/// A plain zip stops at the shorter list, so `[1, decimal] is [1]` compared only
+687-/// the first elements and answered `no` even though the decimal was mixed with
+688-/// the number on the other side. An unpaired element is checked against every
+689-/// element of the other list, so the mix is found wherever it sits.
+690-fn find_list_mixed(
+691-    a: &[Value],
+692-    b: &[Value],
+693-    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+694-) -> Option<(&'static str, &'static str)> {
+695-    for index in 0..a.len().max(b.len()) {
+696-        match (a.get(index), b.get(index)) {
+697-            (Some(a), Some(b)) => {
+698-                if let Some(found) = find_mixed_kinds(a, b, direct) {
+699-                    return Some(found);
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "pub struct SmallList" -A 60 src/value.rs
+972:pub struct SmallList {
+973-    repr: SmallListRepr,
+974-}
+975-
+976-const _: () = assert!(std::mem::size_of::<Shared<Vec<Value>>>() < SMALL_LIST_SLOT);
+977-
+978-impl SmallList {
+979-    /// A list holding `items`, inline when it is short enough.
+980-    pub fn new(items: Vec<Value>) -> Self {
+981-        if items.len() <= SMALL_LIST_CAPACITY {
+982-            Self::from_values(items)
+983-        } else {
+984-            Self::from_arc(Shared::new_typed(items, TYPE_LIST))
+985-        }
+986-    }
+987-
+988-    /// A list built directly from an iterator, inline when it is short enough.
+989-    ///
+990-    /// Building from the iterator rather than from a `Vec` is what lets a short
+991-    /// list literal skip the temporary storage allocation: only the first
+992-    /// [`SMALL_LIST_CAPACITY`] values are read into the inline slots, and a
+993-    /// longer iterator falls back to one shared `Vec`.
+994-    pub fn from_values<I>(values: I) -> Self
+995-    where
+996-        I: IntoIterator<Item = Value>,
+997-    {
+998-        let mut values = values.into_iter();
+999-        // A source that already knows it is longer than the inline slot (a
+1000-        // four-item `split`, say) goes straight to the shared `Vec` instead of
+1001-        // reading three values only to discard the inline work.
+1002-        if values.size_hint().0 > SMALL_LIST_CAPACITY {
+1003-            return Self::from_arc(Shared::new_typed(values.collect(), TYPE_LIST));
+1004-        }
+1005-        let first = values.next();
+1006-        let second = values.next();
+1007-        let third = values.next();
+1008-        match (first, second, third) {
+1009-            (None, _, _) => Self::from_inline([None, None], 0),
+1010-            (Some(first), None, _) => Self::from_inline([Some(first), None], 1),
+1011-            (Some(first), Some(second), None) => Self::from_inline([Some(first), Some(second)], 2),
+1012-            (Some(first), Some(second), Some(third)) => {
+1013-                let mut items = Vec::with_capacity(3 + values.size_hint().0);
+1014-                items.push(first);
+1015-                items.push(second);
+1016-                items.push(third);
+1017-                items.extend(values);
+1018-                Self::from_arc(Shared::new_typed(items, TYPE_LIST))
+1019-            }
+1020-        }
+1021-    }
+1022-
+1023-    /// Builds the inline variant and zeroes the padding so the heap marker can
+1024-    /// never be mistaken for it.
+1025-    ///
+1026-    /// `items` carries only the live item slots as `Some`; the remaining slots
+1027-    /// stay uninitialized instead of being filled with a placeholder value.
+1028-    fn from_inline(items: [Option<Value>; SMALL_LIST_CAPACITY], len: u8) -> Self {
+1029-        let mut slots: [MaybeUninit<Value>; SMALL_LIST_CAPACITY] =
+1030-            std::array::from_fn(|_| MaybeUninit::uninit());
+1031-        for (slot, item) in slots.iter_mut().zip(items) {
+1032-            if let Some(value) = item {
+[0m$ [0mgrep -n "pub enum ValueKind" -A 60 src/value.rs
+442:pub enum ValueKind {
+443-    Nothing,
+444-    Number(f64),
+445-    Text(SmallString),
+446-    YesNo(bool),
+447-    List(SmallList),
+448-    Record(Shared<Fields>),
+449-    Object(Box<ObjectValue>),
+450-    Function(Box<FunctionValue>),
+451-    Builtin(String),
+452-    /// A timezone-naive calendar date and time.
+453-    ///
+454-    /// There is no zone behind it: every component is read and written as the
+455-    /// same wall-clock reading, so adding 24 hours is always one day and no
+456-    /// daylight-saving transition can make an hour disappear. See SPEC.md §
+457-    /// time for the stance.
+458-    Date(Box<NaiveDateTime>),
+459-    /// A signed span of time, as the difference between two dates.
+460-    Duration(Box<TimeDelta>),
+461-    /// An exact base-10 number, for money and other values an `f64` cannot
+462-    /// hold exactly. See [`crate::decimal`].
+463-    Decimal(Box<Decimal>),
+464-}
+465-
+466-/// A Redblue runtime value: one machine word.
+467-///
+468-/// The variants live behind a shared pointer in [`ValueKind`], so
+469-/// `size_of::<Value>()` is the width of a pointer (eight bytes on the supported
+470-/// 64-bit targets) regardless of how wide an individual payload is. The handle
+471-/// is an [`Arc`] rather than a `Box` so reading a binding clones the handle: a
+472-/// refcount increment with no payload copy, whatever the variant. Copy-on-write
+473-/// is preserved by cloning the shared `ValueKind` through [`Arc::make_mut`]
+474-/// before the one writer, [`Value::append`], mutates it.
+475-///
+476-/// The trade-off is deliberate and measurable: constructing any value,
+477-/// including a scalar, allocates one `Arc` control block and `ValueKind`, while
+478-/// reading it is a refcount clone rather than the 112-byte copy the pre-phase
+479-/// inline enum performed. That is why the shipped benchmarks compare the whole
+480-/// tree against the pre-phase tree instead of assuming allocation alone decides
+481-/// the result; the raw alternating-run medians are in
+482-/// `docs/PERFORMANCE_HISTORY.md` §3. An `Rc` would remove the atomic traffic
+483-/// but cannot be used here: a [`crate::interpreter::Vm`] carrying `Value`s is
+484-/// moved to the sized interpreter thread, so `Value` must be `Send`.
+485-///
+486-/// Every constructor below is named after the variant it builds, so
+487-/// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
+488-/// `Value` was the enum itself.
+489-#[derive(Clone)]
+490-pub struct Value(Arc<CycleCell<ValueKind>>);
+491-
+492-/// Lets a `match` on `Option<Value>` or `Option<&Value>` see the variants, so a
+493-/// pattern reads `Some(ValueKind::Text(..))` just as `Some(Value::Text(..))`
+494-/// did when `Value` was the enum itself.
+495-pub trait ValueKindOption {
+496-    type Output;
+497-    fn kind(self) -> Self::Output;
+498-}
+499-
+500-impl<'a> ValueKindOption for Option<&'a Value> {
+501-    type Output = Option<&'a ValueKind>;
+502-    fn kind(self) -> Self::Output {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "pub struct FunctionValue" -A 40 src/value.rs; grep -n "pub struct ObjectValue" -A 25 src/value.rs; grep -n "impl Hash for Value\|fn hash" src/value.rs
+88:pub struct FunctionValue {
+89-    /// An identity unique to this function value.
+90-    ///
+91-    /// Name, parameters and captured bindings are not an identity: a factory
+92-    /// executed twice can build two closures with the same name and the same
+93-    /// parameter list that closed over different values, and a memoisation
+94-    /// cache keyed by name alone would let one answer for the other. Cloning a
+95-    /// value keeps this number, so every reference to one declaration's
+96-    /// closure shares its memory, while a second declaration never does.
+97-    pub id: usize,
+98-    /// The name in the declaration. Used for display and error messages.
+99-    pub name: String,
+100-    /// The declared parameter names, in order.
+101-    pub params: Vec<String>,
+102-    /// The declared body, in whichever representation the caller that built this
+103-    /// function value works in.
+104-    ///
+105-    /// Behind an `Arc` because reading any variable clones the value bound to
+106-    /// it, and a recursive call reads the name it was reached through. Cloning
+107-    /// a function value must therefore not copy the body.
+108-    pub body: FunctionBody,
+109-    /// The local scopes live where the declaration was executed.
+110-    pub captured: Arc<Captured>,
+111-    /// The memory an `lru_cache` declaration gave this function, shared by every
+112-    /// clone of it.
+113-    ///
+114-    /// Kept here rather than in a table on the VM so that it dies with the last
+115-    /// reference to the function. A declaration inside a loop creates a new
+116-    /// function value on every turn; a VM-level table keyed by identity would
+117-    /// keep every turn's cache alive for the rest of the run even though no
+118-    /// value could reach it.
+119-    cache: Arc<OnceLock<Mutex<LruCache>>>,
+120-}
+121-
+122-/// The next identity [`FunctionValue::new`] hands out.
+123-///
+124-/// One counter for the process rather than per run: an identity has to be
+125-/// unique across two runs sharing one VM, and the value is only used as a cache
+126-/// key, never printed, so a number that differs between processes changes no
+127-/// observable answer.
+128-static NEXT_FUNCTION_ID: AtomicUsize = AtomicUsize::new(1);
+532:pub struct ObjectValue {
+533-    /// The object's type name, spelled at its declaration.
+534-    pub name: String,
+535-    /// The object's fields, shared with every copy of the value.
+536-    pub fields: Shared<Fields>,
+537-}
+538-
+539-/// Value equality, with one exception to structural comparison: two deques
+540-/// made by `collections` compare by the items they hold, in order.
+541-///
+542-/// A deque's `front` and `back` are persistent stack trees, and the same
+543-/// sequence can be split across them differently depending on how it was built.
+544-/// Comparing those fields structurally would make a deque from
+545-/// `collections.deque([1, 2])` unequal to one made by two `push_right` calls,
+546-/// leaking the construction history through `is`, `==`, Counter keys and
+547-/// `collections.get`. The runtime answers the logical comparison; an object that
+548-/// is not a well-formed deque falls back to the structural rule below.
+549-impl PartialEq for Value {
+550-    fn eq(&self, other: &Self) -> bool {
+551-        match (self.kind(), other.kind()) {
+552-            (ValueKind::Nothing, ValueKind::Nothing) => true,
+553-            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+554-            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+555-            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+556-            (ValueKind::List(left), ValueKind::List(right)) => left == right,
+557-            (ValueKind::Record(left), ValueKind::Record(right)) => left == right,
+898:    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+[0m$ [0mgrep -n "fn as_slice\|fn is_shared\|fn as_ptr\|fn shared\|fn identity" src/value.rs | head -20; grep -n "pub fn deques_equal" -A 30 src/runtime.rs
+1087:    pub fn as_slice(&self) -> &[Value] {
+1115:    pub fn identity(&self, owner: &ValueKind) -> usize {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "identity(" src/ | head -20
+src/stdlib.rs:3414:        "matrix.identity(size) -> a square identity matrix",
+src/runtime.rs:6651:    fn edge_lru_cache_keys_function_arguments_by_identity() {
+src/repl/weight.rs:65:                let address = items.identity(kind);
+src/value.rs:1115:    pub fn identity(&self, owner: &ValueKind) -> usize {
+src/value.rs:2118:            let address = items.identity(kind);
+src/value.rs:2192:            let address = items.identity(kind);
+src/value.rs:2249:            let address = items.identity(kind);
+[0m$ [0msed -n 1080,1140p src/value.rs; grep -rn "fn deques_equal\|fn deque_cache_equal" src/ | head
+unsafe {
+            let bytes = &self.repr as *const SmallListRepr as *const u8;
+            *bytes.add(SMALL_LIST_SLOT - 1) == SMALL_LIST_HEAP
+        }
+    }
+
+    /// The items, whichever variant holds them.
+    pub fn as_slice(&self) -> &[Value] {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            items.as_slice()
+        } else {
+            let inline = unsafe { &self.repr.inline };
+            let len = inline.len as usize;
+            let pointer = inline.items.as_ptr() as *const Value;
+            // Only the first `len` slots are initialized; that prefix is a
+            // contiguous `[Value]` because `MaybeUninit<Value>` has the same
+            // layout as `Value`.
+            unsafe { std::slice::from_raw_parts(pointer, len) }
+        }
+    }
+
+    /// Whether this list is stored inline rather than on the heap.
+    pub fn is_inline(&self) -> bool {
+        !self.is_heap()
+    }
+
+    /// A process-unique address for cycle detection.
+    ///
+    /// A heap-backed list is identified by its shared `Vec` allocation, so two
+    /// handles to the same storage agree. An inline list has no allocation of
+    /// its own, so it is identified by the `ValueKind` allocation that owns it:
+    /// the caller must pass the `&ValueKind` from which `self` was borrowed.
+    /// Keying on `owner` rather than on `self`'s own address means moving the
+    /// `SmallList` within a stack frame cannot change its identity.
+    pub fn identity(&self, owner: &ValueKind) -> usize {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            Shared::as_ptr(items) as *const () as usize
+        } else {
+            owner as *const ValueKind as usize
+        }
+    }
+
+    /// The strong count of this list's shared heap storage.
+    ///
+    /// An inline list lives inside its owning node and cannot be held by a
+    /// container outside the value graph, so it answers `None`.
+    fn heap_strong_count(&self) -> Option<usize> {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            Some(Shared::strong_count(items))
+        } else {
+            None
+        }
+    }
+
+    /// The number of items.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+src/runtime.rs:2742:pub(crate) fn deques_equal(left: &Value, right: &Value) -> Option<bool> {
+src/runtime.rs:2773:fn deque_cache_equal(left: &Value, right: &Value) -> Option<bool> {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 2100,2140p src/value.rs; sed -n 2180,2200p src/value.rs; sed -n 2735,2790p src/runtime.rs
+match kind {
+        ValueKind::Record(fields) => {
+            let address = Shared::as_ptr(fields) as *const () as usize;
+            if counted.insert(address) {
+                for value in fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Object(object) => {
+            let address = Shared::as_ptr(&object.fields) as *const () as usize;
+            if counted.insert(address) {
+                for value in object.fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::List(items) => {
+            let address = items.identity(kind);
+            if counted.insert(address) {
+                for value in items.iter() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Function(function) => {
+            let address = Arc::as_ptr(&function.captured) as *const () as usize;
+            if counted.insert(address) {
+                for scope in function.captured.iter() {
+                    for value in scope.values() {
+                        visit(value);
+                    }
+                }
+            }
+            if let Some(cache) = function.cache.get() {
+                let address = Arc::as_ptr(&function.cache) as *const () as usize;
+                if counted.insert(address) {
+                    // Snapshot the entries and release the cache lock before
+                    // visiting. The lock is the one `remember_cycle_answer`
+                    // takes, so holding it for the rest of the walk would stop a
+                    // program thread calling this memoised function.
+        ValueKind::Object(object) => {
+            let fields = &object.fields;
+            let address = Shared::as_ptr(fields) as *const () as usize;
+            *handles.entry(address).or_insert(0) += 1;
+            strong
+                .entry(address)
+                .or_insert_with(|| Shared::strong_count(fields));
+        }
+        ValueKind::List(items) => {
+            let Some(count) = items.heap_strong_count() else {
+                return;
+            };
+            let address = items.identity(kind);
+            *handles.entry(address).or_insert(0) += 1;
+            strong.entry(address).or_insert(count);
+        }
+        ValueKind::Function(function) => {
+            let captured = &function.captured;
+            let address = Arc::as_ptr(captured) as *const () as usize;
+            *handles.entry(address).or_insert(0) += 1;
+            strong
+
+/// Whether two well-formed deques hold the same items in the same order.
+///
+/// `None` means at least one side is not a well-formed deque, which lets the
+/// caller keep the ordinary structural comparison for a value that only looks
+/// like a deque. The walk compares in lockstep, so it stops at the first
+/// difference instead of reading both deques to the end.
+pub(crate) fn deques_equal(left: &Value, right: &Value) -> Option<bool> {
+    let span = Span::new(1, 1);
+    let mut left = DequeItems::new(span, left).ok()?;
+    let mut right = DequeItems::new(span, right).ok()?;
+    loop {
+        match (left.next(span).ok()?, right.next(span).ok()?) {
+            (None, None) => return Some(true),
+            (Some(left), Some(right)) if left == right => {}
+            _ => return Some(false),
+        }
+    }
+}
+
+/// The key hash of a deque, folded one item at a time.
+///
+/// The tag order differs from the eager version, but equal deques still walk the
+/// same items in the same order and therefore hash the same.
+fn deque_items_hash(value: &Value) -> Option<u64> {
+    let span = Span::new(1, 1);
+    let mut items = DequeItems::new(span, value).ok()?;
+    let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, b"deque");
+    let mut count = 0u64;
+    while let Some(item) = items.next(span).ok()? {
+        hash = combine_hash(hash, group_value_hash(&item));
+        count += 1;
+    }
+    Some(combine_hash(hash, hash_tagged_u64(HASH_LIST, count)))
+}
+
+/// Whether two deques are equal as `lru_cache` keys, comparing their items with
+/// the cache's own function-identity rule.
+fn deque_cache_equal(left: &Value, right: &Value) -> Option<bool> {
+    let span = Span::new(1, 1);
+    let mut left = DequeItems::new(span, left).ok()?;
+    let mut right = DequeItems::new(span, right).ok()?;
+    loop {
+        match (left.next(span).ok()?, right.next(span).ok()?) {
+            (None, None) => return Some(true),
+            (Some(left), Some(right)) if cache_value_eq(&left, &right) => {}
+            _ => return Some(false),
+        }
+    }
+}
+
+/// The most logical nodes one deque operation may validate or enumerate.
+///
+/// A tree node's `size` is the number of logical nodes its root stands for, and
+/// a forged tree can reuse one physical child under both branches so that a few
+/// records claim an enormous logical tree. Rejecting an over-budget root before
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "fn group_value_hash" -A 60 src/runtime.rs | head -80
+2291:fn group_value_hash(value: &Value) -> u64 {
+2292-    match (value).kind() {
+2293-        ValueKind::Nothing => hash_tagged_u64(HASH_NOTHING, 0),
+2294-        ValueKind::Number(number) => {
+2295-            let bits = if *number == 0.0 {
+2296-                0.0f64.to_bits()
+2297-            } else {
+2298-                number.to_bits()
+2299-            };
+2300-            hash_tagged_u64(HASH_NUMBER, bits)
+2301-        }
+2302-        ValueKind::Text(text) => hash_tagged_bytes(HASH_TEXT, text.as_bytes()),
+2303-        ValueKind::YesNo(flag) => hash_tagged_u64(HASH_YES_NO, u64::from(*flag)),
+2304-        ValueKind::List(items) => {
+2305-            let mut hash = hash_tagged_u64(HASH_LIST, items.len() as u64);
+2306-            for item in items.iter() {
+2307-                hash = combine_hash(hash, group_value_hash(item));
+2308-            }
+2309-            hash
+2310-        }
+2311-        ValueKind::Record(fields) => group_fields_hash(HASH_RECORD, fields),
+2312-        ValueKind::Object(object) => {
+2313-            if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
+2314-                return hash_tagged_bytes(HASH_TEXT, text.as_bytes());
+2315-            }
+2316-            if object.name == "deque" {
+2317-                if let Some(hash) = deque_items_hash(value) {
+2318-                    return hash;
+2319-                }
+2320-            }
+2321-            let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, object.name.as_bytes());
+2322-            hash = combine_hash(hash, group_fields_hash(HASH_OBJECT_FIELDS, &object.fields));
+2323-            hash
+2324-        }
+2325-        ValueKind::Function(function) => group_function_hash(function),
+2326-        ValueKind::Builtin(name) => hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()),
+2327-        ValueKind::Date(date) => hash_tagged_bytes(HASH_DATE, format!("{:?}", date).as_bytes()),
+2328-        ValueKind::Duration(duration) => {
+2329-            hash_tagged_bytes(HASH_DURATION, format!("{:?}", duration).as_bytes())
+2330-        }
+2331-        ValueKind::Decimal(decimal) => {
+2332-            hash_tagged_bytes(HASH_DECIMAL, decimal.to_string().as_bytes())
+2333-        }
+2334-    }
+2335-}
+2336-
+2337-fn group_fields_hash(tag: u8, fields: &crate::value::Fields) -> u64 {
+2338-    let hash = hash_tagged_u64(tag, fields.len() as u64);
+2339-    let mut entries = 0u64;
+2340-    for (name, value) in fields.iter() {
+2341-        let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
+2342-        entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+2343-    }
+2344-    combine_hash(hash, entries)
+2345-}
+2346-
+2347-fn group_function_hash(function: &crate::value::FunctionValue) -> u64 {
+2348-    let mut hash = hash_tagged_bytes(HASH_FUNCTION_NAME, function.name.as_bytes());
+2349-    hash = combine_hash(
+2350-        hash,
+2351-        hash_tagged_u64(HASH_FUNCTION_PARAMS_LEN, function.params.len() as u64),
+[0m$ [0mgrep -rn "Hash for Value\|impl std::hash::Hash" src/*.rs src/**/*.rs | head
+src/value.rs:897:impl std::hash::Hash for SmallString {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "pub fn number" -A 20 src/value.rs | head -40; grep -rn "== other\|left == right\|equality(" src/bytecode/*.rs | head -20
+2721:    pub fn number(n: f64, span: Span) -> Result<Value> {
+2722-        finite_number(n, span).map(Value::Number)
+2723-    }
+2724-
+2725-    /// The name `type_of` reports, and the name a `Runtime` error quotes when
+2726-    /// it has to say what it was handed instead of the type it wanted.
+2727-    pub fn type_name(&self) -> &'static str {
+2728-        self.kind().type_name()
+2729-    }
+2730-
+2731-    pub fn is_truthy(&self) -> bool {
+2732-        self.kind().is_truthy()
+2733-    }
+2734-}
+2735-
+2736-#[allow(non_snake_case)]
+2737-impl ValueKind {
+2738-    /// The name `type_of` reports for a variant.
+2739-    pub fn type_name(&self) -> &'static str {
+2740-        match self {
+2741-            ValueKind::Nothing => "nothing",
+[0m$ [0mgrep -rn "fn equal\|Equal" src/bytecode/vm.rs | head -20; ls src/bytecode/
+697:    static EQUAL: BinaryOp = BinaryOp::Equal;
+698:    static NOT_EQUAL: BinaryOp = BinaryOp::NotEqual;
+700:    static LESS_EQUAL: BinaryOp = BinaryOp::LessEqual;
+702:    static GREATER_EQUAL: BinaryOp = BinaryOp::GreaterEqual;
+712:        Opcode::Equal => &EQUAL,
+713:        Opcode::NotEqual => &NOT_EQUAL,
+715:        Opcode::LessEqual => &LESS_EQUAL,
+717:        Opcode::GreaterEqual => &GREATER_EQUAL,
+2641:            | Opcode::Equal
+2642:            | Opcode::NotEqual
+2644:            | Opcode::LessEqual
+2646:            | Opcode::GreaterEqual
+codegen.rs
+disasm.rs
+format.rs
+mod.rs
+opcode.rs
+vm.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "fn binary_op\|runtime::equality\|equality(" src/bytecode/vm.rs src/runtime.rs | head -20
+src/bytecode/vm.rs:691:fn binary_operator(opcode: Opcode) -> &'static BinaryOp {
+src/runtime.rs:375:pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
+src/runtime.rs:518:        BinaryOp::Equal => equality(span, left, right, false),
+src/runtime.rs:519:        BinaryOp::NotEqual => equality(span, left, right, true),
+src/runtime.rs:601:fn equality(span: Span, left: Value, right: Value, negated: bool) -> Result<Value> {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "find_mixed_kinds\|mixed_kinds(" src/ | head -20; sed -n 640,720p src/runtime.rs
+src/runtime.rs:602:    if let Some((left_kind, right_kind)) = mixed_kinds(&left, &right) {
+src/runtime.rs:620:    if let Some((left_kind, right_kind)) = decimal_mixed_kinds(left, item) {
+src/runtime.rs:630:fn mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+src/runtime.rs:631:    find_mixed_kinds(left, right, direct_mixed_kinds)
+src/runtime.rs:635:fn decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+src/runtime.rs:636:    find_mixed_kinds(left, right, direct_decimal_mixed_kinds)
+src/runtime.rs:639:fn direct_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+src/runtime.rs:651:fn direct_decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+src/runtime.rs:659:fn find_mixed_kinds(
+src/runtime.rs:671:                .and_then(|other| find_mixed_kinds(value, other, direct))
+src/runtime.rs:677:                    .and_then(|other| find_mixed_kinds(value, other, direct))
+src/runtime.rs:698:                if let Some(found) = find_mixed_kinds(a, b, direct) {
+src/runtime.rs:703:                if let Some(found) = b.iter().find_map(|b| find_mixed_kinds(a, b, direct)) {
+src/runtime.rs:708:                if let Some(found) = a.iter().find_map(|a| find_mixed_kinds(a, b, direct)) {
+    match ((left).kind(), (right).kind()) {
+        (ValueKind::Date(_), ValueKind::Number(_)) => Some(("date", "number")),
+        (ValueKind::Number(_), ValueKind::Date(_)) => Some(("number", "date")),
+        (ValueKind::Duration(_), ValueKind::Number(_)) => Some(("duration", "number")),
+        (ValueKind::Number(_), ValueKind::Duration(_)) => Some(("number", "duration")),
+        (ValueKind::Decimal(_), ValueKind::Number(_)) => Some(("decimal", "number")),
+        (ValueKind::Number(_), ValueKind::Decimal(_)) => Some(("number", "decimal")),
+        _ => None,
+    }
+}
+
+fn direct_decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
+    match ((left).kind(), (right).kind()) {
+        (ValueKind::Decimal(_), ValueKind::Number(_)) => Some(("decimal", "number")),
+        (ValueKind::Number(_), ValueKind::Decimal(_)) => Some(("number", "decimal")),
+        _ => None,
+    }
+}
+
+fn find_mixed_kinds(
+    left: &Value,
+    right: &Value,
+    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(found) = direct(left, right) {
+        return Some(found);
+    }
+    match ((left).kind(), (right).kind()) {
+        (ValueKind::List(a), ValueKind::List(b)) => find_list_mixed(a, b, direct),
+        (ValueKind::Record(a), ValueKind::Record(b)) => a.iter().find_map(|(name, value)| {
+            b.get(name)
+                .and_then(|other| find_mixed_kinds(value, other, direct))
+        }),
+        (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
+            a.fields.iter().find_map(|(name, value)| {
+                b.fields
+                    .get(name)
+                    .and_then(|other| find_mixed_kinds(value, other, direct))
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Finds a mixed pair even when the two lists are different lengths.
+///
+/// A plain zip stops at the shorter list, so `[1, decimal] is [1]` compared only
+/// the first elements and answered `no` even though the decimal was mixed with
+/// the number on the other side. An unpaired element is checked against every
+/// element of the other list, so the mix is found wherever it sits.
+fn find_list_mixed(
+    a: &[Value],
+    b: &[Value],
+    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+) -> Option<(&'static str, &'static str)> {
+    for index in 0..a.len().max(b.len()) {
+        match (a.get(index), b.get(index)) {
+            (Some(a), Some(b)) => {
+                if let Some(found) = find_mixed_kinds(a, b, direct) {
+                    return Some(found);
+                }
+            }
+            (Some(a), None) => {
+                if let Some(found) = b.iter().find_map(|b| find_mixed_kinds(a, b, direct)) {
+                    return Some(found);
+                }
+            }
+            (None, Some(b)) => {
+                if let Some(found) = a.iter().find_map(|a| find_mixed_kinds(a, b, direct)) {
+                    return Some(found);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    None
+}
+
+/// `<`, `<=`, `>` and `>=` over numbers, dates and durations.
+///
+/// A date and a number are different kinds of value, so ordering them is a
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "type Captured\|pub type Captured" src/ | head; grep -rn "fn deep_cycle" -A 20 tests/phase_153_cycle_collector_test.rs
+src/value.rs:31:pub type CapturedScope = IndexMap<String, Value>;
+src/value.rs:40:pub type Captured = Vec<CapturedScope>;
+168:fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
+169-    let mut root = Value::record(Fields::new());
+170-    let bottom_watch = Shared::downgrade(fields_of(&root));
+171-    let bottom = root.clone();
+172-
+173-    for _ in 0..depth {
+174-        let mut parent = Value::record(Fields::new());
+175-        assert!(parent.set_field("next", root));
+176-        root = parent;
+177-    }
+178-
+179-    force_insert(&bottom, "next", root.clone());
+180-
+181-    (root, bottom_watch)
+182-}
+183-
+184-/// Drops a chain iteratively so the test's own cleanup cannot overflow the
+185-/// stack that the collector is being tested not to overflow.
+186-fn dismantle(mut value: Value) {
+187-    loop {
+188-        let next = match &mut *value.kind_mut() {
+[0m$ [0mgrep -rn "also_on_vm\|both engines\|bytecode::\|run_vm\|bytecode_vm" tests/phase_1*.rs | head -20; ls tests | grep -i "phase_1[0-9][0-9]"
+tests/phase_150_opt_test.rs:9:use redblue::bytecode::vm::BytecodeVm;
+tests/phase_150_opt_test.rs:10:use redblue::bytecode::Constant;
+tests/phase_151_inline_cache_test.rs:10:use redblue::bytecode::vm::BytecodeVm;
+tests/phase_173_unicode_collections_test.rs:6://! `text.index_of`, `text.last_index_of`, `text.count`), and both engines must
+tests/phase_173_unicode_collections_test.rs:11://! structural and identical on both engines.
+tests/phase_173_unicode_collections_test.rs:13:use redblue::bytecode::compile_source;
+tests/phase_173_unicode_collections_test.rs:14:use redblue::bytecode::vm::BytecodeVm;
+tests/phase_173_unicode_collections_test.rs:34:/// Runs `source` on both engines and returns the shared value.
+tests/phase_173_unicode_collections_test.rs:46:/// Runs `source` on both engines and asserts both refuse it with `needle`.
+phase_149_allocation_test.rs
+phase_149_value_size_test.rs
+phase_150_opt_test.rs
+phase_151_inline_cache_test.rs
+phase_152_small_value_test.rs
+phase_153_cycle_collector_test.rs
+phase_155_intrusive_rc_resume_test.rs
+phase_155_intrusive_rc_test.rs
+phase_155_resume_ack_test.rs
+phase_173_unicode_collections_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 1,70p tests/phase_173_unicode_collections_test.rs
+//! Phase 173: Unicode scalar slicing, list bounds, collection equality,
+//! copy-on-write list mutation and JSON object-member parsing parity between
+//! the tree-walker and bytecode VM.
+//!
+//! Redblue measures text in Unicode scalar values (`length`, `text.slice`,
+//! `text.index_of`, `text.last_index_of`, `text.count`), and both engines must
+//! answer the same scalar slice for emoji, RTL text, combining marks, CJK and
+//! ZWJ sequences. Lists are values: a derived list shares no mutable storage
+//! with its source, including across the two-item inline storage boundary and
+//! for nested elements. List bounds errors and empty collection equality are
+//! structural and identical on both engines.
+
+use redblue::bytecode::compile_source;
+use redblue::bytecode::vm::BytecodeVm;
+use redblue::{run_source_value, Value};
+
+/// The tree-walking engine's value for `source`.
+#[track_caller]
+fn tree(source: &str) -> Value {
+    run_source_value(source)
+        .unwrap_or_else(|error| panic!("tree-walker should run:\n{source}\n{error:?}"))
+}
+
+/// The bytecode engine's value for `source`.
+#[track_caller]
+fn bytecode(source: &str) -> Value {
+    let chunk = compile_source(source)
+        .unwrap_or_else(|error| panic!("source should compile:\n{source}\n{error:?}"));
+    let mut vm = BytecodeVm::new();
+    vm.run(&chunk)
+        .unwrap_or_else(|error| panic!("bytecode VM should run:\n{source}\n{error:?}"))
+}
+
+/// Runs `source` on both engines and returns the shared value.
+#[track_caller]
+fn both(source: &str) -> Value {
+    let walked = tree(source);
+    let compiled = bytecode(source);
+    assert_eq!(
+        walked, compiled,
+        "the two engines disagree about the value of:\n{source}"
+    );
+    walked
+}
+
+/// Runs `source` on both engines and asserts both refuse it with `needle`.
+#[track_caller]
+fn both_refuse(source: &str, needle: &str) {
+    let walked = run_source_value(source)
+        .expect_err("tree-walker should refuse the program")
+        .message()
+        .to_string();
+    assert!(
+        walked.contains(needle),
+        "the tree-walker's refusal does not mention '{needle}':\n{source}\n{walked}"
+    );
+
+    let chunk = compile_source(source)
+        .unwrap_or_else(|error| panic!("source should compile:\n{source}\n{error:?}"));
+    let mut vm = BytecodeVm::new();
+    let compiled = vm
+        .run(&chunk)
+        .expect_err("bytecode VM should refuse the program")
+        .message()
+        .to_string();
+    assert!(
+        compiled.contains(needle),
+        "the bytecode VM's refusal does not mention '{needle}':\n{source}\n{compiled}"
+    );
+}
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "deep_cycle(1\|deep_cycle(5\|deep_cycle(" tests/phase_153_cycle_collector_test.rs | head
+168:fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
+365:    let (root, watch) = deep_cycle(depth);
+[0m$ [0mgrep -n "pub use\|pub mod" src/lib.rs | head -60; grep -rn "pub enum BinaryOp" -A 12 src/*.rs | head -20
+1:pub mod analyzer;
+2:pub mod bootstrap;
+3:pub mod bundle;
+4:pub mod bytecode;
+5:pub mod capability;
+6:pub mod cli;
+7:pub mod debug_cli;
+8:pub mod debugger;
+9:pub mod decimal;
+10:pub mod doc;
+12:pub mod failure;
+13:pub mod ffi;
+15:pub mod formatter;
+17:pub mod intrusive;
+18:pub mod lexer;
+19:pub mod linter;
+20:pub mod logging;
+21:pub mod lsp;
+22:pub mod manifest;
+24:pub mod parser;
+25:pub mod path;
+26:pub mod project;
+27:pub mod repl;
+29:pub mod statistics;
+30:pub mod stdlib;
+31:pub mod suggest;
+32:pub mod testing;
+33:pub mod tui;
+34:pub mod upgrade;
+36:pub mod vfs;
+37:pub mod wasm;
+47:pub use error::{Error, Span};
+48:pub use failure::{value_of as failure_value, FailureKind};
+49:pub use lsp::{
+58:pub use bytecode::{compile_source, Chunk, Opcode};
+59:pub use interpreter::{
+66:pub use value::{
+1181:pub use value::collect_cycles;
+1505:pub use value::{SmallList, SmallString, SMALL_LIST_CAPACITY, SMALL_STRING_CAPACITY};
+src/parser.rs:95:pub enum BinaryOp {
+src/parser.rs-96-    Add,
+src/parser.rs-97-    Sub,
+src/parser.rs-98-    Mul,
+src/parser.rs-99-    Div,
+src/parser.rs-100-    Mod,
+src/parser.rs-101-    Equal,
+src/parser.rs-102-    NotEqual,
+src/parser.rs-103-    Less,
+src/parser.rs-104-    LessEqual,
+src/parser.rs-105-    Greater,
+src/parser.rs-106-    GreaterEqual,
+src/parser.rs-107-    And,
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 355,380p tests/phase_153_cycle_collector_test.rs; grep -n "pub use value::" -A 12 src/lib.rs | sed -n 1,20p; grep -rn "pub fn run_source_value" -A 5 src/interpreter.rs | head
+collect_cycles();
+
+    let _revived = watch_b.upgrade().expect("cycle storage is gone");
+}
+
+#[test]
+fn edge_deep_cycle_is_reclaimed_without_recursion() {
+    let _serial = test_lock();
+    let depth = 5_000;
+    let (root, watch) = deep_cycle(depth);
+    drop(root);
+    assert!(
+        watch.upgrade().is_some(),
+        "the closing edge must make the chain a real cycle, not a freeable chain"
+    );
+
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "a {depth}-deep cyclic chain must be reclaimed by the work list, not by recursing"
+    );
+}
+
+#[test]
+66:pub use value::{
+67-    expect_repeat_count, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,
+68-    ValueKindOption,
+69-};
+70-
+71-/// Runs the program at `path`.
+72-///
+73-/// The directory holding the program is where its imports are resolved from: its
+74-/// `redblue.manifest` is the one that pins them, and a path an `import` returns
+75-/// is read against it. So `rb run subdir/prog.rb` consults
+76-/// `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb` — the same pins
+77-/// `analyze_in(&program, "subdir")` and `BytecodeVm::new_in("subdir")` are
+78-/// given, so all three agree about one program rather than the first two
+--
+1181:pub use value::collect_cycles;
+1182-
+1183-#[cfg(test)]
+1184-mod version_tests {
+1185-    use super::*;
+1186-
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "mod runtime\|mod value\|mod interpreter" src/lib.rs | head
+16:mod interpreter;
+28:mod runtime;
+35:mod value;
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 55,70p src/lib.rs; grep -n "^pub fn \|^pub struct \|^pub use" src/interpreter.rs | head -40
+// `FunctionValue` is re-exported because it is the payload of the public
+// `Value::Function` variant: a caller that matches that variant has to be able
+// to name the type it binds.
+pub use bytecode::{compile_source, Chunk, Opcode};
+pub use interpreter::{
+    resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
+    run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
+    run_isolated_with_depth_in_hook, CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV,
+    MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS,
+    NETWORK_TIMEOUT_SECS,
+};
+pub use value::{
+    expect_repeat_count, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,
+    ValueKindOption,
+};
+
+30:pub use crate::runtime::{NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS};
+103:pub fn resolve_max_iterations_from(raw: Option<usize>) -> usize {
+109:pub fn resolve_max_steps_from(raw: Option<usize>) -> usize {
+114:pub fn resolve_max_iterations() -> usize {
+123:pub fn resolve_max_steps() -> usize {
+142:pub fn resolve_max_call_depth() -> usize {
+158:pub fn run_isolated(program: &Program) -> (Vm, Result<Value>) {
+169:pub fn run_isolated_in(program: &Program, root: &std::path::Path) -> (Vm, Result<Value>) {
+174:pub fn run_isolated_in_with_profile(
+190:pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
+203:pub fn run_isolated_with_depth_in(
+220:pub fn run_isolated_with_depth_in_hook(
+237:pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
+383:pub struct CallContext {
+460:pub struct Vm {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 455,530p src/interpreter.rs
+name: String,
+        previous: Option<ObjectType>,
+    },
+}
+
+pub struct Vm {
+    /// The standard library this VM binds and resolves calls into.
+    ///
+    /// `Full` unless the caller selected `Core`, so every existing construction
+    /// path keeps every module. A call into an optional module is refused by
+    /// [`crate::stdlib::builtin_for`] with the module and profile named.
+    profile: crate::stdlib::StdlibProfile,
+    globals: HashMap<String, Value>,
+    /// The names bound by a `constant` declaration. The value lives in
+    /// [`Vm::globals`] so a read resolves through one name resolution path; what
+    /// this table adds is the refusal to rebind the name.
+    constants: HashSet<String>,
+    /// The live local scopes, outermost first. A call's parameters are the
+    /// innermost scope, and a function value that closed over scopes pushes
+    /// them above its caller's frames — see [`Vm::call_user_function`].
+    locals: Vec<CapturedScope>,
+    /// The lines `say` has produced, printed when the program finishes — see
+    /// [`Vm::run`]. Bounded by [`Vm::output_bytes`] and [`Vm::output_full`];
+    /// see [`Vm::charge_output`].
+    output: Vec<String>,
+    /// How many bytes [`Vm::output`] holds, the newline [`Vm::run`] will append
+    /// to each line included.
+    ///
+    /// The lines are *buffered*, so charging at [`crate::wasm::emit`] bounds
+    /// the capture and not this: a program whose `say` never reached the
+    /// boundary — because it failed before the end, or because it never
+    /// finished — would still have grown a `Vec<String>` without limit while it
+    /// did. This is the counter that stops that, and it is why a `repeat` of
+    /// [`MAX_ITERATIONS`] long lines fails instead of exhausting memory before
+    /// any output is ever written.
+    output_bytes: usize,
+    /// Whether [`Vm::charge_output`] has already stopped a `say` in this run.
+    ///
+    /// Once the bound has stopped one line it stops every later one. The
+    /// alternative — letting a shorter line through into whatever room the last
+    /// long line happened to leave — would make what a program can still say
+    /// depend on how its earlier lines divided the limit, which is not a
+    /// property anyone can rely on or write a test against.
+    output_full: bool,
+    /// How many `break` statements have been evaluated, including one that was
+    /// then refused for being outside every loop. See
+    /// [`Vm::loop_control_counts`].
+    break_statements: usize,
+    /// How many `skip` statements have been evaluated, on the same terms as
+    /// [`Vm::break_statements`].
+    skip_statements: usize,
+    /// What the program has *declared*: the modules it has imported, the
+    /// aliases it named them by, the modules it declared, the members they
+    /// published and the objects it declared — see [`CallContext`].
+    ///
+    /// One value rather than five fields, because a caller that evaluates an
+    /// expression for this program needs all five of them together: a watch
+    /// that cannot see the module a program imported cannot call it.
+    context: CallContext,
+    /// The directory this program's imports are resolved against: where its
+    /// `redblue.manifest` is, and what every path an `import` returns is read
+    /// against.
+    ///
+    /// Data rather than process state. A program at `subdir/prog.rb` resolves
+    /// against `subdir/redblue.manifest` and opens `subdir/modules/Foo.rb`,
+    /// whichever directory the host happens to be in — so `rb run subdir/prog.rb`
+    /// and `analyze_in(&program, "subdir")` and `BytecodeVm::new_in("subdir")`
+    /// are all answering about one program, rather than the first two consulting
+    /// the program's own manifest and the last consulting `./`.
+    root: std::path::PathBuf,
+    /// The pins of that manifest, resolved once for this run and answered to
+    /// every `import` the program has.
+    ///
+    /// Not a global cache: it is held by the thing running *this* program, so a
+    /// second program in the same process — a REPL line, a harness running files
+    /// one after another — is answered from its own manifest.
+> build · deepseek-v4.1-flash-free
+Now I'll write the first failing test.
+[0m← [0mWrite tests/phase_178_structural_equality_test.rs
+Created file successfully: tests/phase_178_structural_equality_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0596][0m[1m: cannot borrow `record` as mutable, as it is not declared as mutable[0m
+  [1m[94m--> [0mtests/phase_178_structural_equality_test.rs:57:13
+   [1m[94m|[0m
+[1m[94m57[0m [1m[94m|[0m     assert!(record.set_field("value", value), "the field must be new");
+   [1m[94m|[0m             [1m[91m^^^^^^[0m [1m[91mcannot borrow as mutable[0m
+   [1m[94m|[0m
+[1m[96mhelp[0m: consider changing this to be mutable
+   [1m[94m|[0m
+[1m[94m56[0m [1m[94m| [0m    let [92mmut [0mrecord = Value::record(Fields::new());
+   [1m[94m|[0m         [92m+++[0m
+
+[1mFor more information about this error, try `rustc --explain E0596`.[0m
+[1m[91merror[0m: could not compile `redblue` (test "phase_178_structural_equality_test") due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_178_structural_equality_test.rs
+Index: tests/phase_178_structural_equality_test.rs
+===================================================================
+--- tests/phase_178_structural_equality_test.rs
++++ tests/phase_178_structural_equality_test.rs
+@@ -52,9 +52,9 @@
+ 
+ /// A record holding `value` and a `self` field that reaches back to it through
+ /// a closure's captured scope.
+ fn self_cycle_holding(value: Value) -> Value {
+-    let record = Value::record(Fields::new());
++    let mut record = Value::record(Fields::new());
+     assert!(record.set_field("value", value), "the field must be new");
+ 
+     let mut captured = Fields::new();
+     captured.insert("record".to_string(), record.clone());
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.99s
+[1m[92m     Running[0m tests/phase_178_structural_equality_test.rs (target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804)
+
+running 1 test
+
+thread 'edge_identical_self_cycles_compare_equal' (7662) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+[1m[91merror[0m: test failed, to rerun pass `--test phase_178_structural_equality_test`
+
+Caused by:
+  process didn't exit successfully: `/home/runner/work/rbops/rbops/redblue/target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804` (signal: 6, SIGABRT: process abort signal)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "impl.*PartialEq.*for IndexMap" -A 20 ~/.cargo/registry/src/*/indexmap-*/src/map.rs 2>/dev/null | head -40
+1842:impl<K, V1, S1, V2, S2> PartialEq<IndexMap<K, V2, S2>> for IndexMap<K, V1, S1>
+1843-where
+1844-    K: Hash + Eq,
+1845-    V1: PartialEq<V2>,
+1846-    S1: BuildHasher,
+1847-    S2: BuildHasher,
+1848-{
+1849-    fn eq(&self, other: &IndexMap<K, V2, S2>) -> bool {
+1850-        if self.len() != other.len() {
+1851-            return false;
+1852-        }
+1853-
+1854-        self.iter()
+1855-            .all(|(key, value)| other.get(key).map_or(false, |v| *value == *v))
+1856-    }
+1857-}
+1858-
+1859-impl<K, V, S> Eq for IndexMap<K, V, S>
+1860-where
+1861-    K: Eq + Hash,
+1862-    V: Eq,
+[0m$ [0mgrep -rn "fn hash_value\|group_value_hash(" src/runtime.rs | head -20
+2291:fn group_value_hash(value: &Value) -> u64 {
+2307:                hash = combine_hash(hash, group_value_hash(item));
+2342:        entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+2367:            entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+2765:        hash = combine_hash(hash, group_value_hash(&item));
+3937:                    let hash = group_value_hash(item);
+4034:                    let hash = group_value_hash(item);
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 1,24p src/value.rs
+use std::cell::RefCell;
+use std::fmt;
+use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use chrono::{NaiveDateTime, TimeDelta};
+
+use crate::decimal::Decimal;
+use crate::intrusive::{TYPE_LIST, TYPE_RECORD};
+use indexmap::IndexMap;
+
+use crate::bytecode::Chunk;
+use crate::error::{Error, Result, Span};
+use crate::parser::Stmt;
+use crate::runtime::LruCache;
+
+/// Field storage for records and objects.
+///
+/// `IndexMap` is used rather than `HashMap` so that field order is the order
+/// the fields were inserted in. A `HashMap` iterates in an arbitrary, per-map
+/// random order, which made `say` and `json.stringify` emit the same record
+/// differently on every run.
+pub type Fields = IndexMap<String, Value>;
+> build · deepseek-v4.1-flash-free
+Now the fix in `src/value.rs`:
+[0m→ [0mRead src/value.rs [90m[offset=539, limit=40][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=576, limit=10][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -545,41 +545,185 @@
+ /// `collections.deque([1, 2])` unequal to one made by two `push_right` calls,
+ /// leaking the construction history through `is`, `==`, Counter keys and
+ /// `collections.get`. The runtime answers the logical comparison; an object that
+ /// is not a well-formed deque falls back to the structural rule below.
++///
++/// The structural comparison itself is [`structural_eq`], which is coinductive
++/// and iterative: a record can reach itself through a field holding a function
++/// whose captured scope holds the record again (a host embedding the runtime
++/// can build such a graph, and `lru_cache` answers can close one), and a
++/// structure can be nested deeper than the call stack. Comparing either used to
++/// overflow the stack.
+ impl PartialEq for Value {
+     fn eq(&self, other: &Self) -> bool {
+-        match (self.kind(), other.kind()) {
+-            (ValueKind::Nothing, ValueKind::Nothing) => true,
+-            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+-            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+-            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+-            (ValueKind::List(left), ValueKind::List(right)) => left == right,
+-            (ValueKind::Record(left), ValueKind::Record(right)) => left == right,
+-            (ValueKind::Object(object), ValueKind::Text(text)) => {
+-                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
++        structural_eq(self, other)
++    }
++}
++
++/// Whether two values are structurally equal, coinductively.
++///
++/// The two values are walked in lockstep with an explicit work list rather than
++/// by recursion, so how deeply they nest is bounded by memory instead of by the
++/// call stack. A pair of containers already being compared is assumed equal
++/// when it is reached again: that is what lets a self-referential record, or
++/// two separately built cycles of the same shape, answer `true` instead of
++/// descending into the cycle forever, while two cycles that differ anywhere
++/// still answer `false` when the walk reaches the difference.
++///
++/// Equality of a record or object's fields is order-independent, matching
++/// `IndexMap`'s own equality: the same names with the same values compare
++/// equal whichever order the fields were written in.
++pub fn structural_eq(left: &Value, right: &Value) -> bool {
++    let mut work: Vec<(Value, Value)> = Vec::new();
++    let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
++    if !step_eq(left, right, &mut work, &mut seen) {
++        return false;
++    }
++    while let Some((left, right)) = work.pop() {
++        if !step_eq(&left, &right, &mut work, &mut seen) {
++            return false;
++        }
++    }
++    true
++}
++
++/// Compares one pair for [`structural_eq`], queueing its children instead of
++/// recursing into them.
++fn step_eq(
++    left: &Value,
++    right: &Value,
++    work: &mut Vec<(Value, Value)>,
++    seen: &mut std::collections::HashSet<(usize, usize)>,
++) -> bool {
++    match ((left).kind(), (right).kind()) {
++        (ValueKind::Nothing, ValueKind::Nothing) => true,
++        (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
++        (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
++        (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
++        (ValueKind::List(left), ValueKind::List(right)) => {
++            if left.len() != right.len() {
++                return false;
+             }
+-            (ValueKind::Text(text), ValueKind::Object(object)) => {
+-                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
++            if !enter_pair(left, right, work, seen) {
++                return true;
+             }
+-            (ValueKind::Object(left), ValueKind::Object(right)) => {
+-                if left.name == "deque" && right.name == "deque" {
+-                    if let Some(equal) = crate::runtime::deques_equal(self, other) {
+-                        return equal;
+-                    }
++            work.extend(left.iter().cloned().zip(right.iter().cloned()));
++            true
++        }
++        (ValueKind::Record(left), ValueKind::Record(right)) => {
++            queue_fields(left, right, work, seen)
++        }
++        (ValueKind::Object(object), ValueKind::Text(text)) => {
++            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
++        }
++        (ValueKind::Text(text), ValueKind::Object(object)) => {
++            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
++        }
++        (ValueKind::Object(left), ValueKind::Object(right)) => {
++            if left.name == "deque" && right.name == "deque" {
++                if let Some(equal) = crate::runtime::deques_equal(left, right) {
++                    return equal;
+                 }
+-                left.name == right.name && left.fields == right.fields
+             }
+-            (ValueKind::Function(left), ValueKind::Function(right)) => left == right,
+-            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+-            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+-            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+-            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+-            _ => false,
++            left.name == right.name && queue_fields(&left.fields, &right.fields, work, seen)
+         }
++        (ValueKind::Function(left), ValueKind::Function(right)) => {
++            if left.name != right.name
++                || left.params != right.params
++                || left.captured.len() != right.captured.len()
++            {
++                return false;
++            }
++            let (left_id, right_id) = (
++                Arc::as_ptr(&left.captured) as *const () as usize,
++                Arc::as_ptr(&right.captured) as *const () as usize,
++            );
++            if !seen.insert((left_id, right_id)) {
++                return true;
++            }
++            left.captured
++                .iter()
++                .zip(right.captured.iter())
++                .all(|(left, right)| queue_scope(left, right, work, seen))
++        }
++        (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
++        (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
++        (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
++        (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
++        _ => false,
+     }
+ }
+ 
++/// Marks a pair of containers as being compared, answering `false` when the
++/// pair has already been compared and may therefore be assumed equal.
++///
++/// A `ValueKind` borrowed from a value lives inside its `Arc` and does not move
++/// while the top-level pair is held, so [`node_identity`] stays fixed for the
++/// whole walk, and every container the walk reaches is kept alive by the value
++/// it was reached through.
++fn enter_pair(
++    left: &ValueKind,
++    right: &ValueKind,
++    work: &mut Vec<(Value, Value)>,
++    seen: &mut std::collections::HashSet<(usize, usize)>,
++) -> bool {
++    match (node_identity(left), node_identity(right)) {
++        (Some(left), Some(right)) => seen.insert((left, right)),
++        _ => true,
++    }
++}
++
++/// Queues the value pairs of two field maps, answering `false` when the maps
++/// differ: either a different number of fields, or a name the other map does
++/// not have.
++fn queue_fields(
++    left: &Fields,
++    right: &Fields,
++    work: &mut Vec<(Value, Value)>,
++    seen: &mut std::collections::HashSet<(usize, usize)>,
++) -> bool {
++    if left.len() != right.len() {
++        return false;
++    }
++    if !enter_pair(left, right, work, seen) {
++        return true;
++    }
++    queue_scope(left, right, work, seen)
++}
++
++/// Queues one pair of value pairs for every field name both maps share.
++fn queue_scope(
++    left: &Fields,
++    right: &Fields,
++    work: &mut Vec<(Value, Value)>,
++    seen: &mut std::collections::HashSet<(usize, usize)>,
++) -> bool {
++    for (name, value) in left.iter() {
++        let Some(other) = right.get(name) else {
++            return false;
++        };
++        work.push((value.clone(), other.clone()));
++    }
++    true
++}
++
++/// A process-unique address for a container value, or `None` for a scalar.
++///
++/// Used to recognise a pair the equality walk has already assumed equal, and by
++/// the runtime's mixed-kind scan for the same purpose. An inline list is
++/// identified by the `ValueKind` that owns it, which the caller must pass.
++pub(crate) fn node_identity(kind: &ValueKind) -> Option<usize> {
++    match kind {
++        ValueKind::List(items) => Some(items.identity(kind)),
++        ValueKind::Record(fields) => Some(Shared::as_ptr(fields) as *const () as usize),
++        ValueKind::Object(object) => Some(Shared::as_ptr(&object.fields) as *const () as usize),
++        ValueKind::Function(function) => {
++            Some(Arc::as_ptr(&function.captured) as *const () as usize)
++        }
++        _ => None,
++    }
++}
++
+ /// Storage a list or a record's contents live in, shared rather than owned.
+ ///
+ /// This is the one place Redblue's value semantics are implemented, and the
+ /// reason a *copy* of a list is not a *traversal* of it. Every value a program
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -593,25 +593,32 @@
+     right: &Value,
+     work: &mut Vec<(Value, Value)>,
+     seen: &mut std::collections::HashSet<(usize, usize)>,
+ ) -> bool {
+-    match ((left).kind(), (right).kind()) {
++    let (left_kind, right_kind) = ((left).kind(), (right).kind());
++    match (left_kind, right_kind) {
+         (ValueKind::Nothing, ValueKind::Nothing) => true,
+         (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+         (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+         (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+         (ValueKind::List(left), ValueKind::List(right)) => {
+             if left.len() != right.len() {
+                 return false;
+             }
+-            if !enter_pair(left, right, work, seen) {
++            if !enter_pair(left_kind, right_kind, seen) {
+                 return true;
+             }
+             work.extend(left.iter().cloned().zip(right.iter().cloned()));
+             true
+         }
+         (ValueKind::Record(left), ValueKind::Record(right)) => {
+-            queue_fields(left, right, work, seen)
++            if left.len() != right.len() {
++                return false;
++            }
++            if !enter_pair(left_kind, right_kind, seen) {
++                return true;
++            }
++            queue_scope(left, right, work)
+         }
+         (ValueKind::Object(object), ValueKind::Text(text)) => {
+             crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+         }
+@@ -623,28 +630,30 @@
+                 if let Some(equal) = crate::runtime::deques_equal(left, right) {
+                     return equal;
+                 }
+             }
+-            left.name == right.name && queue_fields(&left.fields, &right.fields, work, seen)
++            if left.name != right.name || left.fields.len() != right.fields.len() {
++                return false;
++            }
++            if !enter_pair(left_kind, right_kind, seen) {
++                return true;
++            }
++            queue_scope(&left.fields, &right.fields, work)
+         }
+         (ValueKind::Function(left), ValueKind::Function(right)) => {
+             if left.name != right.name
+                 || left.params != right.params
+                 || left.captured.len() != right.captured.len()
+             {
+                 return false;
+             }
+-            let (left_id, right_id) = (
+-                Arc::as_ptr(&left.captured) as *const () as usize,
+-                Arc::as_ptr(&right.captured) as *const () as usize,
+-            );
+-            if !seen.insert((left_id, right_id)) {
++            if !enter_pair(left_kind, right_kind, seen) {
+                 return true;
+             }
+             left.captured
+                 .iter()
+                 .zip(right.captured.iter())
+-                .all(|(left, right)| queue_scope(left, right, work, seen))
++                .all(|(left, right)| queue_scope(left, right, work))
+         }
+         (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+         (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+         (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+@@ -662,41 +671,25 @@
+ /// it was reached through.
+ fn enter_pair(
+     left: &ValueKind,
+     right: &ValueKind,
+-    work: &mut Vec<(Value, Value)>,
+     seen: &mut std::collections::HashSet<(usize, usize)>,
+ ) -> bool {
+     match (node_identity(left), node_identity(right)) {
+         (Some(left), Some(right)) => seen.insert((left, right)),
+         _ => true,
+     }
+ }
+ 
+-/// Queues the value pairs of two field maps, answering `false` when the maps
+-/// differ: either a different number of fields, or a name the other map does
+-/// not have.
+-fn queue_fields(
+-    left: &Fields,
+-    right: &Fields,
+-    work: &mut Vec<(Value, Value)>,
+-    seen: &mut std::collections::HashSet<(usize, usize)>,
+-) -> bool {
+-    if left.len() != right.len() {
+-        return false;
+-    }
+-    if !enter_pair(left, right, work, seen) {
+-        return true;
+-    }
+-    queue_scope(left, right, work, seen)
+-}
+-
+ /// Queues one pair of value pairs for every field name both maps share.
++///
++/// The caller has already checked that the two maps hold the same number of
++/// fields, so a name missing from the other map is a difference. Field order
++/// is not compared, matching `IndexMap`'s own equality.
+ fn queue_scope(
+     left: &Fields,
+     right: &Fields,
+     work: &mut Vec<(Value, Value)>,
+-    seen: &mut std::collections::HashSet<(usize, usize)>,
+ ) -> bool {
+     for (name, value) in left.iter() {
+         let Some(other) = right.get(name) else {
+             return false;
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0308][0m[1m: arguments to this function are incorrect[0m
+    [1m[94m--> [0msrc/value.rs:630:38
+     [1m[94m|[0m
+[1m[94m 630[0m [1m[94m|[0m                 if let Some(equal) = crate::runtime::deques_equal(left, right) {
+     [1m[94m|[0m                                      [1m[91m^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: expected `&Value`, found `&Box<ObjectValue>`
+    [1m[94m--> [0msrc/value.rs:630:67
+     [1m[94m|[0m
+[1m[94m 630[0m [1m[94m|[0m                 if let Some(equal) = crate::runtime::deques_equal(left, right) {
+     [1m[94m|[0m                                                                   [1m[92m^^^^[0m
+     [1m[94m= [0m[1mnote[0m: expected reference `&[1m[35mValue[0m`
+                found reference `&[1m[35mBox<ObjectValue>[0m`
+[1m[92mnote[0m: expected `&Value`, found `&Box<ObjectValue>`
+    [1m[94m--> [0msrc/value.rs:630:73
+     [1m[94m|[0m
+[1m[94m 630[0m [1m[94m|[0m                 if let Some(equal) = crate::runtime::deques_equal(left, right) {
+     [1m[94m|[0m                                                                         [1m[92m^^^^^[0m
+     [1m[94m= [0m[1mnote[0m: expected reference `&[1m[35mValue[0m`
+                found reference `&[1m[35mBox<ObjectValue>[0m`
+[1m[92mnote[0m: function defined here
+    [1m[94m--> [0msrc/runtime.rs:2742:15
+     [1m[94m|[0m
+[1m[94m2742[0m [1m[94m|[0m pub(crate) fn deques_equal(left: &Value, right: &Value) -> Option<bool> {
+     [1m[94m|[0m               [1m[92m^^^^^^^^^^^^[0m [1m[94m------------[0m  [1m[94m-------------[0m
+
+[1mFor more information about this error, try `rustc --explain E0308`.[0m
+[1m[91merror[0m: could not compile `redblue` (lib) due to 1 previous error
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -594,8 +594,9 @@
+     work: &mut Vec<(Value, Value)>,
+     seen: &mut std::collections::HashSet<(usize, usize)>,
+ ) -> bool {
+     let (left_kind, right_kind) = ((left).kind(), (right).kind());
++    let (left_value, right_value) = (left, right);
+     match (left_kind, right_kind) {
+         (ValueKind::Nothing, ValueKind::Nothing) => true,
+         (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+         (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -627,9 +627,9 @@
+             crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+         }
+         (ValueKind::Object(left), ValueKind::Object(right)) => {
+             if left.name == "deque" && right.name == "deque" {
+-                if let Some(equal) = crate::runtime::deques_equal(left, right) {
++                if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
+                     return equal;
+                 }
+             }
+             if left.name != right.name || left.fields.len() != right.fields.len() {
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -20
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.15s
+[1m[92m     Running[0m tests/phase_178_structural_equality_test.rs (target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804)
+
+running 1 test
+test edge_identical_self_cycles_compare_equal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[offset=659, limit=60][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -660,22 +660,47 @@
+     left: &Value,
+     right: &Value,
+     direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+ ) -> Option<(&'static str, &'static str)> {
++    let mut seen = HashSet::new();
++    find_mixed_kinds_in(left, right, direct, &mut seen)
++}
++
++/// The scan for a mixed pair below `left` and `right`, remembering the
++/// container pairs it has already entered.
++///
++/// A host-built record can reach itself through a field, and without the
++/// visited pairs the recursion would descend the same pair of nodes forever.
++/// An already-entered pair has had all its children scanned on that first
++/// visit, so skipping it loses no mix and terminates.
++fn find_mixed_kinds_in(
++    left: &Value,
++    right: &Value,
++    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
++    seen: &mut HashSet<(usize, usize)>,
++) -> Option<(&'static str, &'static str)> {
+     if let Some(found) = direct(left, right) {
+         return Some(found);
+     }
++    if let (Some(left_node), Some(right_node)) = (
++        crate::value::node_identity((left).kind()),
++        crate::value::node_identity((right).kind()),
++    ) {
++        if !seen.insert((left_node, right_node)) {
++            return None;
++        }
++    }
+     match ((left).kind(), (right).kind()) {
+-        (ValueKind::List(a), ValueKind::List(b)) => find_list_mixed(a, b, direct),
++        (ValueKind::List(a), ValueKind::List(b)) => find_list_mixed(a, b, direct, seen),
+         (ValueKind::Record(a), ValueKind::Record(b)) => a.iter().find_map(|(name, value)| {
+             b.get(name)
+-                .and_then(|other| find_mixed_kinds(value, other, direct))
++                .and_then(|other| find_mixed_kinds_in(value, other, direct, seen))
+         }),
+         (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
+             a.fields.iter().find_map(|(name, value)| {
+                 b.fields
+                     .get(name)
+-                    .and_then(|other| find_mixed_kinds(value, other, direct))
++                    .and_then(|other| find_mixed_kinds_in(value, other, direct, seen))
+             })
+         }
+         _ => None,
+     }
+@@ -690,23 +715,28 @@
+ fn find_list_mixed(
+     a: &[Value],
+     b: &[Value],
+     direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
++    seen: &mut HashSet<(usize, usize)>,
+ ) -> Option<(&'static str, &'static str)> {
+     for index in 0..a.len().max(b.len()) {
+         match (a.get(index), b.get(index)) {
+             (Some(a), Some(b)) => {
+-                if let Some(found) = find_mixed_kinds(a, b, direct) {
++                if let Some(found) = find_mixed_kinds_in(a, b, direct, seen) {
+                     return Some(found);
+                 }
+             }
+             (Some(a), None) => {
+-                if let Some(found) = b.iter().find_map(|b| find_mixed_kinds(a, b, direct)) {
++                if let Some(found) =
++                    b.iter().find_map(|b| find_mixed_kinds_in(a, b, direct, seen))
++                {
+                     return Some(found);
+                 }
+             }
+             (None, Some(b)) => {
+-                if let Some(found) = a.iter().find_map(|a| find_mixed_kinds(a, b, direct)) {
++                if let Some(found) =
++                    a.iter().find_map(|a| find_mixed_kinds_in(a, b, direct, seen))
++                {
+                     return Some(found);
+                 }
+             }
+             (None, None) => {}
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "HashSet" src/runtime.rs | head -3; timeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -20
+19:use std::collections::{HashMap, HashSet};
+664:    let mut seen = HashSet::new();
+679:    seen: &mut HashSet<(usize, usize)>,
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.07s
+[1m[92m     Running[0m tests/phase_178_structural_equality_test.rs (target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804)
+
+running 1 test
+test edge_identical_self_cycles_compare_equal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 183,205p tests/phase_153_cycle_collector_test.rs; grep -n "fn into_vec\|fn take\|fn clear\|fn pop" src/value.rs | head
+/// Drops a chain iteratively so the test's own cleanup cannot overflow the
+/// stack that the collector is being tested not to overflow.
+fn dismantle(mut value: Value) {
+    loop {
+        let next = match &mut *value.kind_mut() {
+            ValueKind::Record(fields) => {
+                Shared::get_mut(fields).and_then(|fields| fields.shift_remove("next"))
+            }
+            _ => None,
+        };
+        match next {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+}
+
+#[test]
+fn edge_self_cycle_is_reclaimed_by_trial_deletion() {
+    let _serial = test_lock();
+    let (record, watch) = self_cycle();
+    drop(record);
+1300:    pub fn pop_last(&mut self) -> Option<Value> {
+2133:fn take_thread_cycle_candidate() -> bool {
+2141:fn take_cycle_candidates() -> bool {
+2452:fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remaining: &mut [usize]) {
+[0m$ [0msed -n 6630,6670p src/runtime.rs; grep -n "^#\[cfg(test)\]" src/runtime.rs | tail -3
+message.contains("bytes.read_u8") && message.contains("not a byte (0 to 255)"),
+                "the refusal for {number} should name the call and the byte range, got {message}"
+            );
+        }
+        // The same guard admits a finite whole byte through the same path.
+        let ok = bytes_read(
+            span,
+            "bytes.read_u8",
+            1,
+            true,
+            &[Value::list(vec![Value::Number(255.0)]), Value::Number(0.0)],
+        )
+        .expect("255 is a byte");
+        assert_eq!(ok, Value::Number(255.0));
+    }
+
+    /// The duplicate-key check stores candidates in a hash bucket. A bucket
+    /// with more than one entry must compare each candidate by equality rather
+    /// than refusing every later key that happens to share the hash. The hash
+    /// is supplied here so the collision is forced instead of waiting for a
+    /// real 64-bit collision.
+    #[test]
+    fn edge_a_hash_collision_does_not_refuse_two_distinct_keys() {
+        let constant_hash = |_: &Value| 0;
+        let distinct = Value::list(vec![
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
+            Value::list(vec![Value::Text("b".to_string()), Value::Number(2.0)]),
+        ]);
+        let pairs =
+            collection_pairs_with_hash(Span::new(1, 1), &distinct, "a counter", constant_hash)
+                .expect("two distinct keys must survive sharing one hash bucket");
+        assert_eq!(pairs.len(), 2, "both distinct keys must be kept");
+
+        let duplicate = Value::list(vec![
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(2.0)]),
+        ]);
+        let error =
+            collection_pairs_with_hash(Span::new(1, 1), &duplicate, "a counter", constant_hash)
+                .expect_err("equal keys must still be refused inside one hash bucket");
+        assert!(
+942:#[cfg(test)]
+6304:#[cfg(test)]
+6951:#[cfg(test)]
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 3915,3945p src/runtime.rs; sed -n 4020,4040p src/runtime.rs; grep -n "pub fn.*hash\|pub(crate) fn.*hash" src/runtime.rs | head
+.map(|(index, item)| {
+                        Value::list(vec![Value::Number(index as f64), item.clone()])
+                    })
+                    .collect();
+                Ok(Some(Value::list(indexed)))
+            }
+            _ => Err(Error::Runtime(
+                "enumerate requires one list".to_string(),
+                span,
+            )),
+        },
+        "product" => match Value::kinds(args).as_slice() {
+            [ValueKind::List(left), ValueKind::List(right)] => {
+                let count = match left.len().checked_mul(right.len()) {
+                    Some(count) if count <= MAX_PRODUCT_ITEMS => count,
+                    _ => {
+                        return Err(Error::Limit(
+                            format!(
+                                "product materialises at most {MAX_PRODUCT_ITEMS} pairs; \
+                                 {} items times {} items is past that limit",
+                                left.len(),
+                                right.len()
+                            ),
+                            span,
+                        ))
+                    }
+                };
+                let mut pairs = Vec::with_capacity(count);
+                for a in left.iter() {
+                    for b in right.iter() {
+                        pairs.push(Value::list(vec![a.clone(), b.clone()]));
+                span,
+            )),
+        },
+        // `sort` is stable, and a field name is the one-argument key selector:
+        // records that share a field value keep their input order. The list is
+        // copied, because Redblue lists are values and a sort returns a new one.
+        "sort" => match Value::kinds(args).as_slice() {
+            [ValueKind::List(items)] => sorted_list(span, items, None).map(Some),
+            [ValueKind::List(items), ValueKind::Text(field)] => {
+                sorted_list(span, items, Some(field)).map(Some)
+            }
+            [ValueKind::List(_), other] => Err(Error::Runtime(
+                format!(
+                    "sort with a field requires a field name, but was given a {}",
+                    other.type_name()
+                ),
+                span,
+            )),
+            _ => Err(Error::Runtime(
+                "sort requires a list and an optional field name".to_string(),
+                span,
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "group_value_hash" src/runtime.rs
+2321:fn group_value_hash(value: &Value) -> u64 {
+2337:                hash = combine_hash(hash, group_value_hash(item));
+2372:        entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+2397:            entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+2406:    collection_pairs_with_hash(span, value, what, group_value_hash)
+2795:        hash = combine_hash(hash, group_value_hash(&item));
+3967:                    let hash = group_value_hash(item);
+4064:                    let hash = group_value_hash(item);
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 2321,2420p src/runtime.rs
+fn group_value_hash(value: &Value) -> u64 {
+    match (value).kind() {
+        ValueKind::Nothing => hash_tagged_u64(HASH_NOTHING, 0),
+        ValueKind::Number(number) => {
+            let bits = if *number == 0.0 {
+                0.0f64.to_bits()
+            } else {
+                number.to_bits()
+            };
+            hash_tagged_u64(HASH_NUMBER, bits)
+        }
+        ValueKind::Text(text) => hash_tagged_bytes(HASH_TEXT, text.as_bytes()),
+        ValueKind::YesNo(flag) => hash_tagged_u64(HASH_YES_NO, u64::from(*flag)),
+        ValueKind::List(items) => {
+            let mut hash = hash_tagged_u64(HASH_LIST, items.len() as u64);
+            for item in items.iter() {
+                hash = combine_hash(hash, group_value_hash(item));
+            }
+            hash
+        }
+        ValueKind::Record(fields) => group_fields_hash(HASH_RECORD, fields),
+        ValueKind::Object(object) => {
+            if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
+                return hash_tagged_bytes(HASH_TEXT, text.as_bytes());
+            }
+            if object.name == "deque" {
+                if let Some(hash) = deque_items_hash(value) {
+                    return hash;
+                }
+            }
+            let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, object.name.as_bytes());
+            hash = combine_hash(hash, group_fields_hash(HASH_OBJECT_FIELDS, &object.fields));
+            hash
+        }
+        ValueKind::Function(function) => group_function_hash(function),
+        ValueKind::Builtin(name) => hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()),
+        ValueKind::Date(date) => hash_tagged_bytes(HASH_DATE, format!("{:?}", date).as_bytes()),
+        ValueKind::Duration(duration) => {
+            hash_tagged_bytes(HASH_DURATION, format!("{:?}", duration).as_bytes())
+        }
+        ValueKind::Decimal(decimal) => {
+            hash_tagged_bytes(HASH_DECIMAL, decimal.to_string().as_bytes())
+        }
+    }
+}
+
+fn group_fields_hash(tag: u8, fields: &crate::value::Fields) -> u64 {
+    let hash = hash_tagged_u64(tag, fields.len() as u64);
+    let mut entries = 0u64;
+    for (name, value) in fields.iter() {
+        let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
+        entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+    }
+    combine_hash(hash, entries)
+}
+
+fn group_function_hash(function: &crate::value::FunctionValue) -> u64 {
+    let mut hash = hash_tagged_bytes(HASH_FUNCTION_NAME, function.name.as_bytes());
+    hash = combine_hash(
+        hash,
+        hash_tagged_u64(HASH_FUNCTION_PARAMS_LEN, function.params.len() as u64),
+    );
+    for param in &function.params {
+        hash = combine_hash(
+            hash,
+            hash_tagged_bytes(HASH_FUNCTION_PARAM, param.as_bytes()),
+        );
+    }
+    hash = combine_hash(
+        hash,
+        hash_tagged_u64(HASH_FUNCTION_SCOPES_LEN, function.captured.len() as u64),
+    );
+    for scope in function.captured.iter() {
+        let mut entries = 0u64;
+        for (name, value) in scope.iter() {
+            let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
+            entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+        }
+        hash = combine_hash(hash, entries);
+    }
+    hash
+}
+
+/// The `[key, value]` pairs a Counter or a defaultdict stores.
+fn collection_pairs(span: Span, value: &Value, what: &str) -> Result<Vec<(Value, Value)>> {
+    collection_pairs_with_hash(span, value, what, group_value_hash)
+}
+
+/// The same check with the key hash supplied, so a test can force two distinct
+/// keys into one bucket.
+///
+/// A repeated key is refused rather than letting `count` answer one entry while
+/// `most_common` lists both, or letting `put` update the first copy and leave a
+/// stale second one. The hash index makes the check expected-linear: a pair is
+/// compared only with earlier keys that share its hash. A hash collision is
+/// resolved by equality, and a bucket that many distinct keys share costs one
+/// comparison per earlier key in that bucket, so the worst case is still
+/// quadratic rather than linear.
+fn collection_pairs_with_hash<F>(
+    span: Span,
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "pub fn run_source_value" -A 25 src/lib.rs; sed -n 1285,1330p src/value.rs
+285:pub fn run_source_value(source: &str) -> Result<Value, Error> {
+286-    run_source_value_in(source, Path::new("."))
+287-}
+288-
+289-/// [`run_source_value`] against `root` — see [`run_source_in`].
+290:pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+291-    run_source_value_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+292-}
+293-
+294-/// [`run_source_value_in`] binding `profile`'s standard library.
+295-///
+296-/// The value-returning counterpart of [`run_source_in_with_profile`]: it runs
+297-/// through the analyzer, so a call into a module the profile omits is refused,
+298-/// and returns what the program evaluated to rather than only whether it ran.
+299:pub fn run_source_value_in_with_profile(
+300-    source: &str,
+301-    root: &Path,
+302-    profile: stdlib::StdlibProfile,
+303-) -> Result<Value, Error> {
+304-    // A program starts from the documented defaults. The configuration is
+305-    // thread-local: this reset reaches the inline wasm path, and the interpreter
+306-    // resets again on the thread it actually runs the program on, so a native
+307-    // run cannot inherit an earlier program's threshold, destination or
+308-    // timestamp mode.
+309-    logging::reset();
+310-    let tokens = Lexer::tokenize(source)?;
+311-    let ast = parser::parse(tokens)?;
+312-    analyzer::analyze_in(&ast, root)?;
+313-
+314-    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
+315-    result
+316-}
+317-
+318-pub fn run_repl() {
+319-    let mut repl = repl::Repl::new();
+320-    repl.run();
+321-}
+322-
+323-/// Rejects a run that executed nothing, whichever form of `rb test` asked for
+324-/// it. A file or project that defines no `test` blocks — or whose only markers
+    /// The items in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Value> {
+        self.as_slice().iter()
+    }
+
+    /// An owned vector holding the same items.
+    pub fn to_vec(&self) -> Vec<Value> {
+        self.as_slice().to_vec()
+    }
+
+    /// Removes and returns the last item, or `None` when the list is empty.
+    ///
+    /// Taking the item out before the list is dropped is what lets a caller
+    /// dismantle a deep chain of one-element lists without the recursive drop
+    /// that would overflow the stack.
+    pub fn pop_last(&mut self) -> Option<Value> {
+        if self.is_heap() {
+            let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+            return Shared::make_mut(items).pop();
+        }
+        let inline = unsafe { &mut self.repr.inline };
+        if inline.len == 0 {
+            return None;
+        }
+        inline.len -= 1;
+        let index = inline.len as usize;
+        // Moves the live value out and leaves its slot uninitialized, which the
+        // `len` bound already excludes from every read.
+        Some(unsafe { inline.items[index].assume_init_read() })
+    }
+
+    /// Appends `value`, growing inline storage until it spills to the heap.
+    ///
+    /// A heap-backed list keeps the copy-on-write rule: when another handle to
+    /// the `Vec` still exists, `Arc::make_mut` clones it before writing, so the
+    /// append is never visible through another binding.
+    pub fn push(&mut self, value: Value) {
+        if self.is_heap() {
+            let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+            Shared::make_mut(items).push(value);
+            return;
+        }
+        let grown = {
+            let inline = unsafe { &mut self.repr.inline };
+            let used = inline.len as usize;
+            if used < SMALL_LIST_CAPACITY {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 7060,7100p src/runtime.rs; wc -l src/runtime.rs; tail -25 src/runtime.rs
+"{} must produce a named failure, got {:?}",
+                what,
+                failure
+            );
+        }
+    }
+
+    fn runtime_message(error: Error) -> String {
+        match error {
+            Error::Runtime(message, _) => message,
+            other => panic!("expected a Runtime error, got {other:?}"),
+        }
+    }
+
+    /// An odd number of hex digits is a refusal, and it names the digit that has
+    /// no pair rather than only the end of the text.
+    #[test]
+    fn edge_decode_hex_names_the_unpaired_digit() {
+        let message = runtime_message(
+            decode_hex(Span::new(1, 1), "486").expect_err("odd length must be refused"),
+        );
+        assert!(
+            message.contains("position 2") && message.contains("position 3"),
+            "the unpaired digit and the end must both be named, got `{message}`"
+        );
+        assert_eq!(
+            runtime_message(
+                decode_hex(Span::new(1, 1), "48 69").expect_err("space must be refused")
+            ),
+            "hex.decode: invalid hex digit ' ' at position 2"
+        );
+    }
+
+    /// Base64 accepts both padding forms and still names the byte that makes it
+    /// refuse, so a corrupt payload cannot pass as a shorter one.
+    #[test]
+    fn edge_decode_base64_accepts_padding_forms_and_names_invalid_bytes() {
+        assert_eq!(
+            decode_base64(Span::new(1, 1), "aGk=").expect("padded input"),
+            vec![104, 105]
+        );
+7142 src/runtime.rs
+    /// number by accident.
+    #[test]
+    fn edge_seconds_for_instant_refuses_non_finite_instants() {
+        for (value, what) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "infinity"),
+            (f64::NEG_INFINITY, "negative infinity"),
+        ] {
+            let error = seconds_for_instant(value, "time.from_unix", Span::new(1, 1))
+                .expect_err("a non-finite instant must be refused");
+            match error {
+                Error::Runtime(message, span) => {
+                    assert!(
+                        message.contains("finite") && message.contains("time.from_unix"),
+                        "{} must be refused by name and finiteness, got `{}`",
+                        what,
+                        message
+                    );
+                    assert_eq!(span, Span::new(1, 1));
+                }
+                other => panic!("{} should be a Runtime error, got {:?}", what, other),
+            }
+        }
+    }
+}
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 6945,6985p src/runtime.rs
+/// `crate::testing::assertions`, not with a private copy of the wording. The
+/// `expect` statement and the bytecode VM already route through that library;
+/// a private duplicate here is how the three drift apart.
+///
+/// The parser turns `expect a to be b` into the `Expect` statement, so this arm
+/// is reached through `builtin` directly rather than through a `.rb` file.
+#[cfg(test)]
+mod expect_builtin_tests {
+    use super::*;
+    use crate::testing::assertions::assert_values_equal;
+
+    fn call(name: &str, args: &[Value]) -> Result<Option<Value>> {
+        builtin(Span::new(7, 5), name, args)
+    }
+
+    #[test]
+    fn the_builtin_prints_the_message_the_assertion_library_builds() {
+        for name in ["expect", "assert"] {
+            let error = call(name, &[Value::Number(1.0), Value::Number(2.0)])
+                .expect_err("1 is not 2, so the assertion must fail");
+
+            let built = assert_values_equal(&Value::Number(2.0), &Value::Number(1.0))
+                .expect_err("1 is not 2")
+                .to_string();
+
+            match error {
+                Error::Runtime(message, span) => {
+                    assert_eq!(
+                        message, built,
+                        "`{}` must report the failure the library builds",
+                        name
+                    );
+                    assert_eq!(
+                        span,
+                        Span::new(7, 5),
+                        "the failure must be reported against the call site"
+                    );
+                }
+                other => panic!("`{}` must fail with a Runtime error, got {:?}", name, other),
+            }
+        }
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "^mod .*tests\|^#\[cfg(test)\]\|^mod " src/runtime.rs | tail -12
+156:#[cfg(test)]
+157:mod module_binding_order_tests {
+929:#[cfg(test)]
+942:#[cfg(test)]
+6304:#[cfg(test)]
+6305:mod tests {
+6951:#[cfg(test)]
+6952:mod expect_builtin_tests {
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n 6905,6952p src/runtime.rs
+message.contains("time.unix"),
+                    "{} must be refused as a time.unix error, got `{}`",
+                    what,
+                    message
+                ),
+                Ok(secs) => panic!("{} must be refused, got {} seconds", what, secs),
+                other => panic!("should be a Runtime error, got {:?}", other),
+            }
+        }
+    }
+
+    /// A date inside the window is a timestamp, and the same instant read back
+    /// through `time.format` must name it again. This is what makes the two
+    /// builtins agree rather than merely both return a number.
+    #[test]
+    fn a_date_inside_the_window_round_trips_through_time_format() {
+        for (text, expected) in [
+            ("1970-01-01 00:00:00", 0_i64),
+            ("1969-12-31 23:59:59", -1),
+            ("2024-01-15 12:30:00", 1_705_321_800),
+            ("9999-12-31 23:59:59", 253_402_300_799),
+            ("+10000-01-01 00:00:00", 253_402_300_800),
+        ] {
+            let date = parse_iso8601(text, "time.unix", Span::new(1, 1))
+                .unwrap_or_else(|e| panic!("{} should parse, got {:?}", text, e));
+            let seconds = unix_seconds_for(date, "time.unix", Span::new(1, 1))
+                .unwrap_or_else(|e| panic!("{} is a real date, got {:?}", text, e));
+            assert_eq!(seconds, expected, "{} should count from the epoch", text);
+            // The point of the shared window: what `time.unix` produces,
+            // `time.format` must accept.
+            assert!(
+                seconds_for_format(seconds as f64, Span::new(1, 1)).is_ok(),
+                "{} must produce a timestamp time.format can read back",
+                text
+            );
+        }
+    }
+}
+
+/// The `expect` / `assert` builtin must build its failure message with
+/// `crate::testing::assertions`, not with a private copy of the wording. The
+/// `expect` statement and the bytecode VM already route through that library;
+/// a private duplicate here is how the three drift apart.
+///
+/// The parser turns `expect a to be b` into the `Expect` statement, so this arm
+/// is reached through `builtin` directly rather than through a `.rb` file.
+#[cfg(test)]
+mod expect_builtin_tests {
+> build · deepseek-v4.1-flash-free
+Now the remaining tests. First the integration tests:
+[0m← [0mWrite tests/phase_178_structural_equality_test.rs
+Wrote file successfully: tests/phase_178_structural_equality_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -40
+[1m[96mhelp[0m: provide the argument
+     [1m[94m|[0m
+[1m[94m 235[0m [1m[94m| [0m        Value::number(f64::NEG_INFINITY[92m, /* Span */[0m).is_err(),
+     [1m[94m|[0m                                        [92m++++++++++++[0m
+
+[1m[91merror[E0061][0m[1m: this function takes 2 arguments but 1 argument was supplied[0m
+    [1m[94m--> [0mtests/phase_178_structural_equality_test.rs:247:20
+     [1m[94m|[0m
+[1m[94m 247[0m [1m[94m|[0m     let negative = Value::number(-0.0).expect("-0.0 is finite");
+     [1m[94m|[0m                    [1m[91m^^^^^^^^^^^^^[0m[1m[94m------[0m [1m[94margument #2 of type `Span` is missing[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: associated function defined here
+    [1m[94m--> [0msrc/value.rs:2859:12
+     [1m[94m|[0m
+[1m[94m2859[0m [1m[94m|[0m     pub fn number(n: f64, span: Span) -> Result<Value> {
+     [1m[94m|[0m            [1m[92m^^^^^^[0m
+[1m[96mhelp[0m: provide the argument
+     [1m[94m|[0m
+[1m[94m 247[0m [1m[94m| [0m    let negative = Value::number(-0.0[92m, /* Span */[0m).expect("-0.0 is finite");
+     [1m[94m|[0m                                      [92m++++++++++++[0m
+
+[1m[91merror[E0061][0m[1m: this function takes 2 arguments but 1 argument was supplied[0m
+    [1m[94m--> [0mtests/phase_178_structural_equality_test.rs:248:20
+     [1m[94m|[0m
+[1m[94m 248[0m [1m[94m|[0m     let positive = Value::number(0.0).expect("0.0 is finite");
+     [1m[94m|[0m                    [1m[91m^^^^^^^^^^^^^[0m[1m[94m-----[0m [1m[94margument #2 of type `Span` is missing[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: associated function defined here
+    [1m[94m--> [0msrc/value.rs:2859:12
+     [1m[94m|[0m
+[1m[94m2859[0m [1m[94m|[0m     pub fn number(n: f64, span: Span) -> Result<Value> {
+     [1m[94m|[0m            [1m[92m^^^^^^[0m
+[1m[96mhelp[0m: provide the argument
+     [1m[94m|[0m
+[1m[94m 248[0m [1m[94m| [0m    let positive = Value::number(0.0[92m, /* Span */[0m).expect("0.0 is finite");
+     [1m[94m|[0m                                     [92m++++++++++++[0m
+
+[1mFor more information about this error, try `rustc --explain E0061`.[0m
+[1m[91merror[0m: could not compile `redblue` (test "phase_178_structural_equality_test") due to 5 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && python3 - <<'EOF'
+import re
+p='tests/phase_178_structural_equality_test.rs'
+s=open(p).read()
+s=s.replace("use redblue::{\n    run_source_value, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,\n};",
+"use redblue::{\n    run_source_value, Fields, FunctionBody, FunctionValue, Shared, Span, Value, ValueKind,\n};")
+s=s.replace("Value::number(f64::NAN)","Value::number(f64::NAN, Span::new(1, 1))")
+s=s.replace("Value::number(f64::INFINITY)","Value::number(f64::INFINITY, Span::new(1, 1))")
+s=s.replace("Value::number(f64::NEG_INFINITY)","Value::number(f64::NEG_INFINITY, Span::new(1, 1))")
+s=s.replace("Value::number(-0.0)","Value::number(-0.0, Span::new(1, 1))")
+s=s.replace("Value::number(0.0)","Value::number(0.0, Span::new(1, 1))")
+open(p,'w').write(s)
+EOF
+timeout 600 cargo test --test phase_178_structural_equality_test 2>&1 | tail -40
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.13s
+[1m[92m     Running[0m tests/phase_178_structural_equality_test.rs (target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804)
+
+running 7 tests
+test edge_identical_self_cycles_compare_equal ... ok
+test edge_direct_record_cycle_compares_without_overflow ... ok
+test edge_differing_cycles_compare_unequal ... ok
+test edge_record_field_order_does_not_affect_equality ... ok
+test edge_negative_zero_equals_positive_zero ... ok
+test edge_non_finite_numbers_are_refused_on_both_engines ... ok
+test edge_deeply_nested_lists_compare_without_stack_overflow ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "Value::Date(Box::new" src/runtime.rs | head -5; grep -n "register_cycle_candidate" src/runtime.rs | head -5
+571:        .map(|d| Value::Date(Box::new(d)))
+583:        .map(|d| Value::Date(Box::new(d)))
+1749:        .map(|d| Value::Date(Box::new(d)))
+1763:        .map(|d| Value::Date(Box::new(d)))
+4706:            Ok(Some(Value::Date(Box::new(date))))
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -6938,8 +6938,92 @@
+                 text
+             );
+         }
+     }
++
++    /// A record whose own field map holds the record itself.
++    ///
++    /// The language surface copies before writing, so it cannot close a cycle;
++    /// this is the same escape hatch phase 153 uses to build one. The whole
++    /// test is single-threaded and no map is borrowed across the call.
++    fn cyclic_record_holding(value: Value) -> Value {
++        let mut record = Value::record(crate::value::Fields::new());
++        assert!(
++            record.set_field("when", value),
++            "the field must be new on a fresh record"
++        );
++        let fields = match record.kind() {
++            ValueKind::Record(fields) => fields,
++            other => panic!("expected a record, got {other:?}"),
++        };
++        let raw = Shared::as_ptr(fields) as *mut crate::value::Fields;
++        // SAFETY: this test is the only thread touching the record and the map
++        // is not borrowed across the call.
++        unsafe {
++            (*raw).insert("self".to_string(), record.clone());
++        }
++        record.register_cycle_candidate();
++        record
++    }
++
++    /// The mixed-kind scan ran before equality comparison and recursed through
++    /// record fields, so a self-referential record made `is` descend forever
++    /// instead of reaching its refusal. The scan now remembers the pairs it has
++    /// entered; the mix inside the cycle must still be found and named.
++    #[test]
++    fn edge_mixed_kind_scan_terminates_on_a_cyclic_record() {
++        let date = Value::Date(Box::new(
++            parse_iso8601("2024-01-15 12:30:00", "test", Span::new(1, 1))
++                .expect("a real date must parse"),
++        ));
++        let left = cyclic_record_holding(date);
++        let right = cyclic_record_holding(Value::Number(1.0));
++
++        let error = equality(Span::new(1, 1), left, right, false)
++            .expect_err("a date inside a cyclic record compared with a number must be refused");
++        let message = runtime_message(error);
++        assert!(
++            message.contains("date") && message.contains("number"),
++            "the refusal must name both kinds, got `{message}`"
++        );
++
++        // Two records that are both self-referential and hold no mix compare
++        // equal instead of recursing down the cycle.
++        let one = cyclic_record_holding(Value::Number(1.0));
++        let also_one = cyclic_record_holding(Value::Number(1.0));
++        let equal = equality(Span::new(1, 1), one, also_one, false)
++            .expect("two equal cyclic records are comparable");
++        assert_eq!(equal, Value::YesNo(true));
++    }
++
++    /// The equality walk and the collection hash must agree: equal values hash
++    /// the same, including values nested deeply enough that the comparison no
++    /// longer uses the call stack. A Counter or set keyed by such a value finds
++    /// its entry by hash before it compares.
++    #[test]
++    fn edge_deep_equal_lists_hash_the_same() {
++        let mut left = Value::Number(1.0);
++        let mut right = Value::Number(1.0);
++        let mut different = Value::Number(2.0);
++        for _ in 0..500 {
++            left = Value::list(vec![left]);
++            right = Value::list(vec![right]);
++            different = Value::list(vec![different]);
++        }
++        assert!(
++            left == right,
++            "a 500-deep chain of one-item lists must compare equal"
++        );
++        assert_eq!(
++            group_value_hash(&left),
++            group_value_hash(&right),
++            "equal deep values must produce the same collection hash"
++        );
++        assert!(
++            !(left == different),
++            "a different leaf at the bottom must make the chains unequal"
++        );
++    }
+ }
+ 
+ /// The `expect` / `assert` builtin must build its failure message with
+ /// `crate::testing::assertions`, not with a private copy of the wording. The
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --lib runtime::tests::edge_ 2>&1 | tail -25
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0425][0m[1m: cannot find function `runtime_message` in this scope[0m
+    [1m[94m--> [0msrc/runtime.rs:6983:23
+     [1m[94m|[0m
+[1m[94m6983[0m [1m[94m|[0m         let message = runtime_message(error);
+     [1m[94m|[0m                       [1m[91m^^^^^^^^^^^^^^^[0m [1m[91mnot found in this scope[0m
+     [1m[94m|[0m
+[1m[92mnote[0m: function `crate::runtime::expect_builtin_tests::runtime_message` exists but is inaccessible
+    [1m[94m--> [0msrc/runtime.rs:7151:5
+     [1m[94m|[0m
+[1m[94m7151[0m [1m[94m|[0m     fn runtime_message(error: Error) -> String {
+     [1m[94m|[0m     [1m[92m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[92mnot accessible[0m
+
+[1mFor more information about this error, try `rustc --explain E0425`.[0m
+[1m[91merror[0m: could not compile `redblue` (lib test) due to 1 previous error
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -6979,9 +6979,12 @@
+         let right = cyclic_record_holding(Value::Number(1.0));
+ 
+         let error = equality(Span::new(1, 1), left, right, false)
+             .expect_err("a date inside a cyclic record compared with a number must be refused");
+-        let message = runtime_message(error);
++        let message = match error {
++            Error::Runtime(message, _) => message,
++            other => panic!("expected a Runtime error, got {other:?}"),
++        };
+         assert!(
+             message.contains("date") && message.contains("number"),
+             "the refusal must name both kinds, got `{message}`"
+         );
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --lib runtime::tests::edge_ 2>&1 | tail -25
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 9.30s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/9f39abcbcc8dfc8b/out/redblue-9f39abcbcc8dfc8b)
+
+running 17 tests
+test runtime::tests::edge_a_body_larger_than_the_limit_is_cut_off_one_byte_past_it ... ok
+test runtime::tests::edge_a_body_exactly_at_the_limit_is_not_cut_off ... ok
+test runtime::tests::edge_a_clock_before_the_epoch_is_a_runtime_error ... ok
+test runtime::tests::edge_a_date_outside_the_window_both_builtins_accept_is_refused ... ok
+test runtime::tests::edge_a_declared_charset_is_honoured_when_decoding_a_bounded_body ... ok
+test runtime::tests::edge_a_hash_collision_does_not_refuse_two_distinct_keys ... ok
+test runtime::tests::edge_a_reader_failure_is_reported_as_a_catchable_runtime_error ... ok
+test runtime::tests::edge_a_sleep_the_clock_cannot_wait_is_a_runtime_error ... ok
+test runtime::tests::edge_a_timestamp_naming_no_instant_is_refused ... ok
+test runtime::tests::edge_an_empty_body_and_a_zero_limit_read_as_empty ... ok
+test runtime::tests::edge_bytes_refuses_a_non_finite_element ... ok
+test runtime::tests::edge_json_writes_a_number_that_is_not_finite_as_null ... ok
+test runtime::tests::edge_lru_cache_keys_function_arguments_by_identity ... ok
+test runtime::tests::edge_mixed_kind_scan_terminates_on_a_cyclic_record ... ok
+test runtime::tests::edge_deep_equal_lists_hash_the_same ... ok
+test runtime::tests::edge_the_network_body_cap_is_published_and_bounded ... ok
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.12s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "PartialEq for FunctionValue\|FunctionValue::eq\|a == b.*Function" src/ | head; grep -rn "\.eq(" src/runtime.rs | head
+src/value.rs:227:impl PartialEq for FunctionValue {
+[0m$ [0mgrep -rn "fields == \|== .*\.fields\|captured == \|scopes ==" src/ | head -20; grep -rn "FunctionValue>()\|: FunctionValue ==" src/ | head
+src/runtime.rs:2096:                && a.fields.len() == b.fields.len()
+src/value.rs:229:        self.name == other.name && self.params == other.params && self.captured == other.captured
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all -- --check 2>&1 | head -60
+Diff in /home/runner/work/rbops/rbops/redblue/src/runtime.rs:726:
+                 }
+             }
+             (Some(a), None) => {
+-                if let Some(found) =
+-                    b.iter().find_map(|b| find_mixed_kinds_in(a, b, direct, seen))
++                if let Some(found) = b
++                    .iter()
++                    .find_map(|b| find_mixed_kinds_in(a, b, direct, seen))
+                 {
+                     return Some(found);
+                 }
+Diff in /home/runner/work/rbops/rbops/redblue/src/runtime.rs:734:
+             }
+             (None, Some(b)) => {
+-                if let Some(found) =
+-                    a.iter().find_map(|a| find_mixed_kinds_in(a, b, direct, seen))
++                if let Some(found) = a
++                    .iter()
++                    .find_map(|a| find_mixed_kinds_in(a, b, direct, seen))
+                 {
+                     return Some(found);
+                 }
+Diff in /home/runner/work/rbops/rbops/redblue/src/value.rs:686:
+ /// The caller has already checked that the two maps hold the same number of
+ /// fields, so a name missing from the other map is a difference. Field order
+ /// is not compared, matching `IndexMap`'s own equality.
+-fn queue_scope(
+-    left: &Fields,
+-    right: &Fields,
+-    work: &mut Vec<(Value, Value)>,
+-) -> bool {
++fn queue_scope(left: &Fields, right: &Fields, work: &mut Vec<(Value, Value)>) -> bool {
+     for (name, value) in left.iter() {
+         let Some(other) = right.get(name) else {
+             return false;
+Diff in /home/runner/work/rbops/rbops/redblue/tests/phase_178_structural_equality_test.rs:121:
+ /// Runs `source` on both engines and asserts both refuse it with `needle`.
+ #[track_caller]
+ fn both_refuse(source: &str, needle: &str) {
+-    for (engine, result) in [("tree-walker", tree(source)), ("bytecode VM", bytecode(source))] {
++    for (engine, result) in [
++        ("tree-walker", tree(source)),
++        ("bytecode VM", bytecode(source)),
++    ] {
+         let message = result.expect_err("the program must be refused");
+         assert!(
+             message.contains(needle),
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all && cargo fmt --all -- --check && git status --short
+M src/runtime.rs
+ M src/value.rs
+?? tests/phase_178_structural_equality_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 900 cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m    Checking[0m rustls-pemfile v1.0.4
+[1m[92m    Checking[0m serde_urlencoded v0.7.1
+[1m[92m    Checking[0m url v2.5.8
+[1m[92m    Checking[0m digest v0.10.7
+[1m[92m    Checking[0m nix v0.31.3
+[1m[92m    Checking[0m getrandom v0.4.3
+[1m[92m    Checking[0m num-integer v0.1.47
+[1m[92m    Checking[0m num-complex v0.4.6
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Checking[0m hyper-tls v0.5.0
+[1m[92m    Checking[0m iana-time-zone v0.1.65
+[1m[92m    Checking[0m mime v0.3.17
+[1m[92m    Checking[0m utf8parse v0.2.2
+[1m[92m    Checking[0m ipnet v2.12.2
+[1m[92m    Checking[0m sync_wrapper v0.1.2
+[1m[92m    Checking[0m unicode-segmentation v1.13.3
+[1m[92m    Checking[0m home v0.5.12
+[1m[92m    Checking[0m unicode-width v0.2.2
+[1m[92m    Checking[0m cpufeatures v0.2.17
+[1m[92m    Checking[0m sha2 v0.10.9
+[1m[92m    Checking[0m reqwest v0.11.27
+[1m[92m    Checking[0m regex v1.13.1
+[1m[92m    Checking[0m rustyline v18.0.1
+[1m[92m    Checking[0m chrono v0.4.45
+[1m[92m    Checking[0m ndarray v0.15.6
+[1m[92m    Checking[0m uuid v1.29.0
+[1m[92m    Checking[0m hex v0.4.3
+[1m[92m    Checking[0m zmij v1.0.23
+[1m[92m    Checking[0m serde_json v1.0.151
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 24.10s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 900 cargo test --lib 2>&1 | tail -12
+4: redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0}
+   5: <redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    doc_link_tests::doc_links_resolve_to_public_items
+    repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended
+
+test result: FAILED. 880 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 22.14s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit stash && timeout 300 cargo test --lib repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended 2>&1 | tail -15; git stash pop
+Saved working directory and index state WIP on main: bc75969 chore(release): bump patch v0.22.1 (phase-176)
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on build directory
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 9.41s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/9f39abcbcc8dfc8b/out/redblue-9f39abcbcc8dfc8b)
+
+running 1 test
+test repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 879 filtered out; finished in 0.02s
+
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   src/runtime.rs
+	modified:   src/value.rs
+
+Untracked files:
+  (use "git add <file>..." to include in what will be committed)
+	tests/phase_178_structural_equality_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+Dropped refs/stash@{0} (a2d9d5e102d4edae5e5244a7d2982abc1b1a18ba)
+[0m$ [0mtimeout 300 cargo test --lib doc_link_tests 2>&1 | tail -30
+thread 'doc_link_tests::doc_links_resolve_to_public_items' (12472) panicked at src/lib.rs:1348:28:
+cargo doc without --document-private-items must produce no warnings:
+[1m[91merror[0m[1m: public documentation for `<unknown>` links to private item `structural_eq`[0m
+   [1m[94m--> [0msrc/value.rs:550:43
+    [1m[94m|[0m
+[1m[94m550[0m [1m[94m|[0m /// The structural comparison itself is [`structural_eq`], which is coinductive
+    [1m[94m|[0m                                           [1m[91m^^^^^^^^^^^^^[0m [1m[91mthis item is private[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: this link will resolve properly if you pass `--document-private-items`
+    [1m[94m= [0m[1mnote[0m: `-D rustdoc::private-intra-doc-links` implied by `-D warnings`
+    [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[allow(rustdoc::private_intra_doc_links)]`
+
+[1m[91merror[0m: could not document `redblue`
+
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: redblue::doc_link_tests::assert_crate_docs_clean
+   3: redblue::doc_link_tests::doc_links_resolve_to_public_items
+   4: redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0}
+   5: <redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    doc_link_tests::doc_links_resolve_to_public_items
+
+test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 874 filtered out; finished in 3.73s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -546,9 +546,9 @@
+ /// leaking the construction history through `is`, `==`, Counter keys and
+ /// `collections.get`. The runtime answers the logical comparison; an object that
+ /// is not a well-formed deque falls back to the structural rule below.
+ ///
+-/// The structural comparison itself is [`structural_eq`], which is coinductive
++/// The structural comparison itself is `structural_eq`, which is coinductive
+ /// and iterative: a record can reach itself through a field holding a function
+ /// whose captured scope holds the record again (a host embedding the runtime
+ /// can build such a graph, and `lru_cache` answers can close one), and a
+ /// structure can be nested deeper than the call stack. Comparing either used to
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -571,9 +571,9 @@
+ ///
+ /// Equality of a record or object's fields is order-independent, matching
+ /// `IndexMap`'s own equality: the same names with the same values compare
+ /// equal whichever order the fields were written in.
+-pub fn structural_eq(left: &Value, right: &Value) -> bool {
++pub(crate) fn structural_eq(left: &Value, right: &Value) -> bool {
+     let mut work: Vec<(Value, Value)> = Vec::new();
+     let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+     if !step_eq(left, right, &mut work, &mut seen) {
+         return false;
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 900 cargo test --lib 2>&1 | tail -12
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 882 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.85s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls tests/*.rs | wc -l; ls tests/*.rs | head -60
+120
+tests/agent_permissions_test.rs
+tests/assertions_test.rs
+tests/bench_test.rs
+tests/bootstrap_selfhost_test.rs
+tests/bootstrap_ship_test.rs
+tests/bundle_test.rs
+tests/bytecode_docs_test.rs
+tests/bytecode_test.rs
+tests/bytecode_vm_test.rs
+tests/bytes_pack_test.rs
+tests/call_depth_test.rs
+tests/capability_test.rs
+tests/catch_binding_test.rs
+tests/checkpoint_ancestry_test.rs
+tests/closure_capture_test.rs
+tests/collections_test.rs
+tests/comparison_lex_test.rs
+tests/comparison_words_test.rs
+tests/constant_test.rs
+tests/coverage_test.rs
+tests/data_formats_test.rs
+tests/debug_cli_test.rs
+tests/debug_watch_test.rs
+tests/debugger_test.rs
+tests/diagnostics_test.rs
+tests/differential_test.rs
+tests/disasm_cli_test.rs
+tests/discovery_test.rs
+tests/doc_blocks_test.rs
+tests/doc_test.rs
+tests/else_if_test.rs
+tests/encoding_hashing_test.rs
+tests/expect_test.rs
+tests/failure_channel_test.rs
+tests/ffi_test.rs
+tests/for_range_test.rs
+tests/formatter_test.rs
+tests/function_literal_test.rs
+tests/gradual_type_annotation_test.rs
+tests/handout_claims_test.rs
+tests/index_bounds_test.rs
+tests/index_words_test.rs
+tests/interpolation_test.rs
+tests/keyword_reservation_test.rs
+tests/lexer_robustness_test.rs
+tests/libraries_policy_test.rs
+tests/linter_test.rs
+tests/list_append_test.rs
+tests/list_push_test.rs
+tests/loop_bounds_test.rs
+tests/loop_control_test.rs
+tests/loop_instruction_test.rs
+tests/manifest_test.rs
+tests/matrix_test.rs
+tests/memory_model_test.rs
+tests/method_map_test.rs
+tests/might_fail_test.rs
+tests/mod_in_test.rs
+tests/module_system_test.rs
+tests/multiline_literals_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 900 cargo test --test collections_test --test object_model_test --test phase_153_cycle_collector_test --test phase_173_unicode_collections_test --test phase_152_small_value_test 2>&1 | tail -25
+test edge_two_record_cycle_is_reclaimed ... ok
+test edge_two_object_cycle_is_reclaimed ... ok
+test edge_two_independent_cycles_are_both_reclaimed ... ok
+test shared_field_map_is_counted_once_and_keeps_a_held_cycle ... ok
+collected
+test integration_tree_walk_run_reclaims_a_dropped_cycle ... ok
+test externally_held_container_keeps_its_cycle_value_alive ... ok
+test shared_heap_list_is_counted_once_and_keeps_a_held_cycle ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+[1m[92m     Running[0m tests/phase_173_unicode_collections_test.rs (target/debug/build/redblue/996c5b5f77dd2577/out/phase_173_unicode_collections_test-996c5b5f77dd2577)
+
+running 8 tests
+test edge_json_pair_scanner_respects_escaped_quotes_and_backslashes ... ok
+test edge_json_member_without_outside_colon_is_refused ... ok
+test edge_json_keys_with_colons_round_trip_on_both_engines ... ok
+test edge_json_unterminated_string_is_refused ... ok
+test edge_list_negative_and_out_of_bounds_errors_agree ... ok
+test edge_empty_collection_equality_is_structural ... ok
+test edge_mutated_slice_copies_do_not_alias_sources ... ok
+test edge_unicode_slice_parity_emoji_rtl_combining_cjk_and_zwj ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mwc -l tests/differential_test.rs; grep -c "#\[test\]" tests/differential_test.rs tests/comparison_lex_test.rs tests/comparison_words_test.rs tests/assertions_test.rs tests/mod_in_test.rs tests/encoding_hashing_test.rs tests/closure_capture_test.rs tests/collections_test.rs tests/expect_test.rs 2>/dev/null
+1266 tests/differential_test.rs
+tests/differential_test.rs:33
+tests/comparison_lex_test.rs:19
+tests/comparison_words_test.rs:13
+tests/assertions_test.rs:10
+tests/mod_in_test.rs:18
+tests/encoding_hashing_test.rs:15
+tests/closure_capture_test.rs:35
+tests/collections_test.rs:49
+tests/expect_test.rs:21
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 900 cargo test --test comparison_lex_test --test comparison_words_test --test assertions_test --test expect_test --test mod_in_test --test encoding_hashing_test --test closure_capture_test --test differential_test 2>&1 | grep -E "^(test result|error|failures:)|Running tests" | head -40
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 85 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.47s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls phases 2>/dev/null | tail -10; ls phases/phase-176 2>/dev/null; ls phases/phase-177 2>/dev/null
+phase-164
+phase-165
+phase-166
+phase-167
+phase-172
+phase-173
+phase-174
+phase-175
+phase-202
+phase-203
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls phases/phase-174 phases/phase-173 | head -20; cat phases/phase-173/REPORT.md 2>/dev/null | head -60
+phases/phase-173:
+FINDINGS.md
+REPORT.md
+
+phases/phase-174:
+REPORT.md
+# Phase 173 — Audit & Harden Text Slicing, Collection Semantics & JSON Object Parsing
+
+> Scope note: the manifest in `../rbops/phases.json` titles this phase
+> "Audit & Harden Unicode Grapheme, Text Slicing & Collection Semantics", while
+> the source-level fix below is JSON object-member parsing. The mismatch is
+> recorded in `phases/phase-173/FINDINGS.md`; extended grapheme segmentation
+> remains Phase 175.
+
+## Reproduced finding
+`json.parse` split each object member at the first `:` with `splitn(2, ':')`,
+including a colon inside a quoted key. A valid JSON document whose key contains
+a colon was refused as `Invalid JSON string` on both engines. The smallest
+command that showed it:
+
+```
+$ ./target/debug/rb run target/tmp/colon_key.rbl
+Error: RuntimeError: RuntimeError: Invalid JSON string
+  --> 1:1
+  --> 1:1
+```
+
+where `target/tmp/colon_key.rbl` was:
+
+```redblue
+set r to json.parse("{\"a:b\": 1, \"x\": 2}")
+say r
+```
+
+`rb vm` printed the same `Invalid JSON string` refusal. The other audited
+surfaces — scalar Unicode slicing (`😀`, RTL, combining marks, CJK, ZWJ family),
+list negative/out-of-bounds errors, empty collection equality, deterministic
+`keys`/`values` order, and copy-on-write derived lists — already behaved
+identically on both engines and are now pinned by differential tests.
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| src/runtime.rs | +75 −29 | Added `scan_json_string`, one shared scanner for the end of a quoted JSON string (both splitters now use it through `next_json_structural`), so escape rules cannot drift between `split_json_pairs` and `split_json_pair`. `split_json_pair` splits an object member at the first colon *outside* a quoted key; `parse_json_object` uses it instead of `splitn(2, ':')`, so keys such as `"a:b"` and nested values such as `{"k:q": [2, 3]}` parse on both engines and round-trip through `json.stringify` with their field order intact. |
+| tests/phase_173_unicode_collections_test.rs | +342 | Added eight differential tests covering colon-containing JSON keys with escaped quotes/backslashes, malformed members with no outside-string colon, unterminated quoted strings, Unicode scalar slicing parity (emoji/RTL/combining/CJK/ZWJ), list negative and out-of-bounds named errors, mutated slice copies against their sources, and structural empty-collection equality. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| edge_json_keys_with_colons_round_trip_on_both_engines | duplicate_missing_keys, boundary, unicode: keys `"a:b"` and nested `"k:q"` parse, `keys`/`values` preserve order, and `json.stringify` round-trips the colon key (previously refused as `Invalid JSON string`) |
+| edge_json_pair_scanner_respects_escaped_quotes_and_backslashes | unicode, boundary: keys containing an escaped quote before a colon (`"a\"b:c"`) and a literal backslash before a colon (`"a\\:b"`) parse, preserve `keys` order, and round-trip through `json.stringify` on both engines |
+| edge_json_member_without_outside_colon_is_refused | malformed_input: a member with no colon outside its quoted key (`{"a"}`, `{"a:b"}`, and `{"a": 1, "b"}`) is refused with `Invalid JSON object` on both engines instead of being silently dropped |
+| edge_json_unterminated_string_is_refused | malformed_input, empty/boundary: a key whose closing quote is escaped and a value with no closing quote both hit `scan_json_string`'s `None` path and are refused with `Invalid JSON object` / `Invalid JSON string` on both engines |
+| edge_unicode_slice_parity_emoji_rtl_combining_cjk_and_zwj | unicode, singleton, boundary: emoji, Arabic RTL, CJK, `e` + U+0301 combining mark, and the 7-scalar ZWJ family `👨‍👩‍👧‍👦` slice identically as Unicode scalars on `rb run` and `rb vm`; `length`, `index_of`, `last_index_of`, and `count` agree on the ZWJ sequence and its boundaries |
+| edge_list_negative_and_out_of_bounds_errors_agree | out_of_bounds, type_mismatch, numeric_boundary: singleton/empty lists, index `-1` and `-len` valid, `-len-1`/`len` refused with the named `RuntimeError`, fractional `±0.5`, huge `±1e300`, non-number index, and indexing a non-list all give the same named message on both engines |
+| edge_mutated_slice_copies_do_not_alias_sources | singleton, boundary, nesting_recursion: `take`, `skip`, `reverse`, `sort`, `push`, `map`, `filter`, `chain`, `enumerate`, same-length `take`, inline two-item and heap three-item lists, nested list rows, record fields, and `keys` copies stay isolated after `append`/`set` mutation; nested record elements copy on mutation |
+| edge_empty_collection_equality_is_structural | empty, duplicate_missing_keys: `[] == []`, `{} == {}`, `[] != {}`, nested empties, record field order equality, `keys({}) == []`, empty deques, counters, defaultdicts, and popped-to-empty deque equality all match structurally on both engines |
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 879 passed, 0 failed, 0 ignored (re-run on the current tree after the scanner refactor) |
+| cargo test --test phase_173_unicode_collections_test | 8 passed, 0 failed, 0 ignored |
+| cargo test --test stdlib_modules_test --test record_order_test --test data_formats_test --test phase_173_unicode_collections_test | 189 passed, 0 failed, 0 ignored |
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls -d rbops ../rbops 2>&1; cat phases/phase-173/FINDINGS.md | head -30; tail -30 phases/phase-173/REPORT.md
+ls: cannot access 'rbops': No such file or directory
+../rbops
+# Phase 173 — Out-of-scope findings
+
+## Manifest subject mismatch (auditor action)
+`rbops/phases.json` titles this phase "Audit & Harden Unicode Grapheme, Text
+Slicing & Collection Semantics", but the source-level defect reproduced and
+fixed in this phase is JSON object member splitting (`split_json_pair` /
+`parse_json_object` in `src/runtime.rs`): a colon inside a quoted key was
+treated as the key/value separator, so valid JSON such as `{"a:b": 1}` was
+refused. The Unicode scalar text-slicing and list/collection parity work is
+differential pinning of behaviour that already agreed on both engines;
+extended grapheme cluster segmentation remains deferred to Phase 175.
+
+Per AGENTS.md §1 the phase worker may not edit `rbops/phases.json`, so the
+manifest title cannot be corrected here. The auditor should either retitle
+this phase or split the JSON object-member parsing fix into its own concern
+phase so the implementation lands under the subject it names.
+
+## Suggested follow-up
+- Extended grapheme cluster segmentation for text indexing/slicing (already
+  tracked as Phase 175).
+- Any additional JSON parser defects found by auditing the shared string
+  scanner (`scan_json_string`) can now be fixed in one place.
+| cargo test --test stdlib_modules_test --test record_order_test --test data_formats_test --test phase_173_unicode_collections_test | 189 passed, 0 failed, 0 ignored |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-173 | pass (PREFLIGHT CLEAN — diff checks only) |
+| ./rbops/verify.sh phase-173 | full gate not run locally by policy: dispatcher runs build, all-targets tests and doc tests after this worker exits; preflight row above is clean |
+
+## Edge-case matrix
+- empty — covered: `[] == []`, `{} == {}`, empty deque/counter/defaultdict equality, empty-list indexing, `text.slice("", 0, 0)`, and empty ZWJ-free boundaries already covered by existing suites.
+- singleton — covered: `[7][-1]`, one-element record/list mutation isolation, singleton `text.slice`, and all collection copies tested on one- and two-item inline lists.
+- boundary — covered: index `0`, `len-1`, `len`, `-len`, inline capacity 2 versus heap capacity 3, and ZWJ scalar boundaries `0`, `7`, full length.
+- out_of_bounds — covered: `[]`, `[1]` at `1`/`-2`, `[1,2]` at `1e300`/`-1e300`, fractional and non-number indexes all give named `RuntimeError`s on both engines.
+- type_mismatch — covered: `xs["0"]` gives `Index must be a number`, `5[0]` gives `Cannot index non-list`, and both are asserted identically on both engines.
+- numeric_boundary — covered: `-0.5`, `1e300`, `-1e300`, and list bounds arithmetic at extremes; text slice numeric limits remain pinned by `tests/text_slicing_search_test.rs`.
+- unicode — covered: emoji, Arabic RTL, combining mark U+0301, CJK, and ZWJ family sequence slicing/search/length parity; colon-containing JSON keys (including escaped quotes and backslashes) round-trip.
+- nesting_recursion — covered: nested lists of records/lists are copied rather than aliased when mutated; deeply nested ZWJ family slicing stays flat scalar traversal.
+- duplicate_missing_keys — covered: colon-key JSON object parsing and `keys`/`values` order; existing duplicate JSON-key tests (last value wins, first position kept) still pass.
+- malformed_input — covered: existing malformed JSON/CSV/TOML tests still pass; `edge_json_member_without_outside_colon_is_refused` asserts on both engines that `split_json_pair` returning `None` for a member with no outside-string colon (`{"a"}`, `{"a:b"}`, `{"a": 1, "b"}`) produces `Invalid JSON object` instead of dropping the field; `edge_json_unterminated_string_is_refused` pins the shared scanner's unterminated-string `None` path for both a key and a value.
+- resource_limit — N/A: the change scans one object member in linear time and adds no new allocation or recursion path; existing JSON depth limit is unchanged.
+
+## Invariants touched
+- None: list values remain copy-on-write, text indices remain Unicode scalar
+  values (grapheme segmentation is Phase 175), and only valid JSON keys
+  containing colons changed from a refusal to the specified parsed key.
+
+## Known gaps / follow-ups
+- Unicode text indexing is still scalar-based rather than extended grapheme
+  cluster based; the ZWJ family test pins scalar behavior for Phase 173 and
+  Phase 175 owns grapheme clusters.
+- Bytecode VM runtime errors still report column 1 because `.rbc`
+  instructions carry line only; `tests/differential_test.rs` documents this
+  existing convention, and the new tests compare named error messages rather
+  than source columns.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --stat; wc -l tests/phase_178_structural_equality_test.rs; git diff src/value.rs | grep -c "^[+-]"; git diff src/runtime.rs | grep -c "^[+-]"
+src/runtime.rs | 131 +++++++++++++++++++++++++++++++++++++++--
+ src/value.rs   | 180 +++++++++++++++++++++++++++++++++++++++++++++++++--------
+ 2 files changed, 282 insertions(+), 29 deletions(-)
+262 tests/phase_178_structural_equality_test.rs
+182
+133
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 600 cargo test --test collections_test --test object_model_test --test phase_153_cycle_collector_test --test phase_173_unicode_collections_test --test phase_152_small_value_test 2>&1 | grep -E "Running tests|test result"
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.96s
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+> build · deepseek-v4.1-flash-free
+[0m← [0mWrite phases/phase-178/REPORT.md
+Created file successfully: phases/phase-178/REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m← [0mWrite phases/phase-178/FINDINGS.md
+Created file successfully: phases/phase-178/FINDINGS.md
+> build · deepseek-v4.1-flash-free
+[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-178" 2>&1 | tail -40
+[1m== manifest[0m
+  [32mPASS[0m phase phase-178 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-153 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/redblue/phases/phase-178/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +668 -29 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 6
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 9
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-178           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all -- --check && echo FMT_OK && timeout 600 cargo clippy --all-targets -- -D warnings 2>&1 | tail -3
+FMT_OK
+[1m[92m   Compiling[0m redblue v0.22.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 10.63s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 300 cargo test --test phase_178_structural_equality_test 2>&1 | tail -14; git status --short
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.11s
+[1m[92m     Running[0m tests/phase_178_structural_equality_test.rs (target/debug/build/redblue/a40787e21f783804/out/phase_178_structural_equality_test-a40787e21f783804)
+
+running 7 tests
+test edge_direct_record_cycle_compares_without_overflow ... ok
+test edge_identical_self_cycles_compare_equal ... ok
+test edge_differing_cycles_compare_unequal ... ok
+test edge_negative_zero_equals_positive_zero ... ok
+test edge_record_field_order_does_not_affect_equality ... ok
+test edge_non_finite_numbers_are_refused_on_both_engines ... ok
+test edge_deeply_nested_lists_compare_without_stack_overflow ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+ A phases/phase-178/FINDINGS.md
+ A phases/phase-178/REPORT.md
+ M src/runtime.rs
+ M src/value.rs
+ A tests/phase_178_structural_equality_test.rs
+> build · deepseek-v4.1-flash-free
+DONE.
+
+**Reproduction:** `cargo test --test phase_178_structural_equality_test` aborted with `fatal runtime error: stack overflow` on `left == left` for a record that reaches itself through a closure's captured scope.
+
+**Fix:**
+- `src/value.rs` — `PartialEq for Value` now delegates to an iterative, coinductive `structural_eq`: an explicit work list (no call-stack recursion for nesting) plus a visited set of container pair identities, so a revisited pair is assumed equal and cycles terminate. Order-independent field comparison, deque logical equality, and object-text equality preserved.
+- `src/runtime.rs` — `find_mixed_kinds` (the date/decimal-vs-number scan run before equality) threads a visited-pair set, so direct self-referential records terminate there too.
+
+**Tests added (9):** 7 in `tests/phase_178_structural_equality_test.rs` (identical self-cycles, differing cycles, direct record cycles, 20,000-deep list chains, field-order independence, NaN/infinity refusal on both engines, `-0.0 == 0.0`) and 2 in `src/runtime.rs` (mixed-kind refusal inside a cyclic record; equal deep values hash the same).
+
+**Gates observed:** `cargo fmt --all -- --check` pass; `cargo clippy --all-targets -- -D warnings` pass; `cargo test --lib` 882 passed, 0 failed; `phase_178_structural_equality_test` 7 passed; collections/object_model/phase_153/phase_152/phase_173 and comparison/assertions/encoding/closure/differential suites all passed; `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-178` PREFLIGHT CLEAN.
+
+Out-of-scope follow-ups (cyclic value hashing, direct `FunctionValue`/`SmallList` `PartialEq`) are recorded in `phases/phase-178/FINDINGS.md`.
