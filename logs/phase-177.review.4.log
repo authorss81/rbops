@@ -1,0 +1,38 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the current state of the key new file and its dependencies.
+[0m✱ [0mGrep "getrandom|rand" [90min Cargo.toml · 1 match[0m
+[0m✱ [0mGrep "new_session_in|Vm::new\(\)|stream::reset|new_program_in" [90min src/repl/mod.rs · 7 matches[0m
+[0m→ [0mRead src/stream.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Good — `getrandom = "0.4"` is a real dependency. Let me see the rest of `stream.rs` and the VFS reader implementations (especially the wasm/memory path, since the report claims it).
+[0m✱ [0mGrep "pub fn open_lines|pub struct LineReader|impl LineReader|pub fn next_line|mod memory|mod native|target_arch" [90min src/vfs.rs · 14 matches[0m
+[0m→ [0mRead src/stream.rs [90m[limit=220, offset=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the VFS readers, and a check for any mid-program use of the resetting constructors.
+[0m→ [0mRead src/vfs.rs [90m[limit=180, offset=200][0m
+[0m✱ [0mGrep "wasm32|wasm_js|getrandom|\[features\]|\[target" [90min Cargo.toml · 5 matches[0m
+[0m✱ [0mGrep "Vm::new\(\)|BytecodeVm::new\(\)|new_in_with_profile\(" [90min src · 31 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Two suspicious spots: the debugger's scratch VM uses `Vm::new()` (which now resets the reader table), and `interpreter.rs:299/355` also call `Vm::new()`. Let me confirm whether these run mid-program.
+[0m→ [0mRead src/interpreter.rs [90m[limit=110, offset=265][0m
+[0m→ [0mRead src/repl/debug_repl.rs [90m[limit=120, offset=820][0m
+> reviewer · deepseek-v4.1-flash-free
+Those `Vm::new()` at 299/355 are only error/panic paths. The critical remaining question: how is the debugger's watch **scratch** VM built — via `fork`/`new_in` (no reset) or via a resetting constructor?
+[0m✱ [0mGrep "scratch:|scratch =|\.fork\(\)|fn with_dir|new_in|new_program_in" [90min src/repl/debug_repl.rs · 6 matches[0m
+[0m✱ [0mGrep "fn edge_|fn .*forged|assert|open file readers|serial" [90min tests/phase_177_streaming_files_test.rs · 59 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I've hit the tool budget (12 calls). Stopping tools and synthesizing from what I read — I inspected `src/stream.rs` (both halves), `src/vfs.rs` (native + memory `LineReader`), `src/lib.rs`, `Cargo.toml`, `src/repl/mod.rs`, `src/repl/debug_repl.rs`, `src/interpreter.rs`, and the integration test.
+
+What I verified as **correct** (so not reported): the debugger's scratch VM is built with `Vm::new_in(vm.root())` (`debug_repl.rs:139`) and `fork()` (`debug_repl.rs:657`), neither of which resets the reader table — the round-3 doc contract holds. The mid-program `Vm::new()` calls at `interpreter.rs:299/355` are only panic/error paths. `memory::LineReader::next_line` slicing cannot panic (`position` increments by at most the remaining slice length). The REPL per-line VM uses `BytecodeVm::new_session_in`. The line-splitting rules in `next_streamed_line` match `str::lines` (verified the \r\n, \r, EOF cases). Error wording for `files.lines` invalid UTF-8 is preserved. Capability, signatures, module members, README/SPEC all updated consistently.
+
+Three residual findings:
+
+FINDINGS:
+1. [MAJOR] src/stream.rs:87 — `random_serial` calls `getrandom::fill(...)` unconditionally, and `src/lib.rs:31` declares `mod stream;` with no `#[cfg]`; `Cargo.toml:49` is `getrandom = "0.4"` with no `wasm_js` feature. On `wasm32-unknown-unknown` (a target this project builds — see `Cargo.toml:28-31` comment and the `#[cfg(target_arch = "wasm32")]` code in `src/vfs.rs:243`/`752` and `src/wasm.rs`), getrandom 0.3/0.4 refuses to compile for that target unless the `wasm_js` feature or `--cfg getrandom_backend="wasm_js"` is set, so the playground/inline-wasm build this phase explicitly claims to support ("the inline wasm path resets…", REPORT + interpreter.rs:334-349) is likely a compile break. I could not run the wasm build or read `.cargo/config.toml` to rule out a global backend cfg, which is why this is MAJOR not BLOCKER. Settle it with `cargo build --lib --target wasm32-unknown-unknown`; fix by either enabling the getrandom wasm backend (`wasm_js`) in `Cargo.toml`, or deriving the serial from a wasm-capable source (`getrandom::u64` falls back to `Unsupported` at runtime too, so the wasm path must be decided explicitly) — and if wasm cannot supply randomness, document the handle-token guarantee as native-only. — VERIFIED (partial): read stream.rs:87, lib.rs addition, Cargo.toml:49; did not run the wasm build.
+
+2. [MINOR] src/vfs.rs:352 — `memory::open_lines` snapshots `Arc<Vec<u8>>` once at open (the two-line body stores the `Arc` in `LineReader{bytes,..}`), whereas the native `LineReader` (`vfs.rs:235-239`) reads from the live fd. A program that calls `files.open_lines(p)`, then `files.write(p, ...)` or `files.delete(p)`, then `files.next_line(handle)` therefore sees the old snapshot in the in-memory/wasm VFS but live (rewritten/removed) bytes natively. The phase's whole premise is that the two engines agree "by construction", and no test in `tests/phase_177_streaming_files_test.rs` covers write-or-delete-while-open. Add a backend-parity test for that edge, or document/align the snapshot semantics.
+
+3. [MINOR] src/stream.rs:257-259 — the handle record built in `open_in` embeds the random `token` (`random_serial`, stream.rs:248) as an ordinary field in a user-visible `Value::Record`. Printing/stringifying a handle (`say reader`, `json.stringify(reader)`) emits a different token on every run, making that program's output nondeterministic across runs and across the two engines. It is inherent to using the random token as a capability, but it is unspecified in `SPEC.md` (which only says a forged record cannot name a live reader) and untested; either state that a handle's printed form is not stable, or present a handle rendering that omits the token.
+
+REVIEW VERDICT: FINDINGS 3
