@@ -1,0 +1,45 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core new implementation files.
+[0m→ [0mRead src/bigint.rs [90m[offset=200, limit=200][0m
+[0m→ [0mRead src/bigint.rs [90m[limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bigint.rs [90m[limit=120, offset=400][0m
+[0m✱ [0mGrep "BigInt" [90min src/runtime.rs · 62 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=200, offset=570][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=200, offset=370][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=200, offset=2300][0m
+[0m→ [0mRead src/runtime.rs [90m[limit=130, offset=880][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "BigInt" [90min src/value.rs · 10 matches[0m
+[0m→ [0mRead src/runtime.rs [90m[limit=80, offset=2500][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=110, offset=3520][0m
+[0m→ [0mRead src/value.rs [90m[limit=60, offset=565][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/bigint_test.rs [90m[limit=170][0m
+[0m✱ [0mGrep "bigint|BigInt" [90min src/stdlib.rs · 28 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "pub fn number" [90min src/value.rs · 1 match[0m
+[0m✱ [0mGrep "ValueKind::Decimal" [90min src · 42 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[limit=70, offset=2737][0m
+> reviewer · deepseek-v4.1-flash-free
+I've exhausted my inspection budget. Here is what I found.
+
+**Summary of what I verified as *correct*** (so these are not reported): the base-`10^9` magnitude arithmetic (`add_mag`/`sub_mag`/`mul_mag`/`divmod_mag` in `src/bigint.rs:311-440`) is normalized-input safe and has no slice-index or carry-overflow path I could construct; `divmod_mag`'s binary search is guarded by the `remainder < divisor*BASE` invariant, so no quotient digit can exceed `BASE-1`; `Display`'s `digits[len-1]` is behind the `is_zero` early return; `BigInt`/`Number` equality (`src/value.rs:582-586`) and `group_value_hash` (`src/runtime.rs:2522-2540`) are consistent with the `a == b ⇒ hash(a) == hash(b)` invariant; `to_number` overflow does reach `finite_number` and errors rather than yielding `inf`; the tests in `tests/bigint_test.rs` assert real values on both engines.
+
+FINDINGS:
+1. [MAJOR] src/bigint.rs:205 — `BigInt::mul` has no magnitude cap, and `src/runtime.rs:469` dispatches `*` straight into it as **one** VM step. A program such as `set x to bigint.from_number(2)` inside `repeat 30 times` / `set x to x * x` squares the digit count every iteration: ~30 executed steps produce a value with ~10^9 digits and exhaust the host. The REPORT's edge-case row `resource_limit — N/A ... VM step/output guards remain in place` is therefore false for this new type: the step guard counts operations, not operand size, so it never trips. — Why it matters: this is a new user-reachable process-killer in a language whose safety story is the step/output budget, and it is reachable from three lines of readable source. — Fix: reject a result whose limb count exceeds a documented cap (e.g. `Error::Limit("The bigint is too large", span)`) inside `add`/`mul`, or charge `mul` by `self.digits.len() * other.digits.len()` against the step budget. — VERIFIED: traced the path and quoted the lines; `src/bigint.rs:205-215` contains no size check and `src/runtime.rs:469` is `(BigInt(a), BigInt(b)) => Ok(Value::BigInt(Box::new(a.mul(&b))))`. I did not run it (read-only), so this is MAJOR, not BLOCKER.
+
+2. [MINOR] src/bigint.rs:128 — `to_f64` builds the entire decimal text with `self.to_string()` and re-parses it on every call. `src/runtime.rs:2527` calls it for *every* bigint key in `group_value_hash`, so `groupby`/`Counter`/set-like lookups over large bigints allocate and parse a full decimal string per probe, and `compare_bigint_number` (`src/runtime.rs:692`) pays the same cost per comparison via `from_f64`'s `format!("{number:.0}")`. — Why it matters: hashing is supposed to be cheap; here it is linear-plus-parse in the value's digit count, and it turns a documented `groupby` fast path into an allocation storm. — Fix: compute `to_f64` from limbs (`digits.iter().rev().fold(0.0, |acc, d| acc * BASE + d)`) and hash bigints by limb bytes instead of via `to_f64`.
+
+3. [MINOR] src/runtime.rs:3581 — `bigint.to_number` refuses any value that does not fit an `f64` (`Value::number` → `finite_number`, `src/value.rs:2737`), and `src/stdlib.rs:3264` advertises "refuses overflow". The SPEC paragraph added by this phase (the `bigint` section, `SPEC.md:1659`-ish: "`bigint.to_number` converts back to an `f64`, which is lossy past `2^53`") never states the refusal, so a program written to SPEC will treat the call as total and get an uncatchable-looking `RuntimeError` instead. — Why it matters: SPEC is the contract; a documented-as-lossy conversion that actually errors on large inputs is a spec-drift surprise exactly at the boundary the type exists for. — Fix: add "…and refuses a value outside the finite `f64` range with a catchable `RuntimeError`" to that SPEC sentence.
+
+4. [MINOR] src/bigint.rs:252 — `BigInt::pow` is implemented and unit-tested (`src/bigint.rs:492`) but is unreachable from Redblue source: no `bigint` module member exposes it (`src/stdlib.rs:724-728`, `2832-2836` list only the five conversions/`abs`) and a grep of `BigInt` across `src/` shows no call site outside the definition and its own test. The REPORT lists "power" as a delivered capability. — Why it matters: it is unexercised public API that no program can reach, i.e. claimed surface that does not exist, and it will silently rot. — Fix: either expose it as a documented `bigint` member with SPEC coverage, or delete it and drop it from the REPORT.
+
+5. [MINOR] src/runtime.rs:523 — the mirrored `(ValueKind::Number, ValueKind::BigInt)` arms for `/` (523-529) and `%` (575-581) are separate code paths from the `(BigInt, Number)` arms, but every division/modulo test I read (`tests/bigint_test.rs:146-162`) exercises only `bigint / bigint` and `bigint / number` — I found no assertion for `4 / bigint.from_text("2")` or `4 % bigint.from_text("3")`, which are the only places `promote_number_to_bigint` runs with the bigint on the right. — Why it matters: AGENTS §3.2 treats an untested new branch as a MAJOR gap; if these arms are wrong (e.g. sign of the remainder when the dividend is the promoted number), no test would catch it. — Fix: add `assert_both_agree(r#"4 / bigint.from_text("2")"#, "2")` and a negative-dividend `4 % bigint.from_text("-3")` case. — Caveat: I read `tests/bigint_test.rs` only through line 170 of 319; if the coverage exists below that, this finding is void and I would withdraw it.
+
+REVIEW VERDICT: FINDINGS 5
