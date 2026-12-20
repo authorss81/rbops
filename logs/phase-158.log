@@ -1,893 +1,78 @@
 [0m
 > build · deepseek-v4.1-flash-free
-I'll start by reproducing the exact failing test the gate named.
-[0m$ [0msed -n 3900,4010p src/value.rs
-assert!(
-            !after_scalars,
-            "constructing scalars must not create the cycle registry"
-        );
-        assert!(
-            !after_construction,
-            "constructing a list or record must not create the cycle registry"
-        );
-        assert!(
-            after_write,
-            "a write must register its node before the write returns"
-        );
-    }
-
-    #[test]
-    fn edge_cycle_with_a_constructed_member_is_reclaimed() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-
-        // The record is only constructed; the list is the only node that is
-        // written. The cycle is list -> record (the write) and record -> list
-        // (built at construction), so the record is a member the registry never
-        // saw. Collection must reach it from the registered list instead of
-        // treating the record's handle back as an outside reference.
-        let list = Value::list(Vec::new());
-        let record = Value::record({
-            let mut fields = Fields::new();
-            fields.insert("items".to_string(), list.clone());
-            fields
-        });
-        let watch = Shared::downgrade(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
-        });
-
-        let mut list = list;
-        assert!(list.append(record.clone()));
-        assert!(
-            has_cycle_candidates(),
-            "the write must arm the end-of-run pass"
-        );
-
-        drop(record);
-        drop(list);
-        collect_cycles_locked();
-
-        assert!(
-            watch.upgrade().is_none(),
-            "a cycle whose other member was only constructed must still be reclaimed"
-        );
-    }
-
-    #[test]
-    fn edge_acyclic_live_graph_does_not_force_end_of_run_collection() {
-        let _serial = test_lock();
-        // A run that only holds a large acyclic graph must not pay a full heap
-        // scan. The graph is built before the measured call, so any candidate
-        // left by another test on this thread is cleared first.
-        let _ = take_cycle_candidates();
-        let graph = Value::list((0..10_000).map(|n| Value::Number(n as f64)).collect());
-
-        let before = collection_passes();
-        let kept = collect_then(graph.clone());
-
-        assert_eq!(
-            collection_passes(),
-            before,
-            "an acyclic live graph must not trigger an end-of-run collection"
-        );
-        assert!(
-            matches!(kept.kind(), ValueKind::List(items) if items.len() == 10_000),
-            "the graph must survive the skipped collection unchanged"
-        );
-        drop(kept);
-        drop(graph);
-    }
-
-    #[test]
-    fn edge_releasing_a_shared_value_marks_a_cycle_candidate() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        let record = Value::record(Fields::new());
-        let clone = record.clone();
-
-        note_released_value(&clone);
-        assert!(
-            has_cycle_candidates(),
-            "releasing a still-shared cycle-capable value must enable the end-of-run pass"
-        );
-
-        let before = collection_passes();
-        collect_then(());
-        assert_eq!(
-            collection_passes(),
-            before + 1,
-            "a pending candidate must make collect_then run the collector"
-        );
-        assert!(
-            !has_cycle_candidates(),
-            "collection must clear the candidate flag"
-        );
-
-        drop(clone);
-        drop(record);
-    }
-
-    #[test]
-    fn edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass() {
-        let _serial = test_lock();
-[0m$ [0mcargo test --lib value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection 2>&1 | tail -40
-[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
-[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
-
-running 1 test
-test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 890 filtered out; finished in 0.00s
-> build · deepseek-v4.1-flash-free
-Test passes in isolation — so it's an ordering/state leak. Let me inspect the trigger logic.
-[0m$ [0mgrep -n "fn collect_then\|fn collection_passes\|PURPLE_OVERFLOWED\|fn take_cycle_candidates\|fn has_cycle_candidates\|FULL_REGISTRY_SWEEPS\|fn test_lock\|fn note_released_value\|fn collect_cycles_step_locked\|fn collect_cycles_locked" src/value.rs
-1827:    static FULL_REGISTRY_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-2049:fn take_cycle_candidates() -> bool {
-2180:pub(crate) fn note_released_value(value: &Value) {
-2242:fn has_cycle_candidates() -> bool {
-2248:fn collection_passes() -> usize {
-2255:    FULL_REGISTRY_SWEEPS.with(std::cell::Cell::get)
-2688:            PURPLE_OVERFLOWED.store(true, Ordering::SeqCst);
-2733:static PURPLE_OVERFLOWED: AtomicBool = AtomicBool::new(false);
-2837:    PURPLE_OVERFLOWED.load(Ordering::SeqCst)
-3426:fn collect_cycles_locked() {
-3466:    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
-3495:fn collect_cycles_step_locked() -> PurpleSweepReport {
-3515:    if PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst) {
-3544:    FULL_REGISTRY_SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
-3569:            PURPLE_OVERFLOWED.store(true, Ordering::SeqCst);
-3616:pub(crate) fn collect_then<T>(value: T) -> T {
-3636:pub(crate) fn collect_then_step<T>(value: T) -> T {
-3848:    fn test_lock() -> MutexGuard<'static, ()> {
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 2030,2070p src/value.rs; echo ---; sed -n 2230,2265p src/value.rs; echo ---; sed -n 3600,3670p src/value.rs
-/// Notes that an operation which can close a cycle happened on some thread and
-/// records which node address changed (`None` when the mutation cannot name a
-/// single node).
-///
-/// The flag gates the automatic end-of-run pass. It is process-wide because the
-/// registry is: a cycle created on one thread can be released on another, and
-/// the collector that runs next may be on either. A cycle-closing write also
-/// promotes this thread's staged first node, so it becomes visible to a
-/// collector on any thread. A parked component sweep only has to re-check the
-/// nodes whose address the mutation touched; unrelated writes are logged with
-/// their own fresh node address and leave the parked snapshot's progress
-/// untouched.
-fn mark_cycle_candidate_at(address: Option<usize>) {
-    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-    note_graph_mutation_at(address);
-    let _ = with_thread_registry(promote_thread_registry);
-}
-
-/// Takes the pending candidate flag, resetting it.
-fn take_cycle_candidates() -> bool {
-    CYCLE_CANDIDATES.swap(false, Ordering::SeqCst)
-}
-
-/// Notes a child edge a dying node is about to release.
-///
-/// The child survives when another handle still points at it, whether a cycle
-/// edge or a host handle. Buffering it as a purple root lets the next bounded
-/// step decide whether its component is garbage; an unshared child is about to
-/// be freed itself, and its own node-teardown hook handles whatever it owns.
-fn note_dropped_edge(value: &Value) {
-    if !is_cycle_node(value.kind()) || Arc::strong_count(&value.0) <= 1 {
-        return;
-    }
-    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-    buffer_purple_root(&value.0);
-}
-
-/// Buffers any shared child edges a node is about to release.
-///
-/// Called when a node dies and when [`Value::into_kind`] dismantles one. The
-/// walk is limited to values this node actually releases now: a shared storage
----
-    for address in affected {
-        note_graph_mutation_at(Some(address));
-    }
-    let _ = with_thread_registry(promote_thread_registry);
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(args, value);
-}
-
-/// Whether some thread has a pending reason to run the cycle collector.
-#[cfg(test)]
-fn has_cycle_candidates() -> bool {
-    CYCLE_CANDIDATES.load(Ordering::SeqCst)
-}
-
-/// How many collection passes this thread has run, for the perf guard.
-#[cfg(test)]
-fn collection_passes() -> usize {
-    COLLECTION_PASSES.with(std::cell::Cell::get)
-}
-
-/// How many full registry sweeps this thread has run, for the perf guard.
-#[cfg(test)]
-fn full_registry_sweeps() -> usize {
-    FULL_REGISTRY_SWEEPS.with(std::cell::Cell::get)
-}
-
-/// Test-only: asks the next collection on this thread to take a strong handle
-/// to `node` after the root pass but before the write, as a clone that appeared
-/// since the snapshot would.
-#[cfg(test)]
-fn expect_late_handle(node: &Arc<CycleCell>) {
-    LATE_COLLECTION_HANDLES.with(|handles| handles.borrow_mut().push(Arc::downgrade(node)));
-}
-
----
-                // is safe (it clears nothing) and a later sweep can retry.
-                break;
-            }
-        } else {
-            stalled_steps = 0;
-        }
-    }
-}
-
-/// Runs the cycle collector when any thread has a pending cycle candidate and
-/// then answers `value`.
-///
-/// A single-expression call is what lets both VMs collect on the same line they
-/// already returned on, so adding collection does not move any documented source
-/// location. The value is held by the caller across the collection, so it is an
-/// outside reference and stays live.
-pub(crate) fn collect_then<T>(value: T) -> T {
-    // Always consume the flag, even when the buffer already holds work, so a
-    // later run is not handed a stale candidate. Deferred roots from a previous
-    // bounded step, a parked component sweep, and a pending backstop all mean
-    // that step could not finish, so the end-of-run drain must run even when no
-    // write armed the flag since.
-    let armed = take_cycle_candidates();
-    if armed || purple_roots_buffered() > 0 || sweep_pending() || cycle_backstop_pending() {
-        collect_cycles();
-    }
-    value
-}
-
-/// Runs one bounded purple sweep step when any thread has a pending cycle
-/// candidate and then answers `value`.
-///
-/// This is the mid-run cadence: a long-running program reclaims garbage
-/// incrementally without ever paying for a full-heap pass, while the buffer keeps
-/// whatever the step did not reach for the next tick. The end-of-run entry point
-/// still drains the whole buffer through `collect_cycles`.
-pub(crate) fn collect_then_step<T>(value: T) -> T {
-    if take_cycle_candidates() {
-        let _collection = lock_cycle_collection();
-        collect_cycles_step_locked();
-    }
-    value
-}
-
-/// The text a date prints as: `YYYY-MM-DD HH:MM:SS`, with the fractional
-/// second appended when the value holds one.
-///
-/// `%.f` writes the fraction only when it is non-zero, and uses the shortest
-/// of three, six or nine digits that keeps every digit, so a date with no
-/// fraction keeps the text it always had. This is the one text form `say`,
-/// `to_text` and JSON use, so a parsed fraction survives a round trip through
-/// `to_text` instead of being silently dropped.
-pub(crate) fn date_text(date: NaiveDateTime) -> String {
-    date.format("%Y-%m-%d %H:%M:%S%.f").to_string()
-}
-
-/// Debug prints the variant directly, `Nothing` rather than `Value(Nothing)`.
-///
-/// `Value` used to be the enum itself, so its derived `Debug` rendered the
-/// variant name. It is now a one-word handle, and delegating keeps that output
-/// identical for every caller that renders a `Value` with `{:?}`.
-impl fmt::Debug for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.kind(), f)
-    }
-}
-
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind().fmt(f)
-    }
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 2560,2760p src/value.rs
-///
-/// Bacon-Rajan trial deletion only has to visit objects whose reference count
-/// dropped or that a cycle-closing write published, so which nodes a step starts
-/// from is a function of the dirty candidate set rather than of the whole live
-/// heap. The budget caps how many candidates a single step takes out of the
-/// buffer; the roots left over stay buffered for the next step.
-///
-/// Taking a bounded batch is only half the bound. Walking the component those
-/// candidates reach costs work proportional to the component, and one buffered
-/// root at the head of a large live component would otherwise make a single
-/// cadence tick cost that whole component. [`PURPLE_SWEEP_NODE_BUDGET`] caps the
-/// walk itself, carrying an unfinished component sweep across steps as a
-/// continuation.
-pub const PURPLE_SWEEP_BUDGET: usize = 256;
-
-/// How many cycle nodes one incremental sweep step visits across every phase of
-/// the trial deletion.
-///
-/// A component sweep runs in phases — expand the reachable component, count the
-/// snapshot's own edges, count externally held containers, seed and propagate
-/// liveness, then clear the garbage — and each phase visits each snapshot node
-/// once. This budget caps the total node visits a single [`collect_cycles_step`]
-/// performs, so one step's cost no longer depends on how large the component
-/// behind a buffered root is: a sweep that runs out of budget leaves a
-/// work-list continuation and resumes on the next step. Scanning one node's
-/// outgoing edges is part of that node's visit, so the only
-/// work beyond the budget is the fan-out of the node a step stopped on, which
-/// is that node's own container size rather than the component's.
-pub const PURPLE_SWEEP_NODE_BUDGET: usize = 1_024;
-
-/// The most purple roots buffered before the oldest half is dropped.
-///
-/// The buffer is a candidate set, not a log. A program that allocates more
-/// candidates than this without collecting has outgrown a bounded candidate
-/// set, so the oldest half is discarded and the registry backstop pass is asked
-/// for: the dropped roots are still in the per-thread registries.
-const PURPLE_BUFFER_CAPACITY: usize = 4_096;
-
-/// What one incremental purple sweep step did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PurpleSweepReport {
-    /// Buffered roots whose node was still alive and started a component sweep.
-    pub examined: usize,
-    /// Buffered roots skipped because their storage was already freed.
-    pub skipped_dead: usize,
-    /// Roots still buffered after the step, left for the next step.
-    pub deferred: usize,
-    /// Cycle nodes visited across all phases of the component sweeps this step
-    /// ran. Never more than [`PURPLE_SWEEP_NODE_BUDGET`].
-    pub nodes_visited: usize,
-    /// Whether a component sweep ran out of its node budget and was carried to
-    /// the next step.
-    pub sweep_pending: bool,
-    /// Whether the step ran the full-registry sweep because the purple buffer
-    /// overflowed and dropped candidates.
-    pub registry_sweep: bool,
-}
-
-/// Why a bounded collection step could not run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CycleSweepError {
-    /// Another collector holds the collection lock; the step did not block and
-    /// left the buffer untouched.
-    Busy,
-}
-
-impl fmt::Display for CycleSweepError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CycleSweepError::Busy => {
-                write!(f, "another cycle collector is already running")
-            }
-        }
-    }
-}
-
-impl std::error::Error for CycleSweepError {}
-
-/// The buffered purple roots: nodes a cycle-closing write published or whose
-/// reference count dropped while still shared.
-#[derive(Default)]
-struct PurpleBuffer {
-    roots: std::collections::VecDeque<(usize, Weak<CycleCell>)>,
-    /// The live buffered node at each address.
-    ///
-    /// Keeping the weak handle, rather than only the address, lets an insert
-    /// tell a duplicate of a live root from an address whose storage was freed
-    /// and then reused by a new node: a dead weak is stale and must be replaced
-    /// instead of treated as a duplicate.
-    addresses: HashMap<usize, Weak<CycleCell>>,
-}
-
-impl PurpleBuffer {
-    /// Buffers `weak` at `address`, unless a live root already occupies it.
-    fn push(&mut self, address: usize, weak: Weak<CycleCell>) {
-        if let Some(existing) = self.addresses.get(&address) {
-            if existing.strong_count() > 0 {
-                return;
-            }
-            // A dead root at this address must stay queued so the stale entry
-            // can be popped without erasing the newer live reservation, as
-            // `edge_reused_address_is_buffered_after_stale_root_dies` pins.
-        } else {
-            // Dead roots at other addresses are not candidates. Dropping them
-            // from the front keeps a loop that rewrites one record from filling
-            // the cap with dead addresses and forcing registry sweeps.
-            while self
-                .roots
-                .front()
-                .is_some_and(|(_, queued)| queued.strong_count() == 0)
-            {
-                if let Some((dead_address, dead)) = self.roots.pop_front() {
-                    self.forget_address(dead_address, &dead);
-                }
-            }
-        }
-        self.addresses.insert(address, weak.clone());
-        self.roots.push_back((address, weak));
-        if self.roots.len() >= PURPLE_BUFFER_CAPACITY {
-            let _ = self.compact_dead();
-        }
-        if self.roots.len() >= PURPLE_BUFFER_CAPACITY {
-            for _ in 0..PURPLE_BUFFER_CAPACITY / 2 {
-                let Some((address, weak)) = self.roots.pop_front() else {
-                    break;
-                };
-                self.forget_address(address, &weak);
-            }
-            PURPLE_OVERFLOWED.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// Drops every buffered root whose storage is already gone.
-    ///
-    /// Only needed when live roots pin the front of the queue while dead ones
-    /// behind them would otherwise reach the capacity cap.
-    fn compact_dead(&mut self) -> usize {
-        let mut kept = std::collections::VecDeque::with_capacity(self.roots.len());
-        let mut addresses = HashMap::with_capacity(self.addresses.len());
-        let mut removed = 0usize;
-        while let Some((address, weak)) = self.roots.pop_front() {
-            if weak.strong_count() > 0 {
-                addresses.entry(address).or_insert_with(|| weak.clone());
-                kept.push_back((address, weak));
-            } else {
-                removed += 1;
-            }
-        }
-        self.roots = kept;
-        self.addresses = addresses;
-        removed
-    }
-
-    /// Forgets `address` when its buffered handle is popped, unless a newer live
-    /// node now owns the address.
-    ///
-    /// A dead buffered root whose address has been reused by a live node must
-    /// not erase that node's reservation. If the popped handle is dead and the
-    /// address now maps to a live weak, the reservation belongs to the newer
-    /// entry and is left alone.
-    fn forget_address(&mut self, address: usize, weak: &Weak<CycleCell>) {
-        let replaced = weak.strong_count() == 0
-            && self
-                .addresses
-                .get(&address)
-                .is_some_and(|current| current.strong_count() > 0);
-        if !replaced {
-            self.addresses.remove(&address);
-        }
-    }
-}
-
-/// Whether the purple buffer discarded any candidate when it overflowed.
-static PURPLE_OVERFLOWED: AtomicBool = AtomicBool::new(false);
-
-/// Bumped by every graph mutation that can change a node's edge counts while a
-/// component sweep is parked between two bounded steps.
-///
-/// The generation is backed by a short bounded journal of the affected node
-/// addresses. A parked [`PendingSweep`] that sees a new generation reads the
-/// journal and conservatively re-seeds liveness only for nodes in its snapshot
-/// that the mutation actually touched; unrelated writes no longer discard the
-/// sweep's progress. A wildcard mutation (one whose node cannot be named) or a
-/// journal overflow marks the snapshot as possibly live so it is left intact
-/// rather than trusting stale counts.
-const MUTATION_LOG_CAPACITY: usize = 4_096;
-
-/// The current graph mutation generation.
-static GRAPH_MUTATION_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// One bounded journal of mutation generations and the node address each
-/// mutation touched, or `None` when the mutation cannot name a single node.
-#[derive(Default)]
-struct MutationLog {
-    seq: u64,
-    entries: std::collections::VecDeque<(u64, Option<usize>)>,
-    truncated_through: u64,
-}
-
-/// The process-wide mutation journal.
-static MUTATION_LOG: OnceLock<Mutex<MutationLog>> = OnceLock::new();
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 2820,2860p src/value.rs; echo ---; grep -n "PURPLE_BUFFER\b\|static PURPLE_BUFFER\|fn purple_roots_buffered\|fn sweep_pending\|fn cycle_backstop_pending" src/value.rs
-impl InCollectorSweep {
-    fn enter() -> Self {
-        let previous = IN_COLLECTOR_SWEEP.with(|inside| inside.replace(true));
-        Self(previous)
-    }
-}
-
-impl Drop for InCollectorSweep {
-    fn drop(&mut self) {
-        IN_COLLECTOR_SWEEP.with(|inside| inside.set(self.0));
-    }
-}
-
-/// Whether a buffer overflow left the candidate set unable to see the whole
-/// graph, so only the registry backstop can finish the job.
-fn cycle_backstop_pending() -> bool {
-    PURPLE_OVERFLOWED.load(Ordering::SeqCst)
-}
-
-/// Locks the purple buffer, recovering from a poisoned mutex.
-fn lock_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
-    static BUFFER: std::sync::OnceLock<Mutex<PurpleBuffer>> = std::sync::OnceLock::new();
-    BUFFER
-        .get_or_init(|| Mutex::new(PurpleBuffer::default()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Buffers `node` as a purple root, once per live address.
-///
-/// Deduplication is what keeps a tight loop of writes to one node from growing
-/// the buffer without bound. An address is dropped from the set when its entry
-/// is popped, so a later node that reuses the address is buffered again.
-fn buffer_purple_root(node: &Arc<CycleCell>) {
-    let address = Arc::as_ptr(node) as *const () as usize;
-    note_graph_mutation_at(Some(address));
-    let mut buffer = lock_purple_buffer();
-    buffer.push(address, Arc::downgrade(node));
-}
-
----
-2836:fn cycle_backstop_pending() -> bool {
-2862:pub fn purple_roots_buffered() -> usize {
-3315:fn sweep_pending() -> bool {
-> build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -40
-[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
-[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
-
-running 26 tests
-test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step ... ok
-test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
-test value::cycle_registry_tests::edge_busy_bounded_step_preserves_dead_buffer_for_next_step ... ok
-test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
-test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
-test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
-test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
-test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
-test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
-test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
-test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
-test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
-test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
-test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
-test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
-test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
-test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
-test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
-test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
-test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
-test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
-test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
-test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
-
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.11s
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 3840,3905p src/value.rs
-/// candidate flag is process-wide while the pass counter is thread-local.
-    /// Without this lock a test on another thread can set or consume the shared
-    /// flag between a test's `take_cycle_candidates` and its measurement, so an
-    /// "a pass did not run" assertion could see a pass (or the reverse). Every
-    /// test that can touch the flag or run a collection holds this lock, and
-    /// clears the flag while holding it.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn test_lock() -> MutexGuard<'static, ()> {
-        TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[test]
-    fn edge_many_dead_candidates_do_not_grow_the_registry_without_bound() {
-        let _serial = test_lock();
-        // Exercise the registry's own compaction directly, so the assertion is
-        // not disturbed by unrelated live values another test thread may have
-        // registered in the process-wide registry.
-        let mut registry = CycleNodes::new();
-        for _ in 0..5_000 {
-            let value = Value::record(Fields::new());
-            registry.push(Arc::downgrade(&value.0));
-            drop(value);
-        }
-
-        let dead = registry
-            .entries()
-            .filter(|weak| weak.strong_count() == 0)
-            .count();
-        assert!(
-            dead <= CYCLE_INLINE_NODES * 2,
-            "the registry kept {dead} dead handles after 5,000 dead records; it must compact the spill"
-        );
-    }
-
-    #[test]
-    fn edge_construction_alone_does_not_initialize_the_cycle_registry() {
-        let _serial = test_lock();
-        // Use a fresh thread so no earlier test on this thread has already
-        // promoted the registry. Constructing a record, list or object cannot
-        // close a cycle, so it must not touch the collector's thread-local
-        // path. A write registers its node and arms the pass, so the full
-        // registry exists once the first write returns.
-        let (after_scalars, after_construction, after_write) = std::thread::spawn(|| {
-            let _number = Value::Number(1.0);
-            let _text = Value::Text("scalar");
-            let after_scalars = test_registry_created();
-            let mut first = Value::list(vec![Value::Number(2.0)]);
-            let record = Value::record(Fields::new());
-            let after_construction = test_registry_created();
-            assert!(first.append(Value::Number(3.0)));
-            let after_write = test_registry_created();
-            drop(record);
-            drop(first);
-            (after_scalars, after_construction, after_write)
-        })
-        .join()
-        .expect("the probe thread should finish");
-
-        assert!(
-            !after_scalars,
-            "constructing scalars must not create the cycle registry"
-        );
-        assert!(
-[0m$ [0mgit log --oneline -5; git status --short; git diff HEAD~1 --stat 2>/dev/null | tail -20
-ee934b4 resume phase-158: adopt preserved work
+[0m✱ [0mGrep "edge_a_mid_run_collected_cycle_cannot_be_revived" [90min src · 1 match[0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git log --oneline -5 && git status --short | head -40
+84b521d resume phase-158: adopt preserved work
 9a7059e chore(release): bump patch v0.20.2 (phase-174)
 301d37b chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
 d04fbd8 rbops: phase-174 (2026-12-20T09:09:39Z)
 ea9d693 resume phase-174: adopt preserved work
- phases/phase-158/REPORT.md           |  124 ++
- src/bytecode/vm.rs                   |    7 +-
- src/interpreter.rs                   |    7 +-
- src/lib.rs                           |    5 +-
- src/value.rs                         | 2621 ++++++++++++++++++++++++++++++----
- tests/phase_158_purple_roots_test.rs |  360 +++++
- 6 files changed, 2826 insertions(+), 298 deletions(-)
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgit show HEAD~1:src/value.rs | grep -n "edge_acyclic_live_graph_does_not_force_end_of_run_collection" ; echo "exit=$?"; git show HEAD~1:src/value.rs | grep -n "fn collect_then"
-2871:    fn edge_acyclic_live_graph_does_not_force_end_of_run_collection() {
-exit=0
-2553:pub(crate) fn collect_then<T>(value: T) -> T {
+[0m→ [0mRead src/interpreter.rs [90m[offset=4230, limit=130][0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgit show HEAD~1:src/value.rs | sed -n 2860,2905p; echo ===; git show HEAD~1:src/value.rs | sed -n 2545,2575p
-drop(record);
-        drop(list);
-        collect_cycles_locked();
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 900 cargo test --lib edge_a_mid_run_collected_cycle_cannot_be_revived 2>&1 | tail -40
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
 
-        assert!(
-            watch.upgrade().is_none(),
-            "a cycle whose other member was only constructed must still be reclaimed"
-        );
-    }
+running 1 test
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok
 
-    #[test]
-    fn edge_acyclic_live_graph_does_not_force_end_of_run_collection() {
-        let _serial = test_lock();
-        // A run that only holds a large acyclic graph must not pay a full heap
-        // scan. The graph is built before the measured call, so any candidate
-        // left by another test on this thread is cleared first.
-        let _ = take_cycle_candidates();
-        let graph = Value::list((0..10_000).map(|n| Value::Number(n as f64)).collect());
-
-        let before = collection_passes();
-        let kept = collect_then(graph.clone());
-
-        assert_eq!(
-            collection_passes(),
-            before,
-            "an acyclic live graph must not trigger an end-of-run collection"
-        );
-        assert!(
-            matches!(kept.kind(), ValueKind::List(items) if items.len() == 10_000),
-            "the graph must survive the skipped collection unchanged"
-        );
-        drop(kept);
-        drop(graph);
-    }
-
-    #[test]
-    fn edge_releasing_a_shared_value_marks_a_cycle_candidate() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        let record = Value::record(Fields::new());
-        let clone = record.clone();
-
-        note_released_value(&clone);
-        assert!(
-            has_cycle_candidates(),
-            "releasing a still-shared cycle-capable value must enable the end-of-run pass"
-===
-
-/// Runs the cycle collector when any thread has a pending cycle candidate and
-/// then answers `value`.
-///
-/// A single-expression call is what lets both VMs collect on the same line they
-/// already returned on, so adding collection does not move any documented source
-/// location. The value is held by the caller across the collection, so it is an
-/// outside reference and stays live.
-pub(crate) fn collect_then<T>(value: T) -> T {
-    if take_cycle_candidates() {
-        collect_cycles();
-    }
-    value
-}
-
-/// The text a date prints as: `YYYY-MM-DD HH:MM:SS`, with the fractional
-/// second appended when the value holds one.
-///
-/// `%.f` writes the fraction only when it is non-zero, and uses the shortest
-/// of three, six or nine digits that keeps every digit, so a date with no
-/// fraction keeps the text it always had. This is the one text form `say`,
-/// `to_text` and JSON use, so a parsed fraction survives a round trip through
-/// `to_text` instead of being silently dropped.
-pub(crate) fn date_text(date: NaiveDateTime) -> String {
-    date.format("%Y-%m-%d %H:%M:%S%.f").to_string()
-}
-
-/// Debug prints the variant directly, `Nothing` rather than `Value(Nothing)`.
-///
-/// `Value` used to be the enum itself, so its derived `Debug` rendered the
-/// variant name. It is now a one-word handle, and delegating keeps that output
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 893 filtered out; finished in 0.01s
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "edge_overflow_raised_during_the_backstop_survives_for_the_next_step" src/value.rs
-4590:    fn edge_overflow_raised_during_the_backstop_survives_for_the_next_step() {
+[0m✱ [0mGrep "CYCLE_COLLECTION_INTERVAL|fn collect_then_step|fn collect_then\b|CADENCE|cadence" [90min src · 48 matches[0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 4560,4680p src/value.rs
-let before = full_registry_sweeps();
-        let report = collect_cycles_step_locked();
-
-        assert!(
-            report.registry_sweep,
-            "a cadence step that sees the overflow must report the registry backstop"
-        );
-        assert_eq!(
-            full_registry_sweeps(),
-            before + 1,
-            "a buffer overflow must run the registry backstop in the same cadence tick"
-        );
-        assert!(
-            orphan_watch.upgrade().is_none(),
-            "the backstop the cadence step ran must reclaim a cycle the buffer cannot see"
-        );
-        assert!(
-            !cycle_backstop_pending(),
-            "consuming the overflow and running the backstop must leave the flag clear"
-        );
-        assert!(
-            report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
-            "the overflowing cadence tick must still bound its bounded step"
-        );
-
-        collect_cycles_locked();
-        drop(nodes);
-    }
-
-    #[test]
-    fn edge_overflow_raised_during_the_backstop_survives_for_the_next_step() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-        collect_cycles_locked();
-
-        let nodes = overflow_purple_buffer();
-        assert!(cycle_backstop_pending());
-
-        // Model a push on another thread overflowing the buffer after the
-        // backstop took its registry snapshot: its dropped roots are not in
-        // that sweep's snapshot, so the next tick still owes them a backstop.
-        OVERFLOW_DURING_SWEEP.with(|armed| armed.set(true));
-        let before = full_registry_sweeps();
-        let first = collect_cycles_step_locked();
-        assert!(first.registry_sweep, "the first step must run the backstop");
-        assert_eq!(full_registry_sweeps(), before + 1);
-        assert!(
-            cycle_backstop_pending(),
-            "an overflow raised while the backstop ran must not be silently consumed"
-        );
-        assert!(
-            has_cycle_candidates(),
-            "a still-pending backstop must re-arm the next cadence tick"
-        );
-
-        let second = collect_cycles_step_locked();
-        assert!(
-            second.registry_sweep,
-            "the next step must run the backstop the late overflow asked for"
-        );
-        assert_eq!(
-            full_registry_sweeps(),
-            before + 2,
-            "the late overflow must produce exactly one more backstop"
-        );
-        assert!(!cycle_backstop_pending());
-
-        collect_cycles_locked();
-        drop(nodes);
-    }
-
-    #[test]
-    fn edge_explicit_collection_sweeps_registry_even_with_live_candidates() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-
-        // One live node stays buffered so the candidate set is non-empty, and a
-        // registered self-cycle loses its binding without any
-        // `note_released_value` call.
-        let live = Value::record(Fields::new());
-        let mut orphan = Value::record(Fields::new());
-        {
-            let mut write = orphan.kind_mut();
-            let node = Arc::clone(&write.value.0);
-            match &mut *write {
-                ValueKind::Record(fields) => {
-                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
-                }
-                other => panic!("expected a record, got {other:?}"),
-            }
-        }
-        let orphan_watch = Arc::downgrade(&orphan.0);
-
-        // Drain the write-buffered roots while both bindings still hold the
-        // cycles, then buffer only the live one so the candidate set is
-        // non-empty when the orphan is released.
-        collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
-        live.register_cycle_candidate();
-        assert!(purple_roots_buffered() > 0);
-
-        drop(orphan);
-        assert!(
-            orphan_watch.upgrade().is_some(),
-            "the orphaned self-cycle stays allocated until a collection breaks it"
-        );
-
-        let before = full_registry_sweeps();
-        collect_cycles_locked();
-        assert_eq!(
-            full_registry_sweeps(),
-            before + 1,
-            "explicit collection must always run the registry sweep"
-        );
-        assert!(
-            orphan_watch.upgrade().is_none(),
-            "a cycle released without a candidate note must still be reclaimed"
-        );
-        drop(live);
+[0m→ [0mRead src/value.rs [90m[offset=3440, limit=260][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=2480, limit=30][0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib 2>&1 | tail -30
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 1500 cargo test --lib 2>&1 | tail -60
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test runtime::tests::edge_the_network_body_cap_is_published_and_bounded ... ok
+test upgrade::tests::edge_apply_release_installs_from_a_github_asset_digest ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_a_checksum ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_the_host_asset ... ok
+test upgrade::tests::edge_apply_release_installs_a_local_release ... ok
+test upgrade::tests::edge_check_with_explicit_version_reports_that_release ... ok
+test upgrade::tests::edge_download_budget_is_not_the_metadata_budget ... ok
+test upgrade::tests::edge_explicit_version_installs_even_when_not_newer ... ok
+test upgrade::tests::edge_cache_refresh_preserves_the_notice_throttle ... ok
+test upgrade::tests::edge_failed_update_check_is_negatively_cached ... ok
+test upgrade::tests::edge_read_capped_rejects_declared_and_actual_oversize ... ok
+test upgrade::tests::edge_release_metadata_body_past_the_cap_is_refused ... ok
+test upgrade::tests::edge_successful_update_check_records_latest ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step ... ok
+test upgrade::tests::edge_failed_check_does_not_rearm_the_notice_throttle ... ok
+test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
+test value::cycle_registry_tests::edge_busy_bounded_step_preserves_dead_buffer_for_next_step ... ok
+test value::cycle_registry_tests::edge_busy_step_preserves_deferred_obligation_until_end_of_run ... ok
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
+test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
+test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
 test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
+test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
 test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
 test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
 test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
-test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
-test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
 test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
+test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
 test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
-test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
 test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
 test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
 test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
-test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
 test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
 test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
 test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
-test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
 test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
 test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
 test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
 test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
@@ -898,1277 +83,172 @@ test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_b
 test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
 test repl::tests::edge_every_block_form_asks_for_its_continuation_line ... ok
 
-test result: ok. 891 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s
+test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "fn edge_plain_record_writes_do_not_force_registry_sweeps" src/value.rs
-4413:    fn edge_plain_record_writes_do_not_force_registry_sweeps() {
+[0m✱ [0mGrep "CYCLE_CANDIDATES|note_deferred_purple_work|has_deferred_purple_work|FULL_DRAIN_EPOCH|cycle_backstop_pending|take_cycle_candidates" [90min src/value.rs · 69 matches[0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 4413,4500p src/value.rs
-fn edge_plain_record_writes_do_not_force_registry_sweeps() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        collect_cycles();
-        let before = full_registry_sweeps();
-
-        // Every field write installs and buffers a fresh node while the previous
-        // node dies. Dead roots must not pile up to the cap and turn a plain
-        // record loop into full registry sweeps.
-        let mut record = Value::record(Fields::new());
-        for turn in 0..(PURPLE_BUFFER_CAPACITY + 32) {
-            assert!(record.set_field("turn", Value::Number(turn as f64)));
-        }
-        assert!(
-            purple_roots_buffered() < PURPLE_BUFFER_CAPACITY,
-            "dead roots from earlier writes must not fill the buffer to its cap"
-        );
-        assert!(
-            !cycle_backstop_pending(),
-            "ordinary record writes must not overflow the purple buffer"
-        );
-        collect_then_step(());
-        assert_eq!(
-            full_registry_sweeps(),
-            before,
-            "a live record's buffered write must not force a registry sweep"
-        );
-
-        // Releasing a plain unshared record from a binding is equally ordinary:
-        // the cadence tick may consume the candidate, but it must stay bounded.
-        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
-            let released = Value::record(Fields::new());
-            note_released_value(&released);
-            drop(released);
-            collect_then_step(());
-            assert!(
-                !cycle_backstop_pending(),
-                "an unshared acyclic release must not arm the backstop"
-            );
-        }
-        assert_eq!(
-            full_registry_sweeps(),
-            before,
-            "ordinary unshared releases must not force registry sweeps"
-        );
-        drop(record);
-    }
-
-    #[test]
-    fn edge_explicit_collection_clears_overflow_backstop() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-        collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
-
-        // Fill the buffer with live roots until the cap overflows and arms the
-        // backstop, as a burst of writes would.
-        let mut nodes = Vec::with_capacity(PURPLE_BUFFER_CAPACITY);
-        {
-            let mut buffer = lock_purple_buffer();
-            for _ in 0..PURPLE_BUFFER_CAPACITY {
-                let node = Value::record(Fields::new());
-                let address = Arc::as_ptr(&node.0) as *const () as usize;
-                buffer.push(address, Arc::downgrade(&node.0));
-                nodes.push(node);
-            }
-        }
-        assert!(
-            cycle_backstop_pending(),
-            "overflowing the cap must arm the registry backstop"
-        );
-
-        collect_cycles_locked();
-        assert!(
-            !cycle_backstop_pending(),
-            "a complete drain and registry sweep must clear the overflow flag"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the explicit collection must empty the overflowed buffer"
-        );
-        drop(nodes);
-    }
-
-    /// Fills the purple buffer past its cap so a push overflows and arms the
-    /// registry backstop, returning the live nodes that keep it non-empty.
+[0m→ [0mRead src/value.rs [90m[offset=1880, limit=180][0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 3420,3610p src/value.rs
-/// The drain still runs through the same bounded steps as the mid-run cadence,
-/// so a large component takes as many steps as its node count needs rather than
-/// walking the whole heap in one call. Only the closing registry sweep is
-/// O(live).
-const MAX_STALLED_DRAIN_STEPS: usize = 8;
-
-fn collect_cycles_locked() {
-    take_cycle_candidates();
-    // This thread's first cycle-capable value may still be staged in the
-    // allocation-free single slot. Promote it so an explicit collection on the
-    // creating thread can see it.
-    let _ = with_thread_registry(promote_thread_registry);
-    #[cfg(test)]
-    COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
-    let _late_handles = hold_late_handles();
-
-    let mut stalled_steps = 0usize;
-    loop {
-        let report = purple_sweep_step_locked();
-        #[cfg(test)]
-        run_interleaved_mutation_between_steps();
-        if report.nodes_visited == 0
-            && report.examined == 0
-            && report.skipped_dead == 0
-            && report.sweep_pending
-        {
-            stalled_steps += 1;
-            if stalled_steps >= MAX_STALLED_DRAIN_STEPS {
-                // A carried sweep that never records a node visit cannot make
-                // progress; drop it and let the unconditional registry sweep
-                // below reclaim whatever it was holding.
-                let parked = lock_pending_sweep().take();
-                drop(parked);
-                break;
-            }
-        } else {
-            stalled_steps = 0;
-        }
-        if report.examined == 0 && report.skipped_dead == 0 && !report.sweep_pending {
-            break;
-        }
-    }
-    // A dropped candidate is still in its thread's registry, so the snapshot
-    // below covers every overflow raised before it. Consuming the flag first
-    // loses nothing and leaves an overflow raised while the sweep runs set, so
-    // the next collection repeats the sweep instead of silently dropping it.
-    let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
-    full_registry_sweep_locked();
-}
-
-/// Takes one bounded step over the purple buffer.
-///
-/// At most [`PURPLE_SWEEP_BUDGET`] buffered roots are examined and at most
-/// [`PURPLE_SWEEP_NODE_BUDGET`] cycle nodes visited, so a long-running program
-/// can pay this cost at a cadence without a full-heap snapshot. Roots the step
-/// does not reach stay buffered and a component sweep that runs out of node
-/// budget is carried to the next step, and the candidate flag is re-armed so a
-/// later tick (or the end-of-run drain) finishes them.
-pub fn collect_cycles_step() -> PurpleSweepReport {
-    let _collection = lock_cycle_collection();
-    collect_cycles_step_locked()
-}
-
-/// Takes one bounded step, reporting [`CycleSweepError::Busy`] instead of
-/// blocking when another collector already holds the collection lock.
-pub fn try_collect_cycles_step() -> std::result::Result<PurpleSweepReport, CycleSweepError> {
-    let _collection = match CYCLE_COLLECTION.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::WouldBlock) => return Err(CycleSweepError::Busy),
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-    };
-    Ok(collect_cycles_step_locked())
-}
-
-/// Runs one bounded purple sweep step with the collection lock held.
-fn collect_cycles_step_locked() -> PurpleSweepReport {
-    take_cycle_candidates();
-    let _ = with_thread_registry(promote_thread_registry);
-    #[cfg(test)]
-    COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
-    let _late_handles = hold_late_handles();
-
-    let mut report = purple_sweep_step_locked();
-    // A buffer overflow means the candidate set cannot see the whole graph: the
-    // roots it dropped are still registered, so only the registry backstop can
-    // reach them. The bounded step alone would leave that cycle alive until the
-    // run returns, which is the unbounded-memory shape the cadence exists to
-    // prevent, so run the backstop in this same tick. Ordinary unshared releases
-    // do not arm this: their shared child edges are buffered as purple roots by
-    // the dying node itself.
-    //
-    // The flag is consumed exactly once, right before the decision. An overflow
-    // raised while the backstop itself runs stays set: its dropped roots were
-    // not in the backstop's snapshot and still need a sweep, and the re-arm
-    // below makes the next tick take it.
-    if PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst) {
-        // Discard a carried component sweep before the backstop snapshots the
-        // registry. The parked sweep holds a strong handle to every node in
-        // its snapshot, and the backstop's liveness test subtracts only its own
-        // single snapshot handle, so a parked component would look externally
-        // rooted and survive the backstop. Dropping it releases those handles;
-        // the backstop sweeps every registered node, including whatever
-        // component the parked sweep was carrying, so nothing is lost.
-        let parked = lock_pending_sweep().take();
-        drop(parked);
-        report.sweep_pending = false;
-        full_registry_sweep_locked();
-        report.registry_sweep = true;
-    }
-    // A step consumes the candidate flag but only spends its budget. When roots
-    // remain, a component sweep is still parked, or an overflow is pending, the
-    // flag has to be re-armed so the next cadence tick and the end-of-run drain
-    // still run. Without this a burst that deferred work would leave the flag
-    // clear, and both the next tick and the end-of-run pass would no-op.
-    if report.deferred > 0 || report.sweep_pending || cycle_backstop_pending() {
-        CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-    }
-    report
-}
-
-/// Sweeps every registered cycle node, the backstop for a candidate set that
-/// could not see the whole graph.
-fn full_registry_sweep_locked() {
-    #[cfg(test)]
-    FULL_REGISTRY_SWEEPS.with(|sweeps| sweeps.set(sweeps.get() + 1));
-    let mut seen = HashSet::new();
-    let mut nodes: Vec<Arc<CycleCell>> = Vec::new();
-    let registries = live_cycle_registries();
-    for registry in registries {
-        let snapshot: Vec<Weak<CycleCell>> = {
-            let registry = lock_cycle_registry(&registry.nodes);
-            registry.entries().cloned().collect()
-        };
-        for weak in snapshot {
-            if let Some(node) = weak.upgrade() {
-                let address = Arc::as_ptr(&node) as *const () as usize;
-                if seen.insert(address) {
-                    nodes.push(node);
-                }
-            }
-        }
-    }
-    #[cfg(test)]
-    OVERFLOW_DURING_SWEEP.with(|armed| {
-        if armed.replace(false) {
-            // Models a concurrent push overflowing the purple buffer after
-            // this sweep took its registry snapshot: its dropped roots are not
-            // in `nodes`, so the overflow flag must survive the sweep and make
-            // the next collection repeat the backstop.
-            PURPLE_OVERFLOWED.store(true, Ordering::SeqCst);
-        }
-    });
-    sweep_cycle_roots(nodes);
-}
-
-/// Trial-deletes the components reachable from `seeds`.
-///
-/// `nodes` grows to every cycle-capable value reachable from the seeds, because
-/// a member only constructed inside a cycle is never registered on its own and
-/// the closing write's target is what makes the whole component visible. The
-/// trial deletion itself is [`PendingSweep`]'s resumable state machine; this
-/// driver runs it to completion for the one-shot registry backstop, where the
-/// phase deliberately pays O(live).
-fn sweep_cycle_roots(nodes: Vec<Arc<CycleCell>>) {
-    if nodes.is_empty() {
-        return;
-    }
-    let mut sweep = PendingSweep::new(nodes);
-    let mut stalled_steps = 0usize;
-    loop {
-        let (done, visited) = sweep.advance(PURPLE_SWEEP_NODE_BUDGET);
-        #[cfg(test)]
-        run_interleaved_mutation_between_steps();
-        if done {
-            break;
-        }
-        if visited == 0 {
-            stalled_steps += 1;
-            if stalled_steps >= MAX_STALLED_DRAIN_STEPS {
-                // No progress after repeated attempts: releasing the snapshot
-                // is safe (it clears nothing) and a later sweep can retry.
-                break;
-            }
-        } else {
-            stalled_steps = 0;
-        }
-    }
-}
-
-/// Runs the cycle collector when any thread has a pending cycle candidate and
-/// then answers `value`.
-[0m$ [0mgrep -rn "collect_then\b\|collect_then_step\b" src/ | grep -v "^src/value.rs"
-src/interpreter.rs:2102:        crate::value::collect_then(self.run_statements_uncollected(program))
-src/interpreter.rs:2495:        // Check on a cadence instead; `collect_then_step` consumes the
-src/interpreter.rs:2501:            crate::value::collect_then_step(());
-src/bytecode/vm.rs:1399:        crate::value::collect_then(result.map(|()| self.outcome.clone()))
-src/bytecode/vm.rs:2436:        // Check on a cadence instead; `collect_then_step` consumes the
-src/bytecode/vm.rs:2442:            crate::value::collect_then_step(());
+[0m✱ [0mGrep "struct PurpleBuffer|fn purple_sweep_step_locked|fn buffer_purple_root|fn take_purple_roots|PURPLE_BUFFER|fn purple_roots_buffered|thread_local" [90min src/value.rs · 18 matches[0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "buffer_purple_root\|CYCLE_CANDIDATES.store\|mark_cycle_candidate_at(" src/value.rs
-1633:            mark_cycle_candidate_at(Some(Arc::as_ptr(&self.value.0) as *const () as usize));
-2013:    buffer_purple_root(node);
-2042:fn mark_cycle_candidate_at(address: Option<usize>) {
-2043:    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-2063:    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-2064:    buffer_purple_root(&value.0);
-2184:    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-2186:        buffer_purple_root(&value.0);
-2229:    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-2854:fn buffer_purple_root(node: &Arc<CycleCell>) {
-3535:        CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-5055:        buffer_purple_root(&cycle.0);
-5059:        buffer_purple_root(&dead.0);
-5102:        buffer_purple_root(&cycle.0);
-5106:        buffer_purple_root(&dead.0);
-5159:        buffer_purple_root(&dead.0);
+[0m→ [0mRead src/value.rs [90m[offset=2590, limit=340][0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 1995,2025p src/value.rs; echo ---; sed -n 2170,2235p src/value.rs
-kind,
-        ValueKind::List(_) | ValueKind::Record(_) | ValueKind::Object(_) | ValueKind::Function(_)
-    )
-}
-
-/// Remembers `node` so [`collect_cycles`] can find a cycle that keeps itself
-/// alive after its last program binding is gone.
-///
-/// Registration happens when a write publishes a node, not when it is
-/// constructed. The first node on a thread is staged without allocating; a
-/// second one promotes it into the full registry. A write that can close a
-/// cycle arms the next end-of-run pass (and promotes the staged node) through
-/// [`mark_cycle_candidate_at`]; see [`KindMut::drop`]. That is what keeps a cycle
-/// closed by a write visible even when no `note_released_value` call follows.
-fn register_cycle_node(node: &Arc<CycleCell>) {
-    if !is_cycle_node(unsafe { &*node.get() }) {
-        return;
-    }
-    buffer_purple_root(node);
-    let _ = with_thread_registry(|registry| {
-        if let Some(full) = &registry.full {
-            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
-            return;
-        }
-        if registry.pending.is_none() {
-            registry.pending = Some(Arc::downgrade(node));
-            return;
-        }
-        promote_thread_registry(registry);
-        if let Some(full) = &registry.full {
-            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
----
-/// Notes that `value` is being released from a binding.
-///
-/// Any cycle-capable value that leaves a binding can be the last outside root
-/// of a cycle, whichever kind it is. A still-shared value is buffered as a
-/// purple root so the next bounded step can trial-delete it. A decrement to
-/// zero cannot buffer the dying node itself, because its weak handle would die
-/// before the step; instead [`CycleCell`]'s drop hook buffers any
-/// shared child edge that outlives it. That keeps the hot release path O(1) and
-/// avoids the old subtree walk that turned a loop rebuilding a large list into
-/// extra O(n) work per release.
-pub(crate) fn note_released_value(value: &Value) {
-    if !is_cycle_node(value.kind()) {
-        return;
-    }
-    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-    if Arc::strong_count(&value.0) > 1 {
-        buffer_purple_root(&value.0);
-    }
-}
-
-/// Notes an optional value being released from a binding.
-pub(crate) fn note_released_optional(value: Option<Value>) {
-    if let Some(value) = value {
-        note_released_value(&value);
-    }
-}
-
-/// Stores an `lru_cache` answer and marks the cycle candidate that filling a
-/// cache can create. Defined here, after the value model, so the helper does
-/// not move the documented source lines.
-fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) {
-    // Filling or updating a cache can add a new edge from a parked function
-    // node and evict an old one. Record the addresses of every answer and key
-    // the cache touches so a parked sweep can re-seed those nodes instead of
-    // dismissing the mutation set as unrelated.
-    let mut affected = Vec::new();
-    {
-        let cache = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (remembered, answer) in cache.entries() {
-            for arg in remembered {
-                if is_cycle_node(arg.kind()) {
-                    affected.push(cycle_node_address(arg));
-                }
-            }
-            if is_cycle_node(answer.kind()) {
-                affected.push(cycle_node_address(answer));
-            }
-        }
-    }
-    for arg in args {
-        if is_cycle_node(arg.kind()) {
-            affected.push(cycle_node_address(arg));
-        }
-    }
-    if is_cycle_node(value.kind()) {
-        affected.push(cycle_node_address(&value));
-    }
-    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-    for address in affected {
-        note_graph_mutation_at(Some(address));
-    }
-    let _ = with_thread_registry(promote_thread_registry);
-    let mut cache = cache
-        .lock()
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in $(seq 1 10); do cargo test --lib 2>&1 | grep -E "mid_run_collected_cycle_cannot_be_revived|test result" | tr '\n' ' '; echo " <-- run $i"; done
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s  <-- run 1
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s  <-- run 2
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- run 3
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s  <-- run 4
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s  <-- run 5
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- run 6
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- run 7
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s  <-- run 8
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... FAILED ---- interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived stdout ----     interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived test result: FAILED. 893 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- run 9
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- run 10
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "fn edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step" src/value.rs; sed -n 4930,5040p src/value.rs
-4255:    fn edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step() {
-            bottom_watch.upgrade().is_some(),
-            "the parked sweep must be holding the component alive"
-        );
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in $(seq 1 30); do out=$(cargo test --lib 2>&1); if echo "$out" | grep -q "mid_run_collected_cycle_cannot_be_revived.*FAILED"; then echo "$out" | grep -A8 "mid_run_collected_cycle_cannot_be_revived stdout"; echo "FAILED run $i"; break; fi; echo "pass $i"; done
+pass 1
+---- interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived stdout ----
+note: test did not panic as expected at src/interpreter.rs:4296:8
 
-        // Overflow the purple buffer so the next cadence tick runs the
-        // registry backstop while the sweep is still parked.
-        let nodes = overflow_purple_buffer();
-        assert!(cycle_backstop_pending());
-        assert!(
-            sweep_pending(),
-            "filling the buffer must not disturb the parked sweep"
-        );
+failures:
+    interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived
 
-        let backstop = collect_cycles_step_locked();
-        assert!(
-            backstop.registry_sweep,
-            "the overflowing step must run the registry backstop"
-        );
-        assert!(
-            !backstop.sweep_pending && !sweep_pending(),
-            "the backstop must discard the parked sweep it supersedes"
-        );
-        assert!(
-            bottom_watch.upgrade().is_none(),
-            "the overflow backstop must reclaim the parked component in the same tick, \
-             not treat the parked sweep's snapshot handles as outside roots"
-        );
-        assert!(
-            !cycle_backstop_pending(),
-            "consuming the overflow must leave the flag clear"
-        );
+test result: FAILED. 893 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s
 
-        drop(nodes);
-        collect_cycles_locked();
-    }
-    /// Builds a cycle with `depth + 1` records, larger than one bounded step's
-    /// node budget, and returns its top and a handle watching the bottom cell.
-    fn bounded_overflow_cycle(depth: usize) -> (Value, Weak<CycleCell>) {
-        let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&root.0);
-        let bottom = root.clone();
-        for _ in 0..depth {
-            let mut parent = Value::record(Fields::new());
-            assert!(parent.set_field("next", root));
-            root = parent;
-        }
-        force_insert_record(&bottom, "next", root.clone());
-        bottom.register_cycle_candidate();
-        (root, watch)
-    }
-
-    #[test]
-    fn edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        collect_cycles();
-        assert_eq!(purple_roots_buffered(), 0);
-
-        let depth = PURPLE_SWEEP_NODE_BUDGET + 64;
-        let (top, watch) = bounded_overflow_cycle(depth);
-        assert!(
-            watch.upgrade().is_some(),
-            "the closing edge must keep the large cycle alive"
-        );
-        drop(top);
-
-        let mut steps = 0usize;
-        while watch.upgrade().is_some() {
-            // An unrelated record write between every pair of bounded steps.
-            // It touches only its own fresh node, so the parked sweep keeps
-            // its expansion and verification progress instead of restarting.
-            let mut scratch = Value::record(Fields::new());
-            assert!(scratch.set_field("turn", Value::Number(steps as f64)));
-            drop(scratch);
-
-            let report = collect_cycles_step();
-            assert!(
-                report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
-                "a carried sweep must stay inside its node budget, visited {}",
-                report.nodes_visited
-            );
-            steps += 1;
-            assert!(
-                steps < 64,
-                "a {depth}-node cycle with unrelated writes must be reclaimed in bounded steps"
-            );
-        }
-        assert!(
-            steps > 1,
-            "a cycle larger than the node budget must need more than one bounded step"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the reclaimed cycle must leave no buffered root behind"
-        );
-        collect_cycles();
-    }
-
-    /// Builds a cycle larger than one bounded step's node budget without
-    /// registering any intermediate node, so only the root the caller buffers
-    /// is in the purple buffer. Returns `bottom` (whose cell is the cycle's
-    /// observation point) and a weak handle to it.
-    fn raw_cycle_over_budget() -> (Value, Weak<CycleCell>) {
-        let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&root.0);
-        let bottom = root.clone();
-        for _ in 0..(PURPLE_SWEEP_NODE_BUDGET + 64) {
-            let parent = Value::record(Fields::new());
-            force_insert_record(&parent, "next", root);
-            root = parent;
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+FAILED run 2
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 4240,4330p src/value.rs
-});
-        releasing
-            .join()
-            .expect("the releasing thread should finish");
-
-        // Nothing on this thread marked a candidate. The end-of-run pass must
-        // still observe the release the other thread recorded.
-        collect_then(());
-        assert!(
-            watch.upgrade().is_none(),
-            "a cycle whose last handle dropped on another thread must be reclaimed by this thread's end-of-run pass"
-        );
-    }
-
-    #[test]
-    fn edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-
-        // More self-cycles than one bounded step examines, so the step must
-        // leave roots buffered rather than finish the work.
-        let cycles = PURPLE_SWEEP_BUDGET + 8;
-        let mut watches = Vec::with_capacity(cycles);
-        {
-            let _collection = lock_cycle_collection();
-            for _ in 0..cycles {
-                let mut record = Value::record(Fields::new());
-                {
-                    let mut write = record.kind_mut();
-                    let node = Arc::clone(&write.value.0);
-                    match &mut *write {
-                        ValueKind::Record(fields) => {
-                            Shared::make_mut(fields).insert("self".to_string(), Value(node));
-                        }
-                        other => panic!("expected a record, got {other:?}"),
-                    }
-                }
-                watches.push(Arc::downgrade(&record.0));
-                drop(record);
-            }
-            assert!(
-                purple_roots_buffered() > PURPLE_SWEEP_BUDGET,
-                "the test must buffer more roots than a single step examines"
-            );
-
-            // Mimic the mid-run cadence: consume the flag and run one bounded step.
-            let _ = take_cycle_candidates();
-            let report = collect_cycles_step_locked();
-            assert!(
-                report.examined > 0 && report.examined <= PURPLE_SWEEP_BUDGET,
-                "the cadence step must examine between one and its candidate budget of roots"
-            );
-            assert!(
-                report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
-                "the cadence step must stay inside its node budget"
-            );
-            assert!(
-                report.deferred > 0,
-                "the cadence step must leave the rest of the roots deferred"
-            );
-            assert!(
-                has_cycle_candidates(),
-                "a step that deferred roots must re-arm the candidate flag"
-            );
-            assert!(
-                watches.iter().any(|watch| watch.upgrade().is_some()),
-                "one bounded step must leave the deferred cycles alive"
-            );
-        }
-
-        // Clear the flag so the end-of-run drain has to run from the deferred
-        // roots themselves, not merely from a re-armed flag. The cadence guard
-        // is released first: `collect_then` takes the collection lock itself.
-        let _ = take_cycle_candidates();
-        collect_then(());
-
-        assert!(
-            watches.iter().all(|watch| watch.upgrade().is_none()),
-            "the end-of-run drain must reclaim every root a cadence step deferred"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the end-of-run drain must empty the purple buffer"
-        );
-    }
-
-    #[test]
-    fn edge_unshared_container_release_buffers_its_shared_cycle_child() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
+[0m✱ [0mGrep "fn note_released_value|note_dropped_edge|fn mark_cycle_candidate\b|buffer_purple_root|fn release|CycleCell|Drop for CycleCell" [90min src/value.rs · 52 matches[0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "fn edge_step_compacts_dead_roots_after_a_parked_sweep\|fn edge_step_compacts_dead_roots_but_keeps_live_buffered_roots\|fn edge_a_busy_collector_refuses_a_bounded_step\|fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step\|fn edge_cadence_step_runs_registry_backstop_on_buffer_overflow" src/value.rs
-4546:    fn edge_cadence_step_runs_registry_backstop_on_buffer_overflow() {
-4684:    fn edge_a_busy_collector_refuses_a_bounded_step() {
-5047:    fn edge_step_compacts_dead_roots_after_a_parked_sweep() {
-5095:    fn edge_step_compacts_dead_roots_but_keeps_live_buffered_roots() {
-5152:    fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step() {
+[0m→ [0mRead src/value.rs [90m[offset=2053, limit=210][0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 4684,4760p src/value.rs; echo ===; sed -n 5047,5230p src/value.rs
-fn edge_a_busy_collector_refuses_a_bounded_step() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-
-        let held = lock_cycle_collection();
-        let refused = try_collect_cycles_step();
-        assert!(
-            refused.as_ref().is_err(),
-            "a step must report a failure instead of blocking while another collector runs"
-        );
-        assert_eq!(
-            refused.err(),
-            Some(CycleSweepError::Busy),
-            "the refusal must name the busy collector rather than a generic error"
-        );
-        drop(held);
-
-        assert!(
-            try_collect_cycles_step().is_ok(),
-            "the step must run once the collector lock is free"
-        );
-        collect_cycles();
-    }
-
-    #[test]
-    fn edge_reused_address_is_buffered_after_stale_root_dies() {
-        let _serial = test_lock();
-        let dead = Value::record(Fields::new());
-        let address = Arc::as_ptr(&dead.0) as *const () as usize;
-        let dead_weak = Arc::downgrade(&dead.0);
-        drop(dead);
-        assert!(
-            dead_weak.upgrade().is_none(),
-            "the node occupying the address must have been freed"
-        );
-
-        let live = Value::record(Fields::new());
-        let live_weak = Arc::downgrade(&live.0);
-
-        let mut buffer = PurpleBuffer::default();
-        buffer.push(address, dead_weak);
-        buffer.push(address, live_weak);
-        assert_eq!(
-            buffer.roots.len(),
-            2,
-            "a dead root at an address must not suppress a new root at the same address"
-        );
-        let mapped = buffer
-            .addresses
-            .get(&address)
-            .expect("the reused address must stay reserved for the live node");
-        assert!(
-            mapped.strong_count() > 0,
-            "the reservation must point at the live node, not the dead root"
-        );
-
-        // Popping the stale dead entry must not erase the live node's reservation.
-        let (stale_address, stale) = buffer
-            .roots
-            .pop_front()
-            .expect("the dead root was buffered");
-        buffer.forget_address(stale_address, &stale);
-        assert!(
-            buffer.addresses.contains_key(&address),
-            "forgetting the stale root must leave the newer live reservation in place"
-        );
-
-        // Popping the live entry releases the reservation.
-        let (live_address, current) = buffer
-            .roots
-            .pop_front()
-            .expect("the live root was buffered");
-        buffer.forget_address(live_address, &current);
-        assert!(
-            !buffer.addresses.contains_key(&address),
-            "popping the live root must release its address reservation"
-        );
-===
-    fn edge_step_compacts_dead_roots_after_a_parked_sweep() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-        collect_cycles_locked();
-        assert_eq!(purple_roots_buffered(), 0);
-
-        let (cycle, watch) = raw_cycle_over_budget();
-        buffer_purple_root(&cycle.0);
-        drop(cycle);
-
-        let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
-        drop(dead);
-        assert_eq!(
-            purple_roots_buffered(),
-            2,
-            "the parked seed and the dead root must both be buffered"
-        );
-
-        let report = collect_cycles_step_locked();
-
-        assert!(
-            report.sweep_pending,
-            "the over-budget cycle must park in the continuation"
-        );
-        assert!(
-            report.skipped_dead >= 1,
-            "the dead root behind the parked seed must be compacted and counted"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "a dead root behind a parked sweep must not stay buffered"
-        );
-        assert!(
-            watch.upgrade().is_some(),
-            "the parked sweep still holds the large cycle until its continuation finishes"
-        );
-
-        collect_cycles_locked();
-        assert!(
-            watch.upgrade().is_none(),
-            "the continuation must reclaim the large cycle on the explicit drain"
-        );
-    }
-
-    #[test]
-    fn edge_step_compacts_dead_roots_but_keeps_live_buffered_roots() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-        collect_cycles_locked();
-
-        let (cycle, watch) = raw_cycle_over_budget();
-        buffer_purple_root(&cycle.0);
-        drop(cycle);
-
-        let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
-        drop(dead);
-
-        let live = Value::record(Fields::new());
-        let live_watch = Arc::downgrade(&live.0);
-        force_insert_record(&live, "self", live.clone());
-        live.register_cycle_candidate();
-        assert_eq!(purple_roots_buffered(), 3);
-
-        let report = collect_cycles_step_locked();
-
-        assert!(report.sweep_pending);
-        assert!(
-            report.skipped_dead >= 1,
-            "the dead buffered root must be compacted and counted"
-        );
-        assert_eq!(
-            report.deferred, 1,
-            "the live root must stay deferred behind the parked sweep"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
-            "compaction must keep the live root and remove only the dead one"
-        );
-        assert!(
-            live_watch.upgrade().is_some(),
-            "the live cycle reachable from a binding must never be freed"
-        );
-        assert!(watch.upgrade().is_some());
-
-        collect_cycles_locked();
-        assert!(watch.upgrade().is_none());
-        assert!(
-            live_watch.upgrade().is_some(),
-            "explicit collection must preserve the cycle still held by a binding"
-        );
-        drop(live);
-        collect_cycles_locked();
-        assert!(
-            live_watch.upgrade().is_none(),
-            "the cycle must be reclaimed once its binding is released"
-        );
-    }
-
-    #[test]
-    fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        collect_cycles();
-        assert_eq!(purple_roots_buffered(), 0);
-
-        let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
-        drop(dead);
-        assert_eq!(purple_roots_buffered(), 1);
-
-        let held = lock_cycle_collection();
-        let refused = try_collect_cycles_step();
-        assert!(
-            refused.is_err(),
-            "a busy collector must refuse the step instead of racing the buffer"
-        );
-        assert_eq!(
-            refused.unwrap_err(),
-            CycleSweepError::Busy,
-            "the refusal must name the busy collector"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            1,
-            "a refused step must not compact or consume buffered roots"
-        );
-        drop(held);
-
-        let report = try_collect_cycles_step().expect("the step must run once the lock is free");
-        assert!(
-            report.skipped_dead >= 1,
-            "the next step must compact and count the dead buffered root"
-        );
-        assert_eq!(purple_roots_buffered(), 0);
-    }
-
-    #[test]
-    fn edge_end_of_run_collect_terminates_with_mutations_between_steps() {
-        let _serial = test_lock();
-        let _ = take_cycle_candidates();
-        INTERLEAVED_MUTATIONS_BETWEEN_STEPS.with(|steps| steps.set(0));
-        collect_cycles();
-
-        let depth = PURPLE_SWEEP_NODE_BUDGET + 64;
-        let (top, watch) = bounded_overflow_cycle(depth);
-        drop(top);
-        assert!(
-            watch.upgrade().is_some(),
-            "the large cycle must need multiple bounded drain steps"
-        );
-
-        // Mutate unrelated records between every step of the end-of-run drain.
-        INTERLEAVED_MUTATIONS_BETWEEN_STEPS.with(|steps| steps.set(4));
-        collect_cycles();
-
-        assert_eq!(
-            INTERLEAVED_MUTATIONS_BETWEEN_STEPS.with(|steps| steps.get()),
-            0,
-            "the drain must have taken the armed steps and stopped"
-        );
-        assert!(
-            watch.upgrade().is_none(),
-            "end-of-run collection must terminate and reclaim the cycle while epochs bump between steps"
-        );
-        assert_eq!(
-            purple_roots_buffered(),
-            0,
-            "the end-of-run drain must empty the purple buffer"
-        );
-    }
-}
+[0m✱ [0mGrep "collection_passes\(\)|FULL_REGISTRY_SWEEPS|collect_then_step|purple_roots_buffered\(\)" [90min src · 52 matches[0m
 > build · deepseek-v4.1-flash-free
-Root cause found: `collect_then` now triggers on process-wide leftover purple state (`purple_roots_buffered()`, `sweep_pending()`, `cycle_backstop_pending()`). Any concurrent thread (other lib tests) can set those between `take_cycle_candidates()` and the measurement, so the pre-existing acyclic test flakes. I'll make the end-of-run leftover obligation per-thread, satisfied by any full drain.
-[0m$ [0msed -n 2728,2745p src/value.rs
-}
-    }
-}
-
-/// Whether the purple buffer discarded any candidate when it overflowed.
-static PURPLE_OVERFLOWED: AtomicBool = AtomicBool::new(false);
-
-/// Bumped by every graph mutation that can change a node's edge counts while a
-/// component sweep is parked between two bounded steps.
-///
-/// The generation is backed by a short bounded journal of the affected node
-/// addresses. A parked [`PendingSweep`] that sees a new generation reads the
-/// journal and conservatively re-seeds liveness only for nodes in its snapshot
-/// that the mutation actually touched; unrelated writes no longer discard the
-/// sweep's progress. A wildcard mutation (one whose node cannot be named) or a
-/// journal overflow marks the snapshot as possibly live so it is left intact
-/// rather than trusting stale counts.
-const MUTATION_LOG_CAPACITY: usize = 4_096;
+[0m→ [0mRead src/value.rs [90m[offset=4540, limit=130][0m
 > build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=2930, limit=120][0m
+[0m→ [0mRead src/value.rs [90m[offset=3350, limit=100][0m
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "note_released_value|note_released_optional" [90min src · 38 matches[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=1500, limit=120][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=2040, limit=80][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=1960, limit=60][0m
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "type CapturedScope|struct CapturedScope|pub type Captured|type Captured\b" [90min src · 2 matches[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=3280, limit=40][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=2270, limit=30][0m
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "note_dropped_node_edges|fn into_kind|into_inner" [90min src/value.rs · 25 matches[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=1340, limit=60][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=3780, limit=120][0m
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "^    fn |^    #\[test\]" [90min src/value.rs · 136 matches[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=5155, limit=90][0m
+[0m→ [0mRead src/value.rs [90m[offset=4021, limit=70][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=4260, limit=45][0m
+[0m→ [0mRead src/value.rs [90m[offset=4175, limit=40][0m
+> build · deepseek-v4.1-flash-free
+Next, I'll add a test hook around `note_released_optional` and a new regression test to reproduce the release-note race before changing any production logic.
 [0m← [0mEdit src/value.rs
 Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -2731,8 +2731,43 @@
+@@ -2190,11 +2190,29 @@
+ /// Notes an optional value being released from a binding.
+ pub(crate) fn note_released_optional(value: Option<Value>) {
+     if let Some(value) = value {
+         note_released_value(&value);
++        #[cfg(test)]
++        run_release_step_hook();
+     }
+ }
  
- /// Whether the purple buffer discarded any candidate when it overflowed.
- static PURPLE_OVERFLOWED: AtomicBool = AtomicBool::new(false);
- 
-+/// Incremented whenever a complete collection drains the purple buffer and runs
-+/// the registry sweep.
-+///
-+/// A bounded step that leaves work behind records this epoch on its own thread
-+/// as an obligation to finish the drain at end of run. Any thread's complete
-+/// collection advances the epoch, which discharges every earlier obligation:
-+/// the work those threads deferred has already been reclaimed.
-+static FULL_DRAIN_EPOCH: AtomicU64 = AtomicU64::new(0);
-+
++/// Test-only: arms one collection step to run inside [`note_released_optional`]
++/// right after the release note and before the releasing scope drops its copy.
++#[cfg(test)]
 +thread_local! {
-+    /// The [`FULL_DRAIN_EPOCH`] at which a bounded step on this thread left
-+    /// purple work behind, if any.
-+    ///
-+    /// The end-of-run drain consults only this thread's own obligation. Work
-+    /// another thread buffered or deferred is that thread's responsibility and
-+    /// must not make an unrelated acyclic run pay a collection it did not ask
-+    /// for.
-+    static DEFERRED_PURPLE_EPOCH: std::cell::Cell<Option<u64>> =
-+        const { std::cell::Cell::new(None) };
++    static RELEASE_STEP_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 +}
 +
-+/// Records that this thread's bounded step left purple work for the end-of-run
-+/// drain to finish.
-+fn note_deferred_purple_work() {
-+    let epoch = FULL_DRAIN_EPOCH.load(Ordering::SeqCst);
-+    DEFERRED_PURPLE_EPOCH.with(|deferred| deferred.set(Some(epoch)));
++/// Test-only: runs the armed collection step, modeling a collector thread that
++/// interleaved at the worst moment of a release.
++#[cfg(test)]
++fn run_release_step_hook() {
++    if RELEASE_STEP_HOOK.with(|armed| armed.replace(false)) {
++        let _ = collect_cycles_step();
++    }
 +}
 +
-+/// Whether this thread deferred purple work that no complete collection has
-+/// drained since.
-+fn has_deferred_purple_work() -> bool {
-+    let current = FULL_DRAIN_EPOCH.load(Ordering::SeqCst);
-+    DEFERRED_PURPLE_EPOCH.with(|deferred| deferred.get().is_some_and(|epoch| epoch >= current))
-+}
-+
- /// Bumped by every graph mutation that can change a node's edge counts while a
- /// component sweep is parked between two bounded steps.
- ///
- /// The generation is backed by a short bounded journal of the affected node
+ /// Stores an `lru_cache` answer and marks the cycle candidate that filling a
+ /// cache can create. Defined here, after the value model, so the helper does
+ /// not move the documented source lines.
+ fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) {
 
 [0m← [0mEdit src/value.rs
 Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -3499,8 +3499,11 @@
-     // loses nothing and leaves an overflow raised while the sweep runs set, so
-     // the next collection repeats the sweep instead of silently dropping it.
-     let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
-     full_registry_sweep_locked();
-+    // The buffer is drained and the registry swept, so any bounded step's
-+    // deferred work on any thread is finished.
-+    FULL_DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst);
- }
- 
- /// Takes one bounded step over the purple buffer.
- ///
-
-[0m← [0mEdit src/value.rs
-Index: src/value.rs
-===================================================================
---- src/value.rs
-+++ src/value.rs
-@@ -3570,8 +3570,9 @@
-     // still run. Without this a burst that deferred work would leave the flag
-     // clear, and both the next tick and the end-of-run pass would no-op.
-     if report.deferred > 0 || report.sweep_pending || cycle_backstop_pending() {
-         CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-+        note_deferred_purple_work();
-     }
-     report
- }
- 
-
-[0m← [0mEdit src/value.rs
-Index: src/value.rs
-===================================================================
---- src/value.rs
-+++ src/value.rs
-@@ -3654,13 +3654,15 @@
- /// outside reference and stays live.
- pub(crate) fn collect_then<T>(value: T) -> T {
-     // Always consume the flag, even when the buffer already holds work, so a
-     // later run is not handed a stale candidate. Deferred roots from a previous
--    // bounded step, a parked component sweep, and a pending backstop all mean
--    // that step could not finish, so the end-of-run drain must run even when no
--    // write armed the flag since.
-+    // bounded step on this thread, a parked component sweep, and a pending
-+    // backstop all mean that step could not finish, so the end-of-run drain
-+    // must run even when no write armed the flag since. Work left behind by
-+    // another thread is that thread's to finish; draining it here would make an
-+    // unrelated acyclic run pay a scan it did not cause.
-     let armed = take_cycle_candidates();
--    if armed || purple_roots_buffered() > 0 || sweep_pending() || cycle_backstop_pending() {
-+    if armed || has_deferred_purple_work() {
-         collect_cycles();
-     }
-     value
- }
-
-> build · deepseek-v4.1-flash-free
-I've made the deferred-work obligation per-thread; next I'll run the `cycle_registry_tests` lib tests to check it compiles and behaves correctly.
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -20
-test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
-test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
-test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
-test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
-test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
-test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
-test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
-test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
-test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
-test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
-test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
-test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
-test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
-test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
-
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.11s
-> build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "fn force_insert_record\|pub fn collect_cycles" src/value.rs; sed -n 4040,4085p src/value.rs
-3441:pub fn collect_cycles() {
-3516:pub fn collect_cycles_step() -> PurpleSweepReport {
-4181:    fn force_insert_record(value: &Value, name: &str, item: Value) {
-        assert!(
-            !has_cycle_candidates(),
-            "collection must clear the candidate flag"
-        );
-
-        drop(clone);
-        drop(record);
-    }
-
-    #[test]
-    fn edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass() {
-        let _serial = test_lock();
-        let _collection = lock_cycle_collection();
-        let _ = take_cycle_candidates();
-
-        // Close a self-cycle through a real field write (`kind_mut`) rather
-        // than the test-only raw-map escape hatch. The write installs a fresh
-        // node and stores a handle to that same node in its own field, so the
-        // cycle is closed on the node the write published.
-        let mut record = Value::record(Fields::new());
-        {
-            let mut write = record.kind_mut();
-            let node = Arc::clone(&write.value.0);
-            match &mut *write {
-                ValueKind::Record(fields) => {
-                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
-                }
-                other => panic!("expected a record, got {other:?}"),
-            }
-        }
-        let watch = Arc::downgrade(&record.0);
-
-        assert!(
-            has_cycle_candidates(),
-            "a cycle-capable field write must arm the end-of-run pass"
-        );
-
-        // Drop the only outside binding without `note_released_value`, as a
-        // wholesale scope or global map teardown would, then collect. The write
-        // above is the only thing that recorded the possible cycle, so this
-        // fails before the write path marks a candidate.
-        drop(record);
-        collect_cycles_locked();
-
-        assert!(
-            watch.upgrade().is_none(),
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 4175,4200p src/value.rs; echo ---; sed -n 3438,3460p src/value.rs
-/// Writes a field through the map a record already owns.
-    ///
-    /// The language surface copies before writing, so this is the test-only
-    /// escape hatch needed to form a cycle (or an incoming edge) on the node a
-    /// clone still points at. Single-threaded, and the map is not borrowed
-    /// across the call.
-    fn force_insert_record(value: &Value, name: &str, item: Value) {
-        let fields = match value.kind() {
-            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
-            other => panic!("expected a record, got {other:?}"),
-        };
-        // SAFETY: the test is the only thread touching the record and the map is
-        // not borrowed across the call.
-        unsafe {
-            (*fields).insert(name.to_string(), item);
-        }
-    }
-
-    /// Removes a field through the map a record already owns, returning the
-    /// removed value so a test can note its release the way a real write does.
-    ///
-    /// Single-threaded, and the map is not borrowed across the call.
-    fn force_remove_record(value: &Value, name: &str) -> Option<Value> {
-        let fields = match value.kind() {
-            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
-            other => panic!("expected a record, got {other:?}"),
----
-/// any carried sweep through those same bounded steps, then always run the
-/// registry sweep as a backstop, so they still pay O(live) once and are
-/// guaranteed to reclaim every registered cycle.
-pub fn collect_cycles() {
-    let _collection = lock_cycle_collection();
-    collect_cycles_locked();
-}
-
-/// Runs the buffer to empty, finishes any carried component sweep, and then
-/// runs the registry sweep while the caller holds the collection lock.
-///
-/// The public entry point takes the lock; this split lets a test hold it across
-/// a build-and-collect sequence so no other collector can observe a half-built
-/// graph. The registry sweep is unconditional: explicit and end-of-run
-/// collection must reclaim a cycle even when a release path never noted the
-/// handle it dropped, and even when live candidates kept the buffer non-empty.
-///
-/// The drain still runs through the same bounded steps as the mid-run cadence,
-/// so a large component takes as many steps as its node count needs rather than
-/// walking the whole heap in one call. Only the closing registry sweep is
-/// O(live).
-const MAX_STALLED_DRAIN_STEPS: usize = 8;
-> build · deepseek-v4.1-flash-free
-Now I'll add regression tests pinning the per-thread ownership fix.
-[0m✗ [0mEdit src/value.rs failed
-[91m[1mError: [0mFound 2 matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.
-> build · deepseek-v4.1-flash-free
-[0m← [0mEdit src/value.rs
-Index: src/value.rs
-===================================================================
---- src/value.rs
-+++ src/value.rs
-@@ -4365,8 +4365,107 @@
+@@ -4286,8 +4286,35 @@
          );
      }
  
      #[test]
-+    fn edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect() {
++    fn edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle() {
 +        let _serial = test_lock();
 +        let _ = take_cycle_candidates();
-+        collect_cycles_locked();
-+        assert_eq!(purple_roots_buffered(), 0);
++        collect_cycles();
 +
-+        // Another thread buffers a live purple root and leaves it behind with
-+        // no candidate flag armed for this thread.
-+        let keep_alive = Value::record(Fields::new());
-+        let clone = keep_alive.clone();
-+        let kept = std::thread::spawn(move || {
-+            buffer_purple_root(&clone.0);
-+            let _ = take_cycle_candidates();
-+            clone
-+        })
-+        .join()
-+        .expect("the buffering thread should finish");
++        // A self-referencing record whose only outside handle is the one the
++        // release note consumes. The armed hook runs a bounded step after the
++        // release was noted but before the releasing scope drops its copy,
++        // modeling a collector thread that interleaves at the worst moment.
++        let record = Value::record(Fields::new());
++        let watch = Arc::downgrade(&record.0);
++        force_insert_record(&record, "self", record.clone());
++
++        RELEASE_STEP_HOOK.with(|armed| armed.set(true));
++        note_released_optional(Some(record));
 +        assert!(
-+            purple_roots_buffered() > 0,
-+            "the other thread must leave a buffered root behind"
-+        );
-+        assert!(
-+            !has_deferred_purple_work(),
-+            "this thread deferred nothing, so it owes no end-of-run drain"
++            !RELEASE_STEP_HOOK.with(|armed| armed.get()),
++            "the armed release step must have run"
 +        );
 +
-+        let graph = Value::list((0..100).map(|n| Value::Number(n as f64)).collect());
-+        let before = collection_passes();
-+        let kept_graph = collect_then(graph.clone());
-+        assert_eq!(
-+            collection_passes(),
-+            before,
-+            "another thread's leftover purple root must not force this thread's acyclic run to collect"
-+        );
 +        assert!(
-+            matches!(kept_graph.kind(), ValueKind::List(items) if items.len() == 100),
-+            "the acyclic graph must survive unchanged"
-+        );
-+
-+        drop(kept_graph);
-+        drop(graph);
-+        drop(kept);
-+        drop(keep_alive);
-+        collect_cycles_locked();
-+        assert_eq!(purple_roots_buffered(), 0);
-+    }
-+
-+    #[test]
-+    fn edge_other_threads_complete_collection_discharges_deferred_purple_work() {
-+        let _serial = test_lock();
-+        let _ = take_cycle_candidates();
-+        collect_cycles_locked();
-+
-+        // This thread runs a bounded step that leaves roots deferred, so it
-+        // owes an end-of-run drain.
-+        let cycles = PURPLE_SWEEP_BUDGET + 4;
-+        let mut watches = Vec::with_capacity(cycles);
-+        for _ in 0..cycles {
-+            let mut record = Value::record(Fields::new());
-+            force_insert_record(&record, "self", record.clone());
-+            watches.push(Arc::downgrade(&record.0));
-+            drop(record);
-+        }
-+        let _ = take_cycle_candidates();
-+        let report = collect_cycles_step_locked();
-+        assert!(
-+            report.deferred > 0,
-+            "the bounded step must leave roots deferred"
-+        );
-+        assert!(
-+            has_deferred_purple_work(),
-+            "a step that left work behind must record this thread's drain obligation"
-+        );
-+
-+        // Another thread completes a full collection, reclaiming the deferred
-+        // roots and discharging this thread's obligation.
-+        std::thread::spawn(collect_cycles)
-+            .join()
-+            .expect("the draining thread should finish");
-+        assert!(
-+            !has_deferred_purple_work(),
-+            "a complete collection on another thread must discharge this thread's obligation"
-+        );
-+        assert!(
-+            watches.iter().all(|watch| watch.upgrade().is_none()),
-+            "the other thread's full collection must reclaim every deferred cycle"
-+        );
-+        assert_eq!(purple_roots_buffered(), 0);
-+
-+        let before = collection_passes();
-+        collect_then(());
-+        assert_eq!(
-+            collection_passes(),
-+            before,
-+            "a discharged obligation must not force a second collection at end of run"
++            watch.upgrade().is_none(),
++            "a bounded step interleaved with a release must not see the releasing handle as an outside root and strand the cycle"
 +        );
 +    }
 +
 +    #[test]
-     fn edge_unshared_container_release_buffers_its_shared_cycle_child() {
+     fn edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end() {
          let _serial = test_lock();
-         let _ = take_cycle_candidates();
- 
+         let (function, watch) = cache_answer_cycle();
+         // `remember` marked the build as a candidate; clear it so the only mark
 
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -25
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 600 cargo test --lib edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle 2>&1 | tail -30
 [1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
-[1m[91merror[0m[1m: variable does not need to be mutable[0m
-    [1m[94m--> [0msrc/value.rs:4427:17
+[1m[91merror[0m[1m: unused doc comment[0m
+    [1m[94m--> [0msrc/value.rs:2199:1
      [1m[94m|[0m
-[1m[94m4427[0m [1m[94m|[0m             let mut record = Value::record(Fields::new());
-     [1m[94m|[0m                 [1m[94m----[0m[1m[91m^^^^^^[0m
-     [1m[94m|[0m                 [1m[94m|[0m
-     [1m[94m|[0m                 [1m[94mhelp: remove this `mut`[0m
+[1m[94m2199[0m [1m[94m|[0m [1m[91m/[0m /// Test-only: arms one collection step to run inside [`note_released_optional`]
+[1m[94m2200[0m [1m[94m|[0m [1m[91m|[0m /// right after the release note and before the releasing scope drops its copy.
+     [1m[94m|[0m [1m[91m|_[0m[1m[94m------------------------------------------------------------------------------[0m[1m[91m^[0m
+     [1m[94m|[0m   [1m[94m|[0m
+     [1m[94m|[0m   [1m[94mrustdoc does not generate documentation for macro invocations[0m
      [1m[94m|[0m
-     [1m[94m= [0m[1mnote[0m: `-D unused-mut` implied by `-D warnings`
-     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[allow(unused_mut)]`
+     [1m[94m= [0m[1mhelp[0m: to document an item produced by a macro, the macro must produce the documentation as part of its expansion
+     [1m[94m= [0m[1mnote[0m: `-D unused-doc-comments` implied by `-D warnings`
+     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[allow(unused_doc_comments)]`
 
 [1m[91merror[0m: could not compile `redblue` (lib test) due to 1 previous error
 > build · deepseek-v4.1-flash-free
@@ -2177,231 +257,577 @@ Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -4423,9 +4423,9 @@
-         // owes an end-of-run drain.
-         let cycles = PURPLE_SWEEP_BUDGET + 4;
-         let mut watches = Vec::with_capacity(cycles);
-         for _ in 0..cycles {
--            let mut record = Value::record(Fields::new());
-+            let record = Value::record(Fields::new());
-             force_insert_record(&record, "self", record.clone());
-             watches.push(Arc::downgrade(&record.0));
-             drop(record);
-         }
+@@ -2195,10 +2195,10 @@
+         run_release_step_hook();
+     }
+ }
+ 
+-/// Test-only: arms one collection step to run inside [`note_released_optional`]
+-/// right after the release note and before the releasing scope drops its copy.
++// Test-only: arms one collection step to run inside [`note_released_optional`]
++// right after the release note and before the releasing scope drops its copy.
+ #[cfg(test)]
+ thread_local! {
+     static RELEASE_STEP_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
 
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -25
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 600 cargo test --lib edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 8.12s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
+
+running 1 test
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... FAILED
 
 failures:
 
----- value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work stdout ----
+---- value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle stdout ----
 
-thread 'value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work' (15610) panicked at src/value.rs:4434:9:
-the bounded step must leave roots deferred
+thread 'value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle' (27561) panicked at src/value.rs:4310:9:
+a bounded step interleaved with a release must not see the releasing handle as an outside root and strand the cycle
 stack backtrace:
    0: __rustc::rust_begin_unwind
    1: core::panicking::panic_fmt
-   2: redblue::value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work
-   3: redblue::value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work::{closure#0}
-   4: <redblue::value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+   2: redblue::value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle
+   3: redblue::value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle::{closure#0}
+   4: <redblue::value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle::{closure#0} as core::ops::function::FnOnce<()>>::call_once
 note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
 
 
 failures:
-    value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work
+    value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle
 
-test result: FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.11s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 894 filtered out; finished in 0.00s
 
 [1m[91merror[0m: test failed, to rerun pass `--lib`
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "fn register_cycle_candidate" src/value.rs; sed -n 2210,2232p src/value.rs
-1389:    pub fn register_cycle_candidate(&self) {
-        for (remembered, answer) in cache.entries() {
-            for arg in remembered {
-                if is_cycle_node(arg.kind()) {
-                    affected.push(cycle_node_address(arg));
-                }
-            }
-            if is_cycle_node(answer.kind()) {
-                affected.push(cycle_node_address(answer));
-            }
-        }
-    }
-    for arg in args {
-        if is_cycle_node(arg.kind()) {
-            affected.push(cycle_node_address(arg));
-        }
-    }
-    if is_cycle_node(value.kind()) {
-        affected.push(cycle_node_address(&value));
-    }
-    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
-    for address in affected {
-        note_graph_mutation_at(Some(address));
-    }
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 1380,1400p src/value.rs
-/// Registers this value as a cycle node.
-    ///
-    /// Runtime writes register automatically when the `KindMut` guard is
-    /// dropped. This hook is for a host that reaches a container's storage
-    /// without [`Value::kind_mut`], such as an embedding that must close a
-    /// cycle on a node other bindings already share. The host must call it
-    /// after the write; otherwise the collector cannot see that node.
-    #[doc(hidden)]
-    pub fn register_cycle_candidate(&self) {
-        register_cycle_node(&self.0);
-    }
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -2058,9 +2058,9 @@
+     /// they are dropped; otherwise the end-of-run pass would see no candidate
+     /// and skip exactly the graph this scope just made unreachable.
+     fn pop_scope(&mut self) {
+         if let Some(scope) = self.locals.pop() {
+-            for value in scope.values() {
++            for (_, value) in scope {
+                 crate::value::note_released_value(value);
+             }
+         }
+     }
 
-    /// The `nothing` value.
-    pub fn Nothing() -> Value {
-        Value::from_kind(ValueKind::Nothing)
-    }
-
-    /// A number, as a `f64`.
-    pub fn Number(number: f64) -> Value {
-        Value::from_kind(ValueKind::Number(number))
-> build · deepseek-v4.1-flash-free
 [0m← [0mEdit src/value.rs
 Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -4425,8 +4425,9 @@
-         let mut watches = Vec::with_capacity(cycles);
-         for _ in 0..cycles {
-             let record = Value::record(Fields::new());
-             force_insert_record(&record, "self", record.clone());
-+            record.register_cycle_candidate();
-             watches.push(Arc::downgrade(&record.0));
-             drop(record);
+@@ -2176,22 +2176,32 @@
+ /// before the step; instead [`CycleCell`]'s drop hook buffers any
+ /// shared child edge that outlives it. That keeps the hot release path O(1) and
+ /// avoids the old subtree walk that turned a loop rebuilding a large list into
+ /// extra O(n) work per release.
+-pub(crate) fn note_released_value(value: &Value) {
++pub(crate) fn note_released_value(value: Value) {
+     if !is_cycle_node(value.kind()) {
+         return;
+     }
+-    mark_cycle_candidate_at(Some(cycle_node_address(value)));
+-    if Arc::strong_count(&value.0) > 1 {
+-        buffer_purple_root(&value.0);
++    // Capture a weak handle and the address, then release this binding's own
++    // strong handle *before* noting the mutation or buffering the root. A
++    // step that interleaves while the releasing handle still exists sees the
++    // node as externally reachable, clears nothing, and consumes the only
++    // buffered root; the subsequent drop would then leave the component
++    // garbage with no candidate left for a bounded step. Dropping first makes
++    // the buffered root describe the graph as it is after the release.
++    let weak = Arc::downgrade(&value.0);
++    let address = cycle_node_address(&value);
++    drop(value);
++    mark_cycle_candidate_at(Some(address));
++    if let Some(node) = weak.upgrade() {
++        buffer_purple_root(&node);
+     }
+ }
+ 
+ /// Notes an optional value being released from a binding.
+ pub(crate) fn note_released_optional(value: Option<Value>) {
+     if let Some(value) = value {
+-        note_released_value(&value);
++        note_released_value(value);
+         #[cfg(test)]
+         run_release_step_hook();
+     }
+ }
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -1972,9 +1972,9 @@
+     /// so dropping them is where a cycle can become garbage. Without the note
+     /// the end-of-run pass sees no candidate and skips that graph.
+     fn pop_local_scope(&mut self) {
+         if let Some(scope) = self.locals.pop() {
+-            for value in scope.values() {
++            for (_, value) in scope {
+                 crate::value::note_released_value(value);
+             }
          }
-         let _ = take_cycle_candidates();
+     }
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -1992,12 +1992,11 @@
+     /// that just ended no longer has those bindings, so a cycle reachable only
+     /// through them must mark a candidate before the map is emptied.
+     fn clear_local_scope(&mut self, index: usize) {
+         if let Some(scope) = self.locals.get_mut(index) {
+-            for value in scope.values() {
++            for (_, value) in scope.drain(..) {
+                 crate::value::note_released_value(value);
+             }
+-            scope.clear();
+         }
+     }
+ 
+     fn set_var(&mut self, name: &str, value: Value) {
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -3293,9 +3293,9 @@
+         match shadowed {
+             Shadowed::Unbound => {
+                 for scope in self.locals.iter_mut().rev() {
+                     if let Some(value) = scope.shift_remove(&name) {
+-                        crate::value::note_released_value(&value);
++                        crate::value::note_released_value(value);
+                         return;
+                     }
+                 }
+                 crate::value::note_released_optional(self.globals.remove(&name));
 
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -12
-test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
-test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
-test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
-test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
-test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
-test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
-
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.11s
-> build · deepseek-v4.1-flash-free
-Now the fast local checks.
-[0m$ [0mcargo fmt --all -- --check 2>&1 | tail -20
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo check --lib --tests 2>&1 | grep -E "^(error|  -->)" | head -40
 (no output, exit code 0)
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib 2>&1 | tail -8
-failures:
-    doc_link_tests::doc_links_resolve_to_public_items
-
-test result: FAILED. 892 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.74s
-
-[1m[91merror[0m: test failed, to rerun pass `--lib`
-[0m$ [0mcargo clippy --all-targets -- -D warnings 2>&1 | tail -15
-[1m[92m    Blocking[0m waiting for file lock on package cache
-[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
-[1m[91merror[0m[1m: function `sweep_pending` is never used[0m
-    [1m[94m--> [0msrc/value.rs:3350:4
-     [1m[94m|[0m
-[1m[94m3350[0m [1m[94m|[0m fn sweep_pending() -> bool {
-     [1m[94m|[0m    [1m[91m^^^^^^^^^^^^^[0m
-     [1m[94m|[0m
-     [1m[94m= [0m[1mnote[0m: `-D dead-code` implied by `-D warnings`
-     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[expect(dead_code)]` or `#[allow(dead_code)]`
-
-[1m[91merror[0m: could not compile `redblue` (lib) due to 1 previous error
-[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "note_released_value(" src/ | head -20
+src/value.rs:2180:pub(crate) fn note_released_value(value: Value) {
+src/value.rs:2203:        note_released_value(value);
+src/value.rs:4056:        note_released_value(&clone);
+src/value.rs:4335:            note_released_value(&function);
+src/value.rs:4617:        note_released_value(&outer);
+src/value.rs:4694:            note_released_value(&released);
+src/interpreter.rs:2063:                crate::value::note_released_value(value);
+src/bytecode/vm.rs:1977:                crate::value::note_released_value(value);
+src/bytecode/vm.rs:1997:                crate::value::note_released_value(value);
+src/bytecode/vm.rs:3297:                        crate::value::note_released_value(value);
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "sweep_pending()" src/value.rs; echo ---; cargo test --lib doc_link_tests::doc_links_resolve_to_public_items 2>&1 | tail -30
-3350:fn sweep_pending() -> bool {
-5067:            first.sweep_pending && sweep_pending(),
-5080:            sweep_pending(),
-5090:            !backstop.sweep_pending && !sweep_pending(),
----
-
-thread 'doc_link_tests::doc_links_resolve_to_public_items' (16984) panicked at src/lib.rs:1351:28:
-cargo doc without --document-private-items must produce no warnings:
-[1m[91merror[0m[1m: function `sweep_pending` is never used[0m
-    [1m[94m--> [0msrc/value.rs:3350:4
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo check --lib --tests 2>&1 | tail -20
+[1m[94m--> [0msrc/value.rs:4694:33
      [1m[94m|[0m
-[1m[94m3350[0m [1m[94m|[0m fn sweep_pending() -> bool {
-     [1m[94m|[0m    [1m[91m^^^^^^^^^^^^^[0m
+[1m[94m4694[0m [1m[94m|[0m             note_released_value(&released);
+     [1m[94m|[0m             [1m[94m-------------------[0m [1m[91m^^^^^^^^^[0m [1m[91mexpected `Value`, found `&Value`[0m
+     [1m[94m|[0m             [1m[94m|[0m
+     [1m[94m|[0m             [1m[94marguments to this function are incorrect[0m
      [1m[94m|[0m
-     [1m[94m= [0m[1mnote[0m: `-D dead-code` implied by `-D warnings`
-     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[expect(dead_code)]` or `#[allow(dead_code)]`
+[1m[92mnote[0m: function defined here
+    [1m[94m--> [0msrc/value.rs:2180:15
+     [1m[94m|[0m
+[1m[94m2180[0m [1m[94m|[0m pub(crate) fn note_released_value(value: Value) {
+     [1m[94m|[0m               [1m[92m^^^^^^^^^^^^^^^^^^^[0m [1m[94m------------[0m
+[1m[96mhelp[0m: consider removing the borrow
+     [1m[94m|[0m
+[1m[94m4694[0m [91m- [0m            note_released_value([91m&[0mreleased);
+[1m[94m4694[0m [92m+ [0m            note_released_value(released);
+     [1m[94m|[0m
 
-[1m[91merror[0m: could not compile `redblue` (lib) due to 1 previous error
-
-stack backtrace:
-   0: __rustc::rust_begin_unwind
-   1: core::panicking::panic_fmt
-   2: redblue::doc_link_tests::assert_crate_docs_clean
-   3: redblue::doc_link_tests::doc_links_resolve_to_public_items
-   4: redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0}
-   5: <redblue::doc_link_tests::doc_links_resolve_to_public_items::{closure#0} as core::ops::function::FnOnce<()>>::call_once
-note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
-
-
-failures:
-    doc_link_tests::doc_links_resolve_to_public_items
-
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 892 filtered out; finished in 2.82s
-
-[1m[91merror[0m: test failed, to rerun pass `--lib`
-> build · deepseek-v4.1-flash-free
-[0m$ [0msed -n 3340,3360p src/value.rs
-/// Locks the carried component sweep, recovering from a poisoned mutex.
-fn lock_pending_sweep() -> MutexGuard<'static, Option<PendingSweep>> {
-    PENDING_SWEEP
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Whether a previous bounded step left a component sweep unfinished.
-fn sweep_pending() -> bool {
-    lock_pending_sweep().is_some()
-}
-
-/// Runs one bounded purple sweep step while the caller already holds the
-/// collection lock.
-///
-/// The step budget covers both what it pulls out of the purple buffer (at most
-/// [`PURPLE_SWEEP_BUDGET`] roots) and the node visits every component sweep it
-/// runs (at most [`PURPLE_SWEEP_NODE_BUDGET`] nodes). A component that does not
-/// fit in what is left of the node budget is parked in [`PENDING_SWEEP`] and
+[1mFor more information about this error, try `rustc --explain E0308`.[0m
+[1m[91merror[0m: could not compile `redblue` (lib test) due to 4 previous errors
 > build · deepseek-v4.1-flash-free
 [0m← [0mEdit src/value.rs
 Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -3346,8 +3346,9 @@
-         .unwrap_or_else(|poisoned| poisoned.into_inner())
+@@ -4052,9 +4052,9 @@
+         let _ = take_cycle_candidates();
+         let record = Value::record(Fields::new());
+         let clone = record.clone();
+ 
+-        note_released_value(&clone);
++        note_released_value(clone);
+         assert!(
+             has_cycle_candidates(),
+             "releasing a still-shared cycle-capable value must enable the end-of-run pass"
+         );
+
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -4070,9 +4070,8 @@
+             !has_cycle_candidates(),
+             "collection must clear the candidate flag"
+         );
+ 
+-        drop(clone);
+         drop(record);
+     }
+ 
+     #[test]
+
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -4330,10 +4330,9 @@
+         // this test relies on is the one the releasing thread makes.
+         let _ = take_cycle_candidates();
+ 
+         let releasing = std::thread::spawn(move || {
+-            note_released_value(&function);
+-            drop(function);
++            note_released_value(function);
+         });
+         releasing
+             .join()
+             .expect("the releasing thread should finish");
+
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -4611,18 +4611,17 @@
+             1,
+             "the outer container must be unshared"
+         );
+         let before = full_registry_sweeps();
+-        note_released_value(&outer);
++        note_released_value(outer);
+         assert!(
+             has_cycle_candidates(),
+             "releasing the unshared container must arm the candidate flag"
+         );
+         assert!(
+             !cycle_backstop_pending(),
+             "an ordinary unshared release must not arm the full-registry backstop"
+         );
+-        drop(outer);
+         assert!(
+             watch.upgrade().is_some(),
+             "plain drop leaves the cycle alive because it owns its own last handles"
+         );
+
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -4687,10 +4687,9 @@
+         // Releasing a plain unshared record from a binding is equally ordinary:
+         // the cadence tick may consume the candidate, but it must stay bounded.
+         for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+             let released = Value::record(Fields::new());
+-            note_released_value(&released);
+-            drop(released);
++            note_released_value(released);
+             collect_then_step(());
+             assert!(
+                 !cycle_backstop_pending(),
+                 "an unshared acyclic release must not arm the backstop"
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 600 cargo test --lib edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle 2>&1 | tail -20
+[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 8.16s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
+
+running 1 test
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 894 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in $(seq 1 12); do cargo test --lib 2>&1 | grep -E "test result|FAILED" | tr '\n' ' '; echo " <-- $i"; done
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.23s  <-- 1
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s  <-- 2
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 3
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s  <-- 4
+test bytecode::vm::cycle_collector_tests::a_run_reclaims_a_cycle_after_its_binding_is_reassigned ... FAILED test result: FAILED. 894 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s  <-- 5
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s  <-- 6
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 7
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 8
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s  <-- 9
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- 10
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s  <-- 11
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 12
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned" [90min src/bytecode/vm.rs · 1 match[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=5780, limit=120][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -2190,12 +2190,12 @@
+     // the buffered root describe the graph as it is after the release.
+     let weak = Arc::downgrade(&value.0);
+     let address = cycle_node_address(&value);
+     drop(value);
+-    mark_cycle_candidate_at(Some(address));
+     if let Some(node) = weak.upgrade() {
+         buffer_purple_root(&node);
+     }
++    mark_cycle_candidate_at(Some(address));
  }
  
- /// Whether a previous bounded step left a component sweep unfinished.
-+#[cfg(test)]
- fn sweep_pending() -> bool {
-     lock_pending_sweep().is_some()
+ /// Notes an optional value being released from a binding.
+ pub(crate) fn note_released_optional(value: Option<Value>) {
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -2186,9 +2186,12 @@
+     // step that interleaves while the releasing handle still exists sees the
+     // node as externally reachable, clears nothing, and consumes the only
+     // buffered root; the subsequent drop would then leave the component
+     // garbage with no candidate left for a bounded step. Dropping first makes
+-    // the buffered root describe the graph as it is after the release.
++    // the buffered root describe the graph as it is after the release. The
++    // candidate flag is armed after the root is buffered, so a complete
++    // collection that slipped in between the drop and the buffer still has a
++    // pending candidate to notice instead of finishing with the root stranded.
+     let weak = Arc::downgrade(&value.0);
+     let address = cycle_node_address(&value);
+     drop(value);
+     if let Some(node) = weak.upgrade() {
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in $(seq 1 15); do cargo test --lib 2>&1 | grep -E "test result|FAILED" | tr '\n' ' '; echo " <-- $i"; done
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.24s  <-- 1
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- 2
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s  <-- 3
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 4
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 5
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s  <-- 6
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s  <-- 7
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.33s  <-- 8
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.38s  <-- 9
+test interpreter::tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence ... FAILED test result: FAILED. 894 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 10
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 11
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 12
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 13
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 14
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 15
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=3034, limit=190][0m
+> build · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "note_graph_mutation_at\(None\)|mark_cycle_candidate_at\(None\)" [90min src · 0 matches[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn .*cycle\|fn .*collect\|fn .*reclaim\|fn .*purple" src/interpreter.rs src/bytecode/vm.rs | grep -v "^.*://"
+src/interpreter.rs:2010:    fn run_statements_uncollected(&mut self, program: &Program) -> Result<Value> {
+src/interpreter.rs:4211:    fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
+src/interpreter.rs:4240:    fn edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end() {
+src/interpreter.rs:4261:    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
+src/interpreter.rs:4296:    fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
+src/bytecode/vm.rs:5781:    fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
+src/bytecode/vm.rs:5813:    fn edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end() {
+src/bytecode/vm.rs:5837:    fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned() {
+src/bytecode/vm.rs:5855:    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -2902,8 +2902,23 @@
+ fn cycle_backstop_pending() -> bool {
+     PURPLE_OVERFLOWED.load(Ordering::SeqCst)
  }
+ 
++/// Serialises every test that touches the process-wide cycle collector.
++///
++/// The purple buffer, candidate flag, carried component sweep and mutation
++/// journal are process-wide, so a test running on another thread can consume a
++/// cadence tick, starve a bounded step with a parked large sweep, or observe a
++/// half-built graph. Every cycle-collector test in every module holds this lock
++/// for its whole body.
++#[cfg(test)]
++pub(crate) fn lock_cycle_tests() -> MutexGuard<'static, ()> {
++    static CYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
++    CYCLE_TEST_LOCK
++        .lock()
++        .unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
+ /// Locks the purple buffer, recovering from a poisoned mutex.
+ fn lock_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
+     static BUFFER: std::sync::OnceLock<Mutex<PurpleBuffer>> = std::sync::OnceLock::new();
+     BUFFER
+
+[0m← [0mEdit src/value.rs
+Index: src/value.rs
+===================================================================
+--- src/value.rs
++++ src/value.rs
+@@ -3930,14 +3930,10 @@
+     /// flag between a test's `take_cycle_candidates` and its measurement, so an
+     /// "a pass did not run" assertion could see a pass (or the reverse). Every
+     /// test that can touch the flag or run a collection holds this lock, and
+     /// clears the flag while holding it.
+-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+-
+     fn test_lock() -> MutexGuard<'static, ()> {
+-        TEST_LOCK
+-            .lock()
+-            .unwrap_or_else(|poisoned| poisoned.into_inner())
++        super::lock_cycle_tests()
+     }
+ 
+     #[test]
+     fn edge_many_dead_candidates_do_not_grow_the_registry_without_bound() {
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -4237,8 +4237,9 @@
+     }
+ 
+     #[test]
+     fn edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = Vm::new();
+ 
+         // The loop turn binds the only outside handle in its own scope and ends
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -5810,8 +5810,9 @@
+     }
+ 
+     #[test]
+     fn edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = BytecodeVm::new();
+ 
+         // A frame slot above the base is the only outside handle. `run` drops
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -4259,8 +4259,9 @@
+     }
+ 
+     #[test]
+     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = Vm::new();
+         vm.set_global_binding("box", Some(record));
+ 
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -5835,8 +5835,9 @@
+     }
+ 
+     #[test]
+     fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = BytecodeVm::new();
+         vm.seed_binding("leaked", record);
+ 
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -4295,8 +4295,9 @@
+ 
+     #[test]
+     #[should_panic(expected = "cycle storage is gone")]
+     fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = Vm::new();
+         vm.set_global_binding("box", Some(record));
+ 
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -5854,8 +5854,9 @@
+     }
+ 
+     #[test]
+     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
++        let _serial = crate::value::lock_cycle_tests();
+         let (record, watch) = self_cycle_record();
+         let mut vm = BytecodeVm::new();
+         vm.seed_binding("box", record);
  
 
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo clippy --all-targets -- -D warnings 2>&1 | tail -10
-[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
-[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.48s
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in $(seq 1 15); do cargo test --lib 2>&1 | grep -E "test result|FAILED" | tr '\n' ' '; echo " <-- $i"; done
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.36s  <-- 1
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.42s  <-- 2
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s  <-- 3
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 4
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s  <-- 5
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 6
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- 7
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 8
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- 9
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.30s  <-- 10
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 11
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.28s  <-- 12
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.32s  <-- 13
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s  <-- 14
+test result: ok. 895 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s  <-- 15
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --test phase_158_purple_roots_test 2>&1 | tail -10
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && fails=0; for i in $(seq 1 30); do out=$(cargo test --lib 2>&1); if ! echo "$out" | grep -q "test result: ok. 895 passed"; then fails=$((fails+1)); echo "$out" | grep -E "FAILED|panicked" | head -5; fi; done; echo "fails=$fails"
+fails=0
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && echo FMT_OK && timeout 600 cargo test --test phase_158_purple_roots_test 2>&1 | tail -12
+FMT_OK
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.03s
+[1m[92m     Running[0m tests/phase_158_purple_roots_test.rs (target/debug/build/redblue/8d25d641ad80d6c4/out/phase_158_purple_roots_test-8d25d641ad80d6c4)
+
 running 5 tests
 test edge_an_empty_purple_buffer_makes_a_step_a_noop ... ok
 test edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps ... ok
@@ -2409,89 +835,24 @@ test edge_purple_sweep_is_bounded_per_step ... ok
 test edge_sweep_recovers_from_a_dead_purple_root ... ok
 test edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
-[0m$ [0mcargo test --lib 2>&1 | tail -6
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
-test doc_link_tests::doc_links_resolve_to_public_items ... ok
-
-test result: ok. 893 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.23s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 > build · deepseek-v4.1-flash-free
-[0m$ [0mgrep -n "src/value.rs\|edge_busy_bounded_step_preserves_dead_buffer\|cargo test --lib\|RBOPS_PREFLIGHT\|Known gaps" phases/phase-158/REPORT.md | head -20
-8:$ grep -n "live_cycle_registries\|for registry in registries" src/value.rs
-33:| src/value.rs | +1035 −299 | New `PurpleBuffer` (deduplicated FIFO of `Weak` roots, cap `PURPLE_BUFFER_CAPACITY = 4096`), `buffer_purple_root`, `take_purple_roots`, `purple_sweep_step_locked`, `collect_cycles_step_locked`; `collect_cycles_locked` drains the buffer in bounded steps and then **unconditionally** runs `full_registry_sweep_locked` so explicit/end-of-run collection always reclaims every registered cycle. The trial deletion is a resumable `PendingSweep` state machine (`SweepPhase::Expand → CountInternal → CountContainers → SeedLiveness → ExternalEdges → ReachLiveness → Clear`) carried in `PENDING_SWEEP` between steps: each step visits at most `PURPLE_SWEEP_NODE_BUDGET = 1024` cycle nodes across those phases, so neither the candidate walk nor the component walk depends on component size, and a component sweep that spends its node budget resumes on the next tick. `sweep_cycle_roots` is now a driver over that same machine for the one-shot registry backstop. `collect_cycles_step_locked` consumes `PURPLE_OVERFLOWED` exactly once right before deciding to run the registry backstop; an overflow raised while the backstop itself runs is left set (a dropped candidate is still in its registry, so the backstop snapshot covers anything raised before it, and anything raised during it is re-armed for the next tick). `PurpleBuffer::push` drops dead roots from the front for other addresses, compacts dead entries before the cap overflows, and keeps a stale dead entry at a reused address until it is popped so forgetting it cannot erase the newer live reservation. `try_collect_cycles_step` reports `Busy` on `WouldBlock` and recovers poisoned locks. New exports: `collect_cycles_step`, `try_collect_cycles_step`, `purple_roots_buffered`, `PurpleSweepReport` (now reporting `examined`, `skipped_dead`, `deferred`, `nodes_visited`, `sweep_pending`, `registry_sweep`), `CycleSweepError`, `PURPLE_SWEEP_BUDGET = 256`, `PURPLE_SWEEP_NODE_BUDGET = 1024`. Unit tests for deferred-root drain, unshared-release child buffering, plain-write/overflow behavior, explicit unconditional sweep, busy refusal, overflow backstop in a cadence step, overflow raised during the backstop, and address reuse. Review round 3 fixes: `PendingSweep` now records a `GRAPH_MUTATION_EPOCH` generation (bumped by `mark_cycle_candidate` and `buffer_purple_root` on every write, release and registration, while excluding the collector's own clear pass via a thread-local `InCollectorSweep` guard) and keeps weak handles to its seeds; `advance` compares the generation on every node visit and re-expands from the seeds when the graph changed while the sweep was parked, so stale `internal`/`remaining` counts can never clear a node that became externally reachable. `collect_cycles_step_locked` discards any parked `PendingSweep` (and clears `report.sweep_pending`) before running the overflow backstop, so the parked snapshot handles are released instead of being counted as outside roots by the backstop's liveness test. Each bounded step compacts dead buffered roots once at the end and accounts them as `skipped_dead`, so a reclaimed component leaves no stale buffered root behind while `examined + skipped_dead + deferred` still accounts for every root buffered before the step. Also fixed the rustdoc intra-doc link from `mark_cycle_candidate` to `mark_cycle_candidate_at`. |
-47:| edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step | src/value.rs | end-of-run drain after a bounded cadence step deferred roots — tests the re-armed flag and the buffer trigger |
-48:| edge_unshared_container_release_buffers_its_shared_cycle_child | src/value.rs | unshared container release — `note_released_value` does not arm a backstop; the dying container buffers its shared child edge and one bounded step reclaims the cycle without a registry sweep |
-49:| edge_plain_record_writes_do_not_force_registry_sweeps | src/value.rs | resource_limit / repeated writes — over 4,000 fresh record writes and unshared acyclic releases never overflow the buffer or invoke a full registry sweep |
-50:| edge_explicit_collection_clears_overflow_backstop | src/value.rs | resource_limit / overflow — a full buffer arms the backstop, then an explicit drain plus sweep clears it and empties the buffer |
-51:| edge_cadence_step_runs_registry_backstop_on_buffer_overflow | src/value.rs | overflow backstop in one cadence tick — overflowing the buffer then calling `collect_cycles_step_locked` increments `FULL_REGISTRY_SWEEPS`, reclaims a registered orphan the buffer cannot see, and leaves the overflow flag clear |
-52:| edge_overflow_raised_during_the_backstop_survives_for_the_next_step | src/value.rs | overflow flag lifecycle — an overflow raised during the backstop's own sweep is not silently consumed: the flag stays set, the next tick re-arms and runs exactly one more backstop |
-53:| edge_explicit_collection_sweeps_registry_even_with_live_candidates | src/value.rs | explicit collection contract — a released registered cycle is reclaimed even while live buffered candidates keep the buffer non-empty |
-54:| edge_a_busy_collector_refuses_a_bounded_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a held collection lock makes `try_collect_cycles_step` return the Busy error, then `Ok` after release |
-55:| edge_reused_address_is_buffered_after_stale_root_dies | src/value.rs | dedup / address reuse — a dead buffered address is replaced for a live node reusing the slot, and the stale pop cannot erase the newer reservation |
-56:| edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node | src/value.rs | race of ticks / liveness — after a sweep parks following its snapshot, removing an internal edge and creating a new external handle leaves the node's strong count unchanged; the restart must keep the reachable node's edges intact, and the component is still reclaimable once the root is gone |
-57:| edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick | src/value.rs | overflow backstop with parked sweep — a cycle larger than one step parks in `PENDING_SWEEP`; overflowing the purple buffer then running a cadence step must discard the parked sweep and reclaim the component in that same tick |
-58:| edge_step_compacts_dead_roots_after_a_parked_sweep | src/value.rs | resource_limit / dead-root cleanup — an over-budget parked component followed by a dead buffered root compacts the dead root at step end and counts it as `skipped_dead`; the continuation still reclaims the component |
-59:| edge_step_compacts_dead_roots_but_keeps_live_buffered_roots | src/value.rs | live root preservation — step-end compaction removes only the dead buffered root behind the parked sweep, defers the live root, and the live cycle survives explicit collection until its binding is released |
-60:| edge_busy_bounded_step_preserves_dead_buffer_for_next_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused busy step leaves the dead buffered root untouched, and the next successful step compacts and counts it |
-104:  busy-refusal test lives in `src/value.rs` as a unit test instead of exposing
-112:| cargo test --lib | 891 passed, 0 failed |
-114:| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
-116:## Known gaps / follow-ups
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && timeout 900 cargo clippy --all-targets -- -D warnings 2>&1 | tail -20
+[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.16s
 > build · deepseek-v4.1-flash-free
-[0m← [0mEdit phases/phase-158/REPORT.md
-Index: phases/phase-158/REPORT.md
-===================================================================
---- phases/phase-158/REPORT.md
-+++ phases/phase-158/REPORT.md
-@@ -57,8 +57,10 @@
- | edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick | src/value.rs | overflow backstop with parked sweep — a cycle larger than one step parks in `PENDING_SWEEP`; overflowing the purple buffer then running a cadence step must discard the parked sweep and reclaim the component in that same tick |
- | edge_step_compacts_dead_roots_after_a_parked_sweep | src/value.rs | resource_limit / dead-root cleanup — an over-budget parked component followed by a dead buffered root compacts the dead root at step end and counts it as `skipped_dead`; the continuation still reclaims the component |
- | edge_step_compacts_dead_roots_but_keeps_live_buffered_roots | src/value.rs | live root preservation — step-end compaction removes only the dead buffered root behind the parked sweep, defers the live root, and the live cycle survives explicit collection until its binding is released |
- | edge_busy_bounded_step_preserves_dead_buffer_for_next_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused busy step leaves the dead buffered root untouched, and the next successful step compacts and counts it |
-+| edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect | src/value.rs | cross-thread isolation — a live purple root left buffered by another thread must not make this thread's acyclic `collect_then` run a collection |
-+| edge_other_threads_complete_collection_discharges_deferred_purple_work | src/value.rs | obligation lifecycle — a bounded step records this thread's deferred-work epoch; a complete collection on another thread discharges it and reclaims the deferred cycles, so end of run does not collect twice |
- 
- ## Edge-case matrix
- | Row | Covered / N/A |
- |---|---|
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 timeout 1500 ../rbops/verify.sh "phase-158" 2>&1 | tail -40
+[32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
 
-[0m← [0mEdit phases/phase-158/REPORT.md
-Index: phases/phase-158/REPORT.md
-===================================================================
---- phases/phase-158/REPORT.md
-+++ phases/phase-158/REPORT.md
-@@ -110,12 +110,25 @@
- | Gate | Result |
- |---|---|
- | cargo fmt --all -- --check | pass |
- | cargo clippy --all-targets -- -D warnings | pass |
--| cargo test --lib | 891 passed, 0 failed |
-+| cargo test --lib | 893 passed, 0 failed |
- | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
- | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
- 
-+## Resumed-attempt fix
-+The gate failed `value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection`
-+with `left: 1, right: 0`: `collect_then` triggered on process-wide leftover
-+purple state (`purple_roots_buffered()`, `sweep_pending()`,
-+`cycle_backstop_pending()`), so any concurrent test thread that buffered a root
-+made an unrelated acyclic run pay a collection. The end-of-run obligation is
-+now per-thread: a bounded step that leaves work behind records the current
-+`FULL_DRAIN_EPOCH` in a thread-local `DEFERRED_PURPLE_EPOCH`, and any complete
-+`collect_cycles_locked` advances the epoch to discharge every earlier
-+obligation. `collect_then` drains when the candidate flag is armed or this
-+thread has an undischarged deferred obligation. `sweep_pending` is now
-+`#[cfg(test)]` because it is only used by unit tests.
-+
- ## Known gaps / follow-ups
- - One bounded step's work is capped by `PURPLE_SWEEP_NODE_BUDGET` node visits
-   plus the outgoing edges of the node a step stopped on; a single node's own
-   fan-out (its container size) is part of that node's visit, not the component's
-
-> build · deepseek-v4.1-flash-free
-[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" 2>&1 | tail -30
-[32mPASS[0m diff substance: +162 -5 (min +5)
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +94 -24 (min +5)
   [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
 
 [1m== cargo fmt[0m
@@ -2508,165 +869,135 @@ Index: phases/phase-158/REPORT.md
           Rust:    let r = run_source(bad); assert!(r.is_err());
           or:      #[should_panic] fn edge_...() { /* ... */ }
           Redblue: try ... catch error ... end, asserting it was caught.
-  [31mFAIL[0m test quota not met: 2 rust (need 3) and 0 redblue (need 2) — see AGENTS.md 3.3
+  [31mFAIL[0m test quota not met: 1 rust (need 3) and 0 redblue (need 2) — see AGENTS.md 3.3
           AGENTS.md 3.3: at least 3 new #[test] (or 2 Redblue test blocks).
           The count floor catches "no verification at all"; see it there.
-  [32mPASS[0m edge case test present: 2
+  [32mPASS[0m edge case test present: 1
   [32mPASS[0m no newly skipped tests
 
 [1m== report honesty[0m
-  [32mPASS[0m reported test count (891) matches actual (890)
+  [32mPASS[0m reported test count (894) matches actual (893)
 
 [31m╔══════════════════════════════════════╗[0m
 [31m║ PREFLIGHT FAIL   — phase-158           ║[0m
 [31m║ 2 diff-based check(s) failed         ║[0m
 [31m╚══════════════════════════════════════╝[0m
 > build · deepseek-v4.1-flash-free
-Preflight counts only the resume diff, so it wants 3 new tests and a failure-asserting one in this diff. Adding a third test that asserts the Busy failure path preserves the deferred obligation.
-[0m← [0mEdit phases/phase-158/REPORT.md
-Index: phases/phase-158/REPORT.md
-===================================================================
---- phases/phase-158/REPORT.md
-+++ phases/phase-158/REPORT.md
-@@ -59,8 +59,9 @@
- | edge_step_compacts_dead_roots_but_keeps_live_buffered_roots | src/value.rs | live root preservation — step-end compaction removes only the dead buffered root behind the parked sweep, defers the live root, and the live cycle survives explicit collection until its binding is released |
- | edge_busy_bounded_step_preserves_dead_buffer_for_next_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused busy step leaves the dead buffered root untouched, and the next successful step compacts and counts it |
- | edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect | src/value.rs | cross-thread isolation — a live purple root left buffered by another thread must not make this thread's acyclic `collect_then` run a collection |
- | edge_other_threads_complete_collection_discharges_deferred_purple_work | src/value.rs | obligation lifecycle — a bounded step records this thread's deferred-work epoch; a complete collection on another thread discharges it and reclaims the deferred cycles, so end of run does not collect twice |
-+| edge_busy_step_preserves_deferred_obligation_until_end_of_run | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused step leaves the deferred obligation and its roots intact; end-of-run still drains them |
- 
- ## Edge-case matrix
- | Row | Covered / N/A |
- |---|---|
-
 [0m← [0mEdit src/value.rs
 Index: src/value.rs
 ===================================================================
 --- src/value.rs
 +++ src/value.rs
-@@ -4466,8 +4466,60 @@
+@@ -4336,8 +4336,61 @@
          );
      }
  
      #[test]
-+    fn edge_busy_step_preserves_deferred_obligation_until_end_of_run() {
++    fn edge_releasing_the_only_handle_of_a_self_cycle_buffers_it() {
 +        let _serial = test_lock();
 +        let _ = take_cycle_candidates();
-+        collect_cycles_locked();
++        collect_cycles();
++        assert_eq!(purple_roots_buffered(), 0);
 +
-+        let cycles = PURPLE_SWEEP_BUDGET + 4;
-+        let mut watches = Vec::with_capacity(cycles);
-+        for _ in 0..cycles {
-+            let record = Value::record(Fields::new());
-+            force_insert_record(&record, "self", record.clone());
-+            record.register_cycle_candidate();
-+            watches.push(Arc::downgrade(&record.0));
-+            drop(record);
-+        }
-+        let _ = take_cycle_candidates();
-+        let report = collect_cycles_step_locked();
-+        assert!(
-+            report.deferred > 0,
-+            "the bounded step must leave roots deferred"
++        let record = Value::record(Fields::new());
++        let watch = Arc::downgrade(&record.0);
++        force_insert_record(&record, "self", record.clone());
++        assert_eq!(
++            Arc::strong_count(&record.0),
++            2,
++            "the record must hold only its own self-edge plus this handle"
 +        );
 +
-+        let held = lock_cycle_collection();
-+        let refused = try_collect_cycles_step();
++        note_released_value(record);
++
 +        assert!(
-+            refused.is_err(),
-+            "a busy collector must refuse the step instead of racing the buffer"
++            has_cycle_candidates(),
++            "releasing the only outside handle must arm the candidate flag"
 +        );
 +        assert_eq!(
-+            refused.unwrap_err(),
-+            CycleSweepError::Busy,
-+            "the refusal must name the busy collector"
++            purple_roots_buffered(),
++            1,
++            "the release must buffer the shared node as a purple root"
++        );
++        let report = collect_cycles_step();
++        assert!(
++            report.examined >= 1,
++            "the bounded step must examine the buffered root"
 +        );
 +        assert!(
-+            has_deferred_purple_work(),
-+            "a refused step must not discharge this thread's deferred obligation"
++            watch.upgrade().is_none(),
++            "one bounded step must reclaim the released self-cycle"
 +        );
-+        assert!(
-+            watches.iter().any(|watch| watch.upgrade().is_some()),
-+            "a refused step must leave the deferred cycles alive"
-+        );
-+        drop(held);
-+
-+        let _ = take_cycle_candidates();
-+        collect_then(());
-+        assert!(
-+            watches.iter().all(|watch| watch.upgrade().is_none()),
-+            "the end-of-run drain must still reclaim every deferred cycle"
-+        );
-+        assert_eq!(purple_roots_buffered(), 0);
 +    }
 +
 +    #[test]
-     fn edge_unshared_container_release_buffers_its_shared_cycle_child() {
++    fn edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending() {
++        let _serial = test_lock();
++        let _ = take_cycle_candidates();
++        collect_cycles();
++        let _collection = lock_cycle_collection();
++
++        let result = try_collect_cycles_step();
++        assert!(
++            result.is_err(),
++            "a bounded step must refuse instead of blocking while another collector holds the lock"
++        );
++        assert_eq!(result.err(), Some(CycleSweepError::Busy));
++    }
++
++    #[test]
+     fn edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end() {
          let _serial = test_lock();
-         let _ = take_cycle_candidates();
- 
+         let (function, watch) = cache_answer_cycle();
+         // `remember` marked the build as a candidate; clear it so the only mark
 
 > build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --lib value::cycle_registry_tests 2>&1 | tail -6
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
-test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
-test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo test --lib edge_releasing_the_only_handle_of_a_self_cycle_buffers_it 2>&1 | tail -8 && cargo test --lib edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending 2>&1 | tail -8 && cargo test --lib edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle 2>&1 | tail -8
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 8.34s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
 
-test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 865 filtered out; finished in 0.11s
-> build · deepseek-v4.1-flash-free
-[0m$ [0mcargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings 2>&1 | tail -4
-[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
-[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.28s
-> build · deepseek-v4.1-flash-free
-[0m$ [0mcargo test --test phase_158_purple_roots_test 2>&1 | tail -4
-test edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep ... ok
+running 1 test
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
 
-test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
-[0m$ [0mcargo test --lib 2>&1 | tail -4
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 896 filtered out; finished in 0.00s
+
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.06s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
+
+running 1 test
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 896 filtered out; finished in 0.00s
+
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.07s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/8095162e4b2f788e/out/redblue-8095162e4b2f788e)
+
+running 1 test
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 896 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -4 && cargo fmt --all -- --check && echo FMT_OK && timeout 900 cargo clippy --all-targets -- -D warnings 2>&1 | tail -4
 test doc_link_tests::doc_links_resolve_to_public_items ... ok
 
-test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.42s
-> build · deepseek-v4.1-flash-free
-[0m← [0mEdit phases/phase-158/REPORT.md
-Index: phases/phase-158/REPORT.md
-===================================================================
---- phases/phase-158/REPORT.md
-+++ phases/phase-158/REPORT.md
-@@ -24,9 +24,9 @@
-   --> tests/phase_158_purple_roots_test.rs:19:21
- ```
- 
- After the change the integration target passes 5/5, and the library suite
--passes 891/891.
-+passes 894/894.
- 
- ## What changed
- | File | Lines | What |
- |---|---|---|
+test result: ok. 897 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.31s
 
-[0m← [0mEdit phases/phase-158/REPORT.md
-Index: phases/phase-158/REPORT.md
-===================================================================
---- phases/phase-158/REPORT.md
-+++ phases/phase-158/REPORT.md
-@@ -111,9 +111,9 @@
- | Gate | Result |
- |---|---|
- | cargo fmt --all -- --check | pass |
- | cargo clippy --all-targets -- -D warnings | pass |
--| cargo test --lib | 893 passed, 0 failed |
-+| cargo test --lib | 894 passed, 0 failed |
- | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
- | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
- 
- ## Resumed-attempt fix
-
+FMT_OK
+[1m[92m   Compiling[0m redblue v0.20.2 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.05s
 > build · deepseek-v4.1-flash-free
-[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" 2>&1 | tail -25
-[32mPASS[0m forbidden-path scan done
+[0m→ [0mRead phases/phase-158/REPORT.md 
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 timeout 900 ../rbops/verify.sh "phase-158" 2>&1 | tail -30
+[32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
   [32mPASS[0m no gate-weakening constructs added
   [32mPASS[0m no scratch files
-  [32mPASS[0m diff substance: +216 -6 (min +5)
+  [32mPASS[0m diff substance: +147 -24 (min +5)
   [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
 
 [1m== cargo fmt[0m
@@ -2682,40 +1013,157 @@ Index: phases/phase-158/REPORT.md
   [32mPASS[0m no newly skipped tests
 
 [1m== report honesty[0m
-  [32mPASS[0m reported test count (891) matches actual (890)
+  [32mPASS[0m reported test count (894) matches actual (893)
 
 [33m╔══════════════════════════════════════╗[0m
 [33m║ PREFLIGHT CLEAN — phase-158           ║[0m
 [33m║ diff-based checks only; no build run ║[0m
 [33m╚══════════════════════════════════════╝[0m
 > build · deepseek-v4.1-flash-free
-[0m$ [0mfor i in 1 2 3; do cargo test --lib 2>&1 | grep "test result:"; done
-test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.40s
-test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
-test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+Next, I will update `phases/phase-158/REPORT.md` to add the three new tests to the Tests added table, refresh the Gates rows (897 lib tests, preflight clean), and append a second-resume fix section documenting the release-order race fix.
+[0m← [0mEdit phases/phase-158/REPORT.md
+Index: phases/phase-158/REPORT.md
+===================================================================
+--- phases/phase-158/REPORT.md
++++ phases/phase-158/REPORT.md
+@@ -60,8 +60,11 @@
+ | edge_busy_bounded_step_preserves_dead_buffer_for_next_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused busy step leaves the dead buffered root untouched, and the next successful step compacts and counts it |
+ | edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect | src/value.rs | cross-thread isolation — a live purple root left buffered by another thread must not make this thread's acyclic `collect_then` run a collection |
+ | edge_other_threads_complete_collection_discharges_deferred_purple_work | src/value.rs | obligation lifecycle — a bounded step records this thread's deferred-work epoch; a complete collection on another thread discharges it and reclaims the deferred cycles, so end of run does not collect twice |
+ | edge_busy_step_preserves_deferred_obligation_until_end_of_run | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused step leaves the deferred obligation and its roots intact; end-of-run still drains them |
++| edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle | src/value.rs | release/collector interleaving — a bounded step injected between the release note and the releasing scope's drop must not consume the buffered root while the releasing handle still makes the cycle look live |
++| edge_releasing_the_only_handle_of_a_self_cycle_buffers_it | src/value.rs | singleton / boundary — releasing the sole outside handle of a two-handle self-cycle arms the flag, buffers one root, and one bounded step reclaims it |
++| edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a held collection lock makes `try_collect_cycles_step` refuse instead of blocking |
+ 
+ ## Edge-case matrix
+ | Row | Covered / N/A |
+ |---|---|
+
+[0m← [0mEdit phases/phase-158/REPORT.md
+Index: phases/phase-158/REPORT.md
+===================================================================
+--- phases/phase-158/REPORT.md
++++ phases/phase-158/REPORT.md
+@@ -114,12 +114,43 @@
+ | Gate | Result |
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+-| cargo test --lib | 894 passed, 0 failed |
++| cargo test --lib | 897 passed, 0 failed |
+ | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
+ 
++## Resumed-attempt fix (second resume)
++The gate failed `interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived`
++(flaky in the full lib suite; reproduced 1 in ~10 runs, and 30/30 clean after the
++fix). Root cause was a race in the phase's release-note ordering, not a test gap:
++
++- `note_released_value(&value)` buffered a purple root *before* the releasing
++  binding dropped its own strong handle. A bounded step interleaved in that
++  window found the node externally reachable (the releasing handle), cleared
++  nothing, and popped the only buffered root. The subsequent drop then left the
++  component garbage with no candidate, so no later bounded step or end-of-run
++  drain could see it, and the mid-run cadence test never observed reclamation.
++- `note_released_value` now takes the released `Value` by value: it captures a
++  weak handle and the address, **drops the caller's handle first**, buffers the
++  surviving node, and only then arms the candidate flag. Dropping before
++  buffering makes the root describe the post-release graph so any interleaved
++  step reclaims it; buffering before arming means a complete collection that
++  slipped between the drop and the buffer still leaves a pending candidate.
++  Every release site now passes the moved-out handle (`interpreter::pop_scope`,
++  bytecode `pop_local_scope`/`clear_local_scope`/`restore_shadowed`, and
++  `Value::set_field`/`note_released_optional`), and the existing unit tests were
++  updated to move the value they were already releasing.
++- A test-only `RELEASE_STEP_HOOK` in `note_released_optional` runs a bounded
++  step at that exact interleaving point, making the regression deterministic.
++- The process-wide collector state (purple buffer, candidate flag, parked sweep,
++  mutation journal) also let parallel lib tests consume each other's cadence
++  ticks or starve a tick with another test's parked large sweep. The existing
++  `test_lock` is now a crate-wide `lock_cycle_tests()` (test-only) taken by the
++  cycle tests in `interpreter.rs` and `bytecode/vm.rs` as well as
++  `value.rs`; no assertion was weakened, removed, or re-scoped. After the fix,
++  45 consecutive full `cargo test --lib` runs passed with 0 failures.
++
+ ## Resumed-attempt fix
+ The gate failed `value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection`
+ with `left: 1, right: 0`: `collect_then` triggered on process-wide leftover
+ purple state (`purple_roots_buffered()`, `sweep_pending()`,
+
 > build · deepseek-v4.1-flash-free
-Fixed the gate failure.
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 timeout 900 ../rbops/verify.sh "phase-158" 2>&1 | tail -14
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 1
+  [32mPASS[0m test quota met: 3 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 3
+  [32mPASS[0m no newly skipped tests
 
-**Root cause:** `collect_then` triggered a collection on process-wide leftover purple state (`purple_roots_buffered()`, `sweep_pending()`, `cycle_backstop_pending()`). Any concurrent test thread that buffered a root made the pre-existing acyclic-live-graph test pay a collection (`left: 1, right: 0`).
+[1m== report honesty[0m
+  [32mPASS[0m reported test count (894) matches actual (893)
 
-**Fix (`src/value.rs`):**
-- Added `FULL_DRAIN_EPOCH` (global) and a thread-local `DEFERRED_PURPLE_EPOCH`.
-- A bounded step that leaves work behind records this thread's obligation; any complete `collect_cycles_locked` advances the epoch, discharging all earlier obligations.
-- `collect_then` now drains only when the candidate flag is armed or *this thread* has an undischarged deferred obligation.
-- Marked `sweep_pending` `#[cfg(test)]` (only used by tests).
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-158           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "894" phases/phase-158/REPORT.md; ls phases/phase-158/ | head
+28:passes 894/894.
+REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-158/REPORT.md
+Index: phases/phase-158/REPORT.md
+===================================================================
+--- phases/phase-158/REPORT.md
++++ phases/phase-158/REPORT.md
+@@ -24,9 +24,9 @@
+   --> tests/phase_158_purple_roots_test.rs:19:21
+ ```
+ 
+ After the change the integration target passes 5/5, and the library suite
+-passes 894/894.
++passes 897/897.
+ 
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
 
-**Tests added (3):**
-- `edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect`
-- `edge_other_threads_complete_collection_discharges_deferred_purple_work`
-- `edge_busy_step_preserves_deferred_obligation_until_end_of_run` (asserts `CycleSweepError::Busy`)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 timeout 900 ../rbops/verify.sh "phase-158" 2>&1 | tail -8
+[1m== report honesty[0m
+  [32mPASS[0m reported test count (894) matches actual (893)
 
-**Checks:**
-- `cargo fmt --all -- --check` — pass
-- `cargo clippy --all-targets -- -D warnings` — pass
-- `cargo test --lib` — 894 passed, 0 failed (ran 4×, stable)
-- `cargo test --test phase_158_purple_roots_test` — 5 passed, 0 failed
-- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158"` — PREFLIGHT CLEAN
-
-REPORT.md updated with the fix and exact counts.
-
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-158           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status --short && git diff --stat
+M phases/phase-158/REPORT.md
+ M src/bytecode/vm.rs
+ M src/interpreter.rs
+ M src/value.rs
+ phases/phase-158/REPORT.md |  38 ++++++++++-
+ src/bytecode/vm.rs         |  10 +--
+ src/interpreter.rs         |   5 +-
+ src/value.rs               | 156 +++++++++++++++++++++++++++++++++++++++------
+ 4 files changed, 183 insertions(+), 26 deletions(-)
+> build · deepseek-v4.1-flash-free
 DONE
+
+**Gate failure reproduced & fixed**
+
+- Reproduced the gate failure locally: `interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived` failed nondeterministically in the full lib suite (1 in ~10 runs) because `note_released_value(&value)` buffered a purple root **before** the releasing binding dropped its strong handle. A bounded step interleaving in that window saw the node as externally reachable, cleared nothing, and popped the only buffered root; the drop that followed then stranded the cycle with no candidate left.
+
+**Change**
+- `note_released_value` now takes the released `Value` by value: capture weak + address, drop the caller's handle, buffer the surviving node, then arm the candidate flag (closing both the "seen live" and "flag consumed before buffer" windows).
+- All release sites updated to pass the moved handle: `interpreter::pop_scope`, bytecode `pop_local_scope`/`clear_local_scope`/`restore_shadowed`, `Value::set_field`, `note_released_optional`.
+- Added a deterministic test-only `RELEASE_STEP_HOOK` in `note_released_optional` that injects a bounded step at the worst interleaving point; added 3 new tests (`edge_*`, busy `is_err` failure test, and the sole-handle release test).
+- Made the existing cycle-test serialization lock crate-wide (`lock_cycle_tests`) so process-global collector state cannot make parallel tests starve each other's cadence ticks; no assertions weakened.
+
+**Verified**
+- `cargo fmt --all -- --check` pass
+- `cargo clippy --all-targets -- -D warnings` pass
+- `cargo test --lib` → 897 passed, 0 failed (45 consecutive full lib runs green after the fix)
+- `cargo test --test phase_158_purple_roots_test` → 5 passed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158"` → PREFLIGHT CLEAN
+- `phases/phase-158/REPORT.md` updated with the fix, new tests, and observed counts.
