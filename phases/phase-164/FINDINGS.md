@@ -32,3 +32,18 @@ Next phase should keep the existing handle registry and signature grammar and
 replace the refusal in `ffi::call` with a platform marshaller, adding a small
 built-and-loaded fixture library to the test corpus. The handle record must not
 expose a raw address to Redblue programs.
+
+## Deliberate scaffolding (not a defect)
+
+**`HandleKind::Pointer` has no producer yet.** No shipped call registers a
+`Pointer` entry — `ffi.open` registers `Library` and `ffi.symbol` registers
+`Symbol`. The variant, its `address` label and the `void*` validation arm
+(`src/ffi.rs`, `Primitive::VoidPointer`) are scaffolding for the native
+invocation stage, where `ffi.call` will hand out untyped pointers. Until then
+the pointer-handle tests (`edge_a_forged_pointer_handle_is_refused_as_a_void_pointer`,
+`edge_closing_a_forged_pointer_handle_is_refused`,
+`edge_a_library_handle_relabelled_pointer_is_refused_as_a_void_pointer`,
+`edge_nothing_is_accepted_as_a_null_void_pointer`) pin only that a hand-written
+record cannot claim the kind: the registry has no live `Pointer` entry to
+validate against. Kept rather than dropped so the next stage extends the kind
+the registry already knows rather than changing the handle-record vocabulary.
