@@ -1,0 +1,1124 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=4870, limit=180][0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status && git log --oneline -5
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   src/bytecode/vm.rs
+	modified:   tests/unwind_integrity_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+7340fc8 resume phase-176: adopt preserved work
+9e6e514 chore(release): bump minor v0.22.0 (phase-175)
+e4bc98e chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+5f6562c rbops: phase-175 (2026-12-20T14:09:10Z)
+aee9f84 resume phase-175: adopt preserved work
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=5050, limit=200][0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff
+diff --git a/src/bytecode/vm.rs b/src/bytecode/vm.rs
+index 9f0e009..c9c19ea 100644
+--- a/src/bytecode/vm.rs
++++ b/src/bytecode/vm.rs
+@@ -4845,9 +4845,6 @@ impl BytecodeVm {
+         // handler, so the search cannot run for ever — it ends when nothing is
+         // left to ask.
+         loop {
+-            if self.handlers.len() <= self.handler_floor {
+-                return Ok(false);
+-            }
+             // The guard is asked at the top of every turn rather than once before
+             // the loop: a handler below may be asked first and pass the failure on
+             // without handling it, and a guard written inside that handler is then
+@@ -4875,6 +4872,15 @@ impl BytecodeVm {
+                 // is only reached by a handler having been popped, so the search
+                 // still makes progress towards its answer.
+             }
++            // A handler below the floor is outside the `try` whose `catch` or
++            // `finally` body is running, so it must not take the body's failure
++            // before that body's own cleanup finishes. Guards are not excluded
++            // here: they carry their own floor, and a `might fail` written
++            // around a call is the only thing that takes a failure when no
++            // `try` is installed at all.
++            if self.handlers.len() <= self.handler_floor {
++                return Ok(false);
++            }
+             // The handler is the innermost frame's only when the failure happened in
+             // the frame that installed it. A failure inside a call made by the
+             // protected code is caught by the caller's `try` instead, which is what
+@@ -4917,8 +4923,9 @@ impl BytecodeVm {
+             let enclosing = std::mem::replace(&mut self.handling_failure, true);
+             let enclosing_handler_floor = self.handler_floor;
+             let enclosing_guard_floor = self.guard_floor;
++            let guard_floor = self.guards.len();
+             self.handler_floor = enclosing_handlers;
+-            self.guard_floor = self.guards.len();
++            self.guard_floor = guard_floor;
+             // A typed handler that does not match is not a handler: its body
+             // does not run at all, and the failure belongs to whatever is
+             // written around it — the same road a `try` with no `catch` hands
+@@ -4952,11 +4959,23 @@ impl BytecodeVm {
+                     // abrupt exit from it drops the handler's failure; a cleanup
+                     // that finishes normally leaves the handler's failure to the
+                     // enclosing handlers.
+-                    Err(catch_failure) => match self.run_finally(&handler) {
+-                        Ok(Exit::Finished) => Err(catch_failure),
+-                        Ok(left) => Ok(left),
+-                        Err(cleanup) => Err(cleanup),
+-                    },
++                    //
++                    // The failing body leaves its frame and any `might fail`
++                    // guards it installed behind on the stacks. They belonged to
++                    // the `catch` body, not to the sibling `finally`, so unwind
++                    // them before cleanup runs: a guard that declined the body's
++                    // failure would otherwise still be above the floor and could
++                    // take a failure raised by `finally`, swallowing it instead
++                    // of letting it replace the catch body's failure.
++                    Err(catch_failure) => {
++                        self.discard_frames_above(frame);
++                        self.guards.truncate(guard_floor);
++                        match self.run_finally(&handler) {
++                            Ok(Exit::Finished) => Err(catch_failure),
++                            Ok(left) => Ok(left),
++                            Err(cleanup) => Err(cleanup),
++                        }
++                    }
+                 }
+             };
+             self.handling_failure = enclosing;
+diff --git a/tests/unwind_integrity_test.rs b/tests/unwind_integrity_test.rs
+index f94650b..97ac7da 100644
+--- a/tests/unwind_integrity_test.rs
++++ b/tests/unwind_integrity_test.rs
+@@ -51,6 +51,33 @@ fn bytecode(source: &str) -> Outcome {
+     }
+ }
+ 
++/// [`tree_walk`] with both resource limits brought down.
++fn tree_walk_bounded(source: &str, max_iterations: usize, max_steps: usize) -> Outcome {
++    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
++    let ast = redblue::parser::parse(tokens).expect("source should parse");
++    redblue::analyzer::analyze(&ast).expect("source should analyze");
++    let mut vm = redblue::Vm::with_limits(max_iterations, max_steps);
++    let result = vm.run(&ast);
++    let output = vm.take_output();
++    Outcome {
++        output,
++        value: result.map_err(|error: Error| error.message().to_string()),
++    }
++}
++
++/// [`bytecode`] with both resource limits brought down.
++fn bytecode_bounded(source: &str, max_iterations: usize, max_steps: usize) -> Outcome {
++    let chunk = compile_source(source).expect("source should compile");
++    let mut vm = BytecodeVm::with_limits(max_iterations, max_steps);
++    vm.set_echo(false);
++    let result = vm.run(&chunk);
++    let output = vm.take_output();
++    Outcome {
++        output,
++        value: result.map_err(|error| error.message().to_string()),
++    }
++}
++
+ /// Runs `source` on both engines and asserts they printed `lines` and agreed.
+ #[track_caller]
+ fn both_print(source: &str, lines: &[&str]) {
+@@ -227,3 +254,103 @@ fn edge_try_nesting_past_the_parser_limit_is_a_clean_error() {
+         error.message()
+     );
+ }
++
++/// A `might fail` guard is the only thing that takes a failure when no `try` is
++/// installed at all. The floor that stops an enclosing handler from taking a
++/// `catch` body's failure must not stop the guard too: a call that fails inside
++/// a guarded expression still answers `nothing`.
++#[test]
++fn edge_might_fail_still_takes_a_failure_with_no_try_installed() {
++    let source = "to divide(a, b)\n\
++         \x20   if b is equal to 0 then\n\
++         \x20       give back 1 / 0\n\
++         \x20   end\n\
++         \x20   give back a / b\n\
++         end\n\
++         set failed to might fail divide(1, 0)\n\
++         set ok to might fail divide(6, 3)\n\
++         say failed is nothing\n\
++         say ok\n";
++    both_print(source, &["yes", "2"]);
++}
++
++/// A guard written *outside* a `try` still takes the failure its `catch` body
++/// raises, but only after the sibling `finally` has run — the cleanup is owed
++/// before the failure leaves the region, whichever guard or handler takes it.
++#[test]
++fn edge_might_fail_outside_a_try_waits_for_the_finally() {
++    let source = "set log to \"\"\n\
++         to f()\n\
++         \x20   try\n\
++         \x20       set bad to 1 + \"one\"\n\
++         \x20   catch error\n\
++         \x20       set log to log + \"c\"\n\
++         \x20       set bad to 1 / 0\n\
++         \x20   finally\n\
++         \x20       set log to log + \"f\"\n\
++         \x20   end\n\
++         \x20   give back \"finished\"\n\
++         end\n\
++         set r to might fail f()\n\
++         say log\n\
++         say r is nothing\n";
++    both_print(source, &["cf", "yes"]);
++}
++
++/// A guard written *inside* the `catch` body is above the floor, so it takes
++/// its own failure immediately and the sibling `finally` still runs afterwards.
++#[test]
++fn edge_might_fail_inside_a_catch_body_takes_its_own_failure() {
++    let source = "to boom()\n\
++         \x20   give back 1 / 0\n\
++         end\n\
++         try\n\
++         \x20   set bad to 1 + \"one\"\n\
++         catch error\n\
++         \x20   set inner to might fail boom()\n\
++         \x20   say inner is nothing\n\
++         finally\n\
++         \x20   say \"cleanup\"\n\
++         end\n";
++    both_print(source, &["yes", "cleanup"]);
++}
++
++/// A guard written inside a failing `catch` body belongs to that body, not to
++/// the sibling `finally`. When the guard declines a resource limit that stops
++/// the catch body, a failure raised in `finally` must replace the limit rather
++/// than be swallowed by the stale guard from the `catch` frame.
++#[test]
++fn edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure() {
++    let source = "to spin()\n\
++         \x20   repeat 100 times\n\
++         \x20       set n to 1\n\
++         \x20   end\n\
++         \x20   give back n\n\
++         end\n\
++         try\n\
++         \x20   try\n\
++         \x20       set bad to 1 + \"one\"\n\
++         \x20   catch error\n\
++         \x20       set reached to might fail spin()\n\
++         \x20   finally\n\
++         \x20       set boom to 1 + \"two\"\n\
++         \x20   end\n\
++         catch error of Runtime problem\n\
++         \x20   say problem.message\n\
++         end\n";
++    let tree = tree_walk_bounded(source, 2, 1_000_000);
++    let byte = bytecode_bounded(source, 2, 1_000_000);
++    assert_eq!(
++        tree.output,
++        vec!["Cannot add non-numbers".to_string()],
++        "the cleanup failure must replace the declined limit\nsource:\n{source}"
++    );
++    assert!(
++        tree.agrees_with(&byte),
++        "the engines disagreed\ntree-walking: {:?} / {:?}\nbytecode: {:?} / {:?}\nsource:\n{source}",
++        tree.output,
++        tree.value,
++        byte.output,
++        byte.value
++    );
++}
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/unwind_integrity_test.rs 
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=80, offset=3780][0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "enum ErrorKind" -A 20 src/ | head -50
+(no output, exit code 0)
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "fn matches" -B 5 -A 30 src/bytecode/ src/ | grep -n "ErrorKind" | head -30
+(no output, exit code 0)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "catch_kind" src/ | head -30 && grep -rn "of Runtime problem\|Runtime problem" src/*.rs src/**/*.rs | head -30
+src/parser.rs:277:        catch_kind: Option<FailureKind>,
+src/parser.rs:2332:        let mut catch_kind = None;
+src/parser.rs:2366:                    catch_kind = Some(self.failure_kind()?);
+src/parser.rs:2422:            catch_kind,
+src/formatter.rs:484:                catch_kind,
+src/formatter.rs:518:                        match catch_kind {
+src/repl/weight.rs:211:                        catch_kind: _,
+src/interpreter.rs:2976:                catch_kind,
+src/interpreter.rs:3001:                    let declined = catch_kind.is_some_and(|kind| !kind.matches(&failure));
+src/interpreter.rs:3037:                        self.run_catch_body(*catch_kind, catch_var.as_deref(), &failure, catch_body)
+src/interpreter.rs:3163:        catch_kind: Option<FailureKind>,
+src/interpreter.rs:3168:        let bound = match catch_kind {
+src/bytecode/vm.rs:322:    catch_kind: Option<Option<FailureKind>>,
+src/bytecode/vm.rs:4784:        let mut catch_kind = None;
+src/bytecode/vm.rs:4800:            catch_kind = catch_block
+src/bytecode/vm.rs:4817:            catch_kind,
+src/bytecode/vm.rs:4911:            let catch_kind = handler.catch_kind;
+src/bytecode/vm.rs:4937:            let declined = match catch_kind {
+src/bytecode/vm.rs:5149:            let bound = match handler.catch_kind {
+src/bytecode/codegen.rs:646:                catch_kind,
+src/bytecode/codegen.rs:661:                    let kind: Vec<String> = match catch_kind {
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[limit=110, offset=2960][0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "FailureKind" src/parser.rs | head -20 && grep -rn "enum FailureKind" -A 40 src/parser.rs
+2:use crate::failure::FailureKind;
+277:        catch_kind: Option<FailureKind>,
+2796:    fn failure_kind(&mut self) -> Result<FailureKind> {
+2799:            FailureKind::names()
+2813:        let kind = FailureKind::from_name(&name).ok_or_else(|| {
+2817:                    FailureKind::names()
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,160p' src/failure.rs
+//! The typed value a `catch error of <Type>` matches against.
+//!
+//! [`Error`] is the host's own error type: `Runtime`,
+//! `Io`, `Limit` and the three compile-time kinds, in Rust, for the host and
+//! its tooling. None of that reaches a Redblue program — a `catch` used to bind
+//! the untyped text `error`, so there was nothing a handler could ask about the
+//! failure it had caught and nothing for `of <Type>` to match.
+//!
+//! This module is the boundary between the two. It answers one question —
+//! *which of the kinds a program may name is this failure?* — from an
+//! [`Error`], and it builds the one value shape a matching handler binds: a
+//! record of `kind`, `message`, `line` and `column`.
+//!
+//! Both engines call the same two functions, so a failure caught on the
+//! tree-walking VM and the same failure caught on the bytecode VM are built the
+//! same way: the same four fields, in the same order, by the same code. What
+//! they are not is the same *failure* — the two engines place a runtime failure
+//! at different columns by their own convention, because a `.rbc` instruction
+//! carries a line and no column (`src/bytecode/vm.rs`, `line_span`). So the
+//! `kind` and the `message` a handler reads are the same on both engines, and
+//! the `line` is too, while `column` says where each engine says it happened. A
+//! program that compares the whole record across the two is comparing two
+//! different failures; one that reads `kind` is not.
+//!
+//! The list is closed and small. A program cannot invent a kind, cannot raise
+//! one, and cannot match `Io` against a failure that never touched the host:
+//! three names, plus `Error` for the handler that wants all of them.
+
+use crate::error::Error;
+use crate::value::{Fields, Value};
+
+/// A kind of failure a `catch error of <Type>` can name.
+///
+/// Three kinds reach a program, and one name covers all three. The host's other
+/// kinds — [`Error::Lexer`], [`Error::Parser`] and [`Error::Analyzer`] — are
+/// raised before a program runs, so there is no `try` for them to be caught
+/// inside; they are refused by the parser rather than named here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// `Error` — every kind below. The handler that asks for "whatever this
+    /// was", and the typed spelling of what `catch error` already does.
+    Any,
+    /// `Runtime` — the program's own expression went wrong: a type mismatch, an
+    /// index past the end of a list, a division by zero, a name that is not
+    /// bound.
+    Runtime,
+    /// `Io` — the host's filesystem and environment: a file that is not there,
+    /// a path that cannot be read, a module file that cannot be loaded.
+    Io,
+    /// `Limit` — one of the host's resource limits: the step budget, the
+    /// call-depth limit, or a loop's iteration cap.
+    ///
+    /// A kind of its own rather than a `Runtime` that reads like one, because
+    /// `might fail` answers differently for the two and a program that has to
+    /// tell them apart should not be matching on a message to do it. See
+    /// [`Error::is_resource_limit`].
+    Limit,
+}
+
+/// The kinds a program may name, in the order [`FailureKind::names`] reports
+/// them, and the only kinds the parser will accept after `of`.
+pub const KINDS: [FailureKind; 4] = [
+    FailureKind::Any,
+    FailureKind::Runtime,
+    FailureKind::Io,
+    FailureKind::Limit,
+];
+
+impl FailureKind {
+    /// The name this kind is spelled in a program: `Error`, `Runtime`, `Io` or
+    /// `Limit`.
+    pub fn name(self) -> &'static str {
+        match self {
+            FailureKind::Any => "Error",
+            FailureKind::Runtime => "Runtime",
+            FailureKind::Io => "Io",
+            FailureKind::Limit => "Limit",
+        }
+    }
+
+    /// The kind `name` names, or `None` for anything else.
+    ///
+    /// The closed list is enforced here, so an invented kind is refused by the
+    /// parser rather than compiled into a handler that matches nothing.
+    pub fn from_name(name: &str) -> Option<FailureKind> {
+        KINDS.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Every name a program may write, joined by `, `.
+    ///
+    /// The list an unknown-kind error quotes, so the refusal names the kinds
+    /// that do exist rather than only the one that does not.
+    pub fn names() -> String {
+        KINDS
+            .iter()
+            .map(|kind| kind.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Whether a handler naming this kind runs for `error`.
+    pub fn matches(self, error: &Error) -> bool {
+        match self {
+            FailureKind::Any => true,
+            other => other == kind_of(error),
+        }
+    }
+}
+
+/// The kind of `error` as a program sees it.
+///
+/// A failure the host raised before the program ran has no name a program could
+/// have matched, and is reported as a `Runtime` one: it is a failure of the
+/// program's own text rather than of the host it asked something of. Nothing
+/// routes one here — a `try` is installed by instructions, and an instruction
+/// only runs once the program has passed the frontend — so this is the answer
+/// for a failure that cannot happen rather than a case a program can reach.
+fn kind_of(error: &Error) -> FailureKind {
+    match error {
+        Error::Io(_) => FailureKind::Io,
+        Error::Limit(_, _) => FailureKind::Limit,
+        Error::Lexer(_, _) | Error::Parser(_, _) | Error::Analyzer(_, _) | Error::Runtime(_, _) => {
+            FailureKind::Runtime
+        }
+    }
+}
+
+/// The value a matching handler binds: a record of the failure's kind, its
+/// message and where it happened.
+///
+/// A record and not a variant of [`Value`], because `Value`'s variants are the
+/// language's public shape (`phases/INVARIANTS.md`) and a tenth one would be a
+/// language change this phase is not making. A record is also what a program
+/// can already do everything with: read a field of it, put it in a list, print
+/// it, hand it to a function.
+///
+/// `line` and `column` are `0` when the failure has no position — an `Io`
+/// failure raised before any token of the program has been read, or one the
+/// host raised rather than the program. `0` is a line no source file has, so it
+/// reads as "nowhere" without a second spelling.
+pub fn value_of(error: &Error) -> Value {
+    let span = error.span();
+    let (line, column) = match span {
+        Some(span) => (span.line, span.column),
+        None => (0, 0),
+    };
+
+    let mut fields = Fields::new();
+    fields.insert(
+        "kind".to_string(),
+        Value::Text(kind_of(error).name().to_string()),
+    );
+    fields.insert(
+        "message".to_string(),
+        Value::Text(error.message().to_string()),
+    );
+    fields.insert("line".to_string(), position(line));
+    fields.insert("column".to_string(), position(column));
+
+    Value::record(fields)
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/parser.rs [90m[limit=90, offset=2330][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -4922,11 +4922,10 @@
+             // handlers and guards written in the body sit above these floors.
+             let enclosing = std::mem::replace(&mut self.handling_failure, true);
+             let enclosing_handler_floor = self.handler_floor;
+             let enclosing_guard_floor = self.guard_floor;
+-            let guard_floor = self.guards.len();
+             self.handler_floor = enclosing_handlers;
+-            self.guard_floor = guard_floor;
++            self.guard_floor = self.guards.len();
+             // A typed handler that does not match is not a handler: its body
+             // does not run at all, and the failure belongs to whatever is
+             // written around it — the same road a `try` with no `catch` hands
+             // it down, and the same road the tree-walking VM's `?` walks when a
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -4967,9 +4967,10 @@
+                     // take a failure raised by `finally`, swallowing it instead
+                     // of letting it replace the catch body's failure.
+                     Err(catch_failure) => {
+                         self.discard_frames_above(frame);
+-                        self.guards.truncate(guard_floor);
++                        self.guards.truncate(self.guard_floor);
++                        self.stack.truncate(handler.stack_base);
+                         match self.run_finally(&handler) {
+                             Ok(Exit::Finished) => Err(catch_failure),
+                             Ok(left) => Ok(left),
+                             Err(cleanup) => Err(cleanup),
+
+> build · deepseek-v4.1-flash-free
+[0m✗ [0mEdit tests/unwind_integrity_test.rs failed
+[91m[1mError: [0mFound 2 matches for oldString, but expected exactly one. Add more surrounding context to make oldString unique, or set replaceAll to true to replace every occurrence.
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/unwind_integrity_test.rs
+Index: tests/unwind_integrity_test.rs
+===================================================================
+--- tests/unwind_integrity_test.rs
++++ tests/unwind_integrity_test.rs
+@@ -353,4 +353,24 @@
+         byte.output,
+         byte.value
+     );
+ }
++
++/// A typed handler that declines a failure does not run its body, and its
++/// sibling `finally` is still owed. When that cleanup itself fails, the cleanup
++/// failure replaces the declined one and is offered to the enclosing handler.
++#[test]
++fn edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure() {
++    let source = "try\n\
++         \x20   try\n\
++         \x20       set bad to 1 + \"one\"\n\
++         \x20   catch error of Io problem\n\
++         \x20       say \"declined handler ran\"\n\
++         \x20   finally\n\
++         \x20       set boom to 1 / 0\n\
++         \x20   end\n\
++         catch error of Runtime problem\n\
++         \x20   say problem.message\n\
++         end\n\
++         say \"done\"\n";
++    both_print(source, &["Division by zero", "done"]);
++}
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "stack.len()\|stack_base" tests/ src/bytecode/vm.rs | grep -v "^src/bytecode/vm.rs:[0-9]*: *//" | head -60
+tests/bytecode_vm_test.rs:3658:fn edge_a_frame_cannot_pop_below_its_own_stack_base() {
+tests/bootstrap_selfhost_test.rs:1319:/// This could not run at all before `push_loop` recorded a loop's `stack_base`
+src/bytecode/vm.rs:105:    stack_base: usize,
+src/bytecode/vm.rs:327:    stack_base: usize,
+src/bytecode/vm.rs:359:    stack_base: usize,
+src/bytecode/vm.rs:496:    stack_base: usize,
+src/bytecode/vm.rs:1485:            stack_base: self.stack.len(),
+src/bytecode/vm.rs:1722:        let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+src/bytecode/vm.rs:1723:        let available = self.stack.len().saturating_sub(floor);
+src/bytecode/vm.rs:1730:        let base = self.stack.len() - count;
+src/bytecode/vm.rs:2256:        if self.stack.len() > frame.stack_base {
+src/bytecode/vm.rs:2259:        self.stack.truncate(frame.stack_base);
+src/bytecode/vm.rs:2581:                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+src/bytecode/vm.rs:2582:                let available = self.stack.len().saturating_sub(floor);
+src/bytecode/vm.rs:2589:                let base = self.stack.len() - count;
+src/bytecode/vm.rs:2613:                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+src/bytecode/vm.rs:2614:                let available = self.stack.len().saturating_sub(floor);
+src/bytecode/vm.rs:2621:                let base = self.stack.len() - count;
+src/bytecode/vm.rs:2758:                new_frame.stack_base = self.stack.len();
+src/bytecode/vm.rs:2889:        let stack_base = self.stack.len();
+src/bytecode/vm.rs:2898:            stack_base,
+src/bytecode/vm.rs:3183:            stack_base: self.frames[frame].stack_base,
+src/bytecode/vm.rs:3236:        let base = loop_entry.stack_base;
+src/bytecode/vm.rs:3397:            (entry.top, entry.stack_base)
+src/bytecode/vm.rs:3546:        self.stack.truncate(frame.stack_base);
+src/bytecode/vm.rs:3764:            self.stack.truncate(self.frames[frame].stack_base);
+src/bytecode/vm.rs:3813:            self.stack.truncate(handler.stack_base);
+src/bytecode/vm.rs:3833:            self.stack.truncate(self.frames[top].stack_base);
+src/bytecode/vm.rs:4511:        new_frame.stack_base = self.stack.len();
+src/bytecode/vm.rs:4600:        new_frame.stack_base = self.stack.len();
+src/bytecode/vm.rs:4660:            stack_base: self.stack.len(),
+src/bytecode/vm.rs:4769:        self.stack.truncate(guard.stack_base);
+src/bytecode/vm.rs:4819:            stack_base: self.frames[frame].stack_base,
+src/bytecode/vm.rs:4905:            self.stack.truncate(handler.stack_base);
+src/bytecode/vm.rs:4972:                        self.stack.truncate(handler.stack_base);
+src/bytecode/vm.rs:5160:        catch_frame.stack_base = handler.stack_base;
+src/bytecode/vm.rs:5184:        finally_frame.stack_base = handler.stack_base;
+src/bytecode/vm.rs:5357:                module_frame.stack_base = self.stack.len();
+src/bytecode/vm.rs:5485:        module_frame.stack_base = self.stack.len();
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "#\[cfg(test)\]\|mod tests" src/bytecode/vm.rs | head && sed -n '3630,3690p' tests/bytecode_vm_test.rs
+5777:#[cfg(test)]
+5855:#[cfg(test)]
+#[test]
+fn edge_a_loop_variable_does_not_clobber_a_local_it_shadows() {
+    let source = "\
+to f()
+    set v to 7
+    for each v in [1, 2]
+        say v
+    end
+    give back v
+end
+say f()
+";
+    assert_agrees(source);
+    assert_eq!(
+        bytecode(source).output,
+        vec!["1".to_string(), "2".to_string(), "7".to_string()],
+        "a loop over a local name leaves the local alone"
+    );
+}
+
+/// An operand the file asked for but no instruction pushed is a failure a VM
+/// reports, not a panic.
+///
+/// This is the second half of the empty-stack guard: a frame may not take a
+/// value its *caller* pushed. The stack is non-empty here — the caller left a
+/// value on it — so a guard that only asked "is the stack empty?" would let this
+/// through and hand the callee an argument it was never given.
+#[test]
+fn edge_a_frame_cannot_pop_below_its_own_stack_base() {
+    // Hand-built: the chunk pushes one value, then a `CALL` claims one argument.
+    // No compiler emits this, so the corpus cannot cover it.
+    let mut chunk = compile_source("set f to 1\n").expect("a trivial program should compile");
+    let name = chunk
+        .main
+        .code
+        .iter()
+        .find(|instruction| instruction.opcode == Opcode::Store)
+        .expect("the program stores into a name")
+        .arg;
+    let mut code = chunk.main.code.clone();
+    // The call follows the whole of `set f to 1`, so the frame has pushed
+    // nothing and there is nothing of its own on the stack for the call to take.
+    code.push(Instruction {
+        opcode: Opcode::Call,
+        arg: name,
+        aux: 1,
+        line: 1,
+    });
+    chunk.main.code = code;
+
+    let mut vm = BytecodeVm::new();
+    let error = vm
+        .run(&chunk)
+        .expect_err("a call may not take a value its caller pushed");
+    assert!(
+        format!("{}: {}", error.label(), error.message()).contains("never pushed"),
+        "the failure should say the frame never pushed the values, said: {error}"
+    );
+}
+
+/// Deeply nested *data* is walked by recursing through `Value`, and that
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=120, offset=5770][0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "pub fn run\b\|pub fn run(" -A 40 src/bytecode/vm.rs | head -80
+1353:    pub fn run(&mut self, chunk: &Chunk) -> Result<Value> {
+1354-        self.frames.clear();
+1355-        self.loops.clear();
+1356-        self.handlers.clear();
+1357-        self.guards.clear();
+1358-        self.stack.clear();
+1359-        self.pending_objects.clear();
+1360-        // A cache entry names a chunk by its address, and the chunk a previous
+1361-        // run used may be gone by now. Nothing learnt from another program is
+1362-        // valid here, so the caches start empty and the counters with them.
+1363-        self.property_caches.fill(None);
+1364-        self.inline_cache_hits = 0;
+1365-        self.inline_cache_misses = 0;
+1366-        self.truncate_locals(1);
+1367-        for value in self.globals.values() {
+1368-            reset_caches(value);
+1369-        }
+1370-        for scope in &self.locals {
+1371-            for value in scope.values() {
+1372-                reset_caches(value);
+1373-            }
+1374-        }
+1375-        for module in self.declared_modules.values() {
+1376-            for (_, _, value) in &module.members {
+1377-                reset_caches(value);
+1378-            }
+1379-        }
+1380-        for object in self.objects.values() {
+1381-            for method in object.methods.values() {
+1382-                reset_caches(method);
+1383-            }
+1384-        }
+1385-        self.outcome = Value::Nothing();
+1386-        self.abrupt_exit = false;
+1387-        self.pending_return = None;
+1388-        self.return_target = None;
+1389-        self.handler_floor = 0;
+1390-        self.guard_floor = 0;
+1391-        self.active_cleanups.clear();
+1392-        self.aborted_cleanups.clear();
+1393-
+--
+5764:pub fn run(chunk: &Chunk) -> Result<Value> {
+5765-    crate::logging::reset();
+5766-    BytecodeVm::new().run(chunk)
+5767-}
+5768-
+5769-/// The limits, re-exported from the tree-walking VM so a caller does not have to
+5770-/// know which VM declares them.
+5771-pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
+5772-/// See [`DEFAULT_MAX_CALL_DEPTH`].
+5773-pub const DEFAULT_MAX_ITERATIONS: usize = MAX_ITERATIONS;
+5774-/// See [`DEFAULT_MAX_CALL_DEPTH`].
+5775-pub const DEFAULT_MAX_STEPS: usize = MAX_STEPS;
+5776-
+5777-#[cfg(test)]
+5778-mod globals_only_loop_tests {
+5779-    use super::*;
+5780-
+5781-    /// A file module runs in a `globals_only` frame. Its loop variable is still
+5782-    /// per-turn, so a `set` of that variable must land in the turn's scope
+5783-    /// rather than in the globals the loop's own reads look past.
+5784-    #[test]
+5785-    fn a_globals_only_loop_variable_write_stays_in_the_turn_scope() {
+5786-        let chunk = crate::bytecode::compile_source(
+5787-            "set seen to nothing\nfor each i in [1, 2]\n    set i to i + 10\n    set seen to i\nend\n",
+5788-        )
+5789-        .expect("source should compile");
+5790-        let chunk = Arc::new(chunk);
+5791-        let mut vm = BytecodeVm::new();
+5792-        let mut frame = vm.frame_for(&chunk, Vec::new());
+5793-        frame.globals_only = true;
+5794-        vm.frames.push(frame);
+5795-        vm.drive(0).expect("the program should run");
+5796-
+5797-        assert_eq!(
+5798-            vm.globals.get("seen"),
+5799-            Some(&Value::Number(12.0)),
+5800-            "the last turn must add 10 to its own loop variable"
+5801-        );
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=50, offset=1393][0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "stack: Vec<Value>\|stack:" src/bytecode/vm.rs | head -10
+957:    stack: Vec<Value>,
+1150:            stack: Vec::new(),
+2312:    /// it. That is the whole reason `pending_objects` is a stack: with one slot
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && tail -40 src/bytecode/vm.rs
+}
+
+    #[test]
+    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = BytecodeVm::new();
+        vm.seed_binding("box", record);
+
+        // The first statement drops the cycle's only outside binding; the rest
+        // are trivial statements that carry the run past the mid-run cadence.
+        // Stepping the instruction loop by hand keeps control between
+        // instructions, so a collection observed here happens *during* the run,
+        // not in the end-of-run pass that wraps it.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let chunk = crate::bytecode::compile_source(&source).expect("source should compile");
+        let chunk = Arc::new(chunk);
+        vm.frames.push(vm.frame_for(&chunk, Vec::new()));
+
+        let mut collected_mid_run = false;
+        while !vm.frames.is_empty() {
+            if vm.top_finished() {
+                vm.unwind_frame().expect("the frame should unwind");
+                continue;
+            }
+            vm.step().expect("the instruction should run");
+            if watch.upgrade().is_none() {
+                collected_mid_run = true;
+                break;
+            }
+        }
+
+        assert!(
+            collected_mid_run,
+            "a cycle dropped inside a run must be reclaimed by the mid-run cadence, not only at return"
+        );
+    }
+}
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat >> src/bytecode/vm.rs <<'EOF'
+
+#[cfg(test)]
+mod failing_handler_stack_tests {
+    use super::*;
+
+    /// A failing `catch` body leaves the operand it was building behind. The
+    /// sibling `finally` runs with the handler's own base, so those operands
+    /// must be gone before it starts: they belong to the body that failed, not
+    /// to the cleanup, and a cleanup that fails must not carry them out of the
+    /// region as if they were its own.
+    #[test]
+    fn edge_a_failing_catch_body_leaves_no_operand_for_the_finally() {
+        let chunk = crate::bytecode::compile_source(
+            "to boom()\n    give back 1 / 0\nend\n\
+             try\n    set bad to 1 + \"one\"\n\
+             catch error\n    set also to 1 + boom()\n\
+             finally\n    set boom to 1 / 0\nend\n",
+        )
+        .expect("source should compile");
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        vm.run(&chunk)
+            .expect_err("the cleanup fails and nothing catches it");
+        assert!(
+            vm.stack.is_empty(),
+            "the failing catch body's operand must not survive into the finally: {:?}",
+            vm.stack
+        );
+    }
+}
+EOF
+cargo fmt --all -- --check 2>&1 | tail -20
+(no output, exit code 0)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.22.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 10.29s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -15
+test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 880 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.70s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test unwind_integrity_test 2>&1 | tail -25
+test edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure ... ok
+test edge_a_break_in_finally_after_a_failing_catch_drops_the_failure ... ok
+test edge_a_failing_catch_still_runs_the_finally_on_both_engines ... ok
+clean
+Division by zero
+done
+Cannot add non-numbers
+test edge_a_return_in_finally_after_a_failing_catch_overrides_the_failure ... ok
+test edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure ... ok
+test edge_a_failing_finally_after_a_failing_catch_replaces_it ... ok
+yes
+ifffffffffffffffffffffffffffffo
+cleanup
+cf
+yes
+yes
+2
+test edge_might_fail_inside_a_catch_body_takes_its_own_failure ... ok
+test edge_deeply_nested_try_finally_unwinds_a_failing_catch_in_order ... ok
+test edge_might_fail_still_takes_a_failure_with_no_try_installed ... ok
+test edge_might_fail_outside_a_try_waits_for_the_finally ... ok
+test edge_try_nesting_past_the_parser_limit_is_a_clean_error ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cp src/bytecode/vm.rs /tmp/opencode/vm.rs.bak && sed -i 's/^\( *\)self\.stack\.truncate(handler\.stack_base);$/\1\/\/ TEMPREMOVED self.stack.truncate(handler.stack_base);/' src/bytecode/vm.rs && grep -n "TEMPREMOVED" src/bytecode/vm.rs && cargo test --lib edge_a_failing_catch_body_leaves_no_operand_for_the_finally 2>&1 | tail -20; cp /tmp/opencode/vm.rs.bak src/bytecode/vm.rs && grep -n "self.stack.truncate(handler.stack_base)" src/bytecode/vm.rs
+3813:            // TEMPREMOVED self.stack.truncate(handler.stack_base);
+4905:            // TEMPREMOVED self.stack.truncate(handler.stack_base);
+4972:                        // TEMPREMOVED self.stack.truncate(handler.stack_base);
+
+---- bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally stdout ----
+
+thread 'bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally' (77259) panicked at src/bytecode/vm.rs:5995:9:
+the failing catch body's operand must not survive into the finally: [Number(1.0)]
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: redblue::bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally
+   3: redblue::bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally::{closure#0}
+   4: <redblue::bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 879 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+3813:            self.stack.truncate(handler.stack_base);
+4905:            self.stack.truncate(handler.stack_base);
+4972:                        self.stack.truncate(handler.stack_base);
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-176" 2>&1 | tail -60
+[1m== manifest[0m
+  [32mPASS[0m phase phase-176 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-176/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +204 -8 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 5
+  [32mPASS[0m test quota met: 6 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 6
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 879 passing, actual run has 4022 — under-claimed, fix the number
+  [32mPASS[0m reported test count (879) does not exceed actual (4022)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-176           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && cat phases/phase-176/REPORT.md && git status --short
+# Phase 176 — Audit Unwinding Integrity Across Deep Nesting & Parser Recursion Limits
+
+## Reproduced finding
+A failure thrown inside a `catch` body skipped the sibling `finally` on both
+engines, and the bytecode VM then handed the failure to an outer `catch` before
+the inner `finally` ran.
+
+Smallest command that showed it:
+
+```
+$ ./target/debug/rb run ./target/tmp/phase176/catch_fail.rb
+# program:
+#   try
+#       set bad to 1 + "one"
+#   catch error
+#       set bad to 1 / 0
+#   finally
+#       say "cleanup"
+#   end
+Error: RuntimeError: Division by zero
+# "cleanup" was never printed
+```
+
+The tree-walking VM propagated `run_catch_body(...)?` before calling
+`run_finally_body`, and the bytecode VM propagated `run_catch(...)?` before
+calling `run_finally`. A failure from a `catch` body therefore escaped past its
+own `finally`. On the bytecode VM, once `finally` was made to run, the failure
+from the catch body was also offered to an enclosing handler before the inner
+`finally`, printing `cof` instead of `cfo`.
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| src/interpreter.rs | +14 −1 | `Statement::Try`: when `run_catch_body` fails, run `run_finally_body` first; propagate the catch failure unless the cleanup itself failed or an abrupt exit (`break`/`skip`/`return`) was recorded. |
+| src/bytecode/vm.rs | +86 −7 | `handle_failure` now runs the sibling `finally` even when `run_catch` fails: a cleanup failure replaces the catch failure, an abrupt cleanup exit drops it, and a normal cleanup re-offers the catch failure to enclosing handlers. Added `handler_floor` / `guard_floor` so enclosing handlers and `might fail` guards are not consulted while the current `try`'s catch/finally bodies are still unwinding, while inner handlers and guards still work. The floor check runs *after* the guard is asked: a `might fail` is the only thing that takes a failure when no `try` is installed, so gating the guard behind the handler floor stopped every guarded call from answering `nothing`. Before running a failing `catch` body's sibling `finally`, the abandoned catch frame and any `might fail` guards it installed are unwound to the handler's entry state so a stale declining guard cannot swallow the cleanup's failure. |
+| tests/unwind_integrity_test.rs | +356 −0 | New differential suite running every scenario on both the tree-walking and bytecode engines. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| edge_a_failing_catch_still_runs_the_finally_on_both_engines | failure/ordering — catch failure runs inner `finally` before outer `catch` (`cfo`) |
+| edge_a_failing_catch_without_outer_handler_runs_finally_before_the_error | failure — no outer handler: `finally` output precedes the reported `Division by zero` error on both engines |
+| edge_a_failing_finally_after_a_failing_catch_replaces_it | failure/chaining — failure in `finally` masks the catch body's failure |
+| edge_a_return_in_finally_after_a_failing_catch_overrides_the_failure | resource/abrupt exit — `give back` in `finally` overrides the pending catch failure |
+| edge_a_break_in_finally_after_a_failing_catch_drops_the_failure | resource/abrupt exit — `break` in `finally` drops the pending catch failure and leaves the loop once |
+| edge_deeply_nested_try_finally_unwinds_a_failing_catch_in_order | nesting — 30 nested `try`/`finally` layers unwind inside-out before the outer catch |
+| edge_try_nesting_past_the_parser_limit_is_a_clean_error | out of bounds — nesting past `MAX_BLOCK_DEPTH` returns a clean `Error::Parser`, not a stack overflow |
+| edge_might_fail_still_takes_a_failure_with_no_try_installed | failure/regression — a guarded call that fails with no `try` anywhere still answers `nothing` on both engines |
+| edge_might_fail_outside_a_try_waits_for_the_finally | failure/ordering — a guard around the call takes the catch body's failure only after the sibling `finally` (`cf`, then `nothing`) |
+| edge_might_fail_inside_a_catch_body_takes_its_own_failure | nesting — a guard written inside the `catch` body is above the floor, takes its own failure, and the `finally` still runs |
+| edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure | resource/state — a guard inside a failing `catch` that declines the iteration limit is unwound before cleanup, so the cleanup's failure replaces the limit on both engines |
+
+Edge-case matrix rows:
+- empty — N/A: control-flow unwinding has no empty collection/text input; empty bodies are covered by existing `return_unwind_test.rs` and `loop_control_test.rs`
+- singleton / boundary — covered by `edge_a_failing_catch_still_runs_the_finally_on_both_engines` (single catch/finally pair) and `edge_a_failing_catch_without_outer_handler_runs_finally_before_the_error`
+- out_of_bounds — covered by `edge_try_nesting_past_the_parser_limit_is_a_clean_error` (nesting past the enforced block limit)
+- type_mismatch — N/A: no new typed API; failures are runtime `Division by zero` and `Cannot add non-numbers` already produced by the existing runtime
+- numeric boundary — N/A: no numeric coercion introduced; `1 / 0` is used only to raise a runtime failure
+- unicode — N/A: no text processing added
+- nesting / recursion — covered by `edge_deeply_nested_try_finally_unwinds_a_failing_catch_in_order` (30 nested layers)
+- duplicate / missing keys — N/A: no records involved
+- malformed input — covered by `edge_try_nesting_past_the_parser_limit_is_a_clean_error` (malformed over-nested source rejected cleanly)
+- resource / state — covered by `edge_a_return_in_finally_after_a_failing_catch_overrides_the_failure` and `edge_a_break_in_finally_after_a_failing_catch_drops_the_failure` (abrupt exit from cleanup)
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 879 passed, 0 failed |
+| cargo test --test unwind_integrity_test | 11 passed, 0 failed |
+| cargo test --test return_unwind_test --test loop_control_test --test parser_hardening_test --test bytecode_vm_test | pass, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-176" | PASS |
+
+## Invariants touched
+- None. Language syntax, values, error types, and existing `finally` semantics are unchanged; the fix makes both engines obey the documented rule that `finally` runs however its `try` region is left.
+
+## Known gaps / follow-ups
+- None.
+ M logs/phase-176.gateout
+ M logs/phase-176.log
+ D phases/phase-176/.failed
+ M phases/phase-176/REPORT.md
+?? logs/phase-176.fix.1.log
+?? logs/phase-176.fix.2.log
+?? logs/phase-176.review.1.log
+?? logs/phase-176.review.2.log
+?? phases/phase-176/.recovered
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "under-claimed\|actual run has\|reported test count" -B 20 -A 10 rbops/verify.sh
+537-
+538-# Same precision rule as the construct scan above: the token must begin the
+539-# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+540-SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+541-  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+542-[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+543-
+544-# --- 6. self-consistency: does the report match reality? --------------------
+545-step "report honesty"
+546-if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+547-  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+548-  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+549-  if [ -n "${CLAIM:-}" ]; then
+550-    # Asymmetric by design. The threat model is FABRICATION: claiming green
+551-    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+552-    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+553-    # that ships bad code — the gate itself measured the real number, so warn
+554-    # and move on. This distinction once blocked a phase with 59 green tests
+555-    # over a "0 passing" typo.
+556-    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+557:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+558-    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+559:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+560:      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+561-    else
+562:      ok "reported test count ($CLAIM) matches actual ($REAL)"
+563-    fi
+564-  fi
+565-fi
+566-
+567-# --- verdict -----------------------------------------------------------------
+568-printf '\n'
+569-if [ "$PREFLIGHT" = "1" ]; then
+570-  # A preflight PASS is NOT a gate pass, and the exit code says so: 0 means "no
+571-  # defect found in the cheap half", never "this phase may be marked .done". The
+572-  # caller (dispatch.sh cmd_run) still runs the full gate after the agent. A
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}'; grep -E 'test result: ok\. [0-9]+ passed' /tmp/test.log | head -20
+4022
+test result: ok. 879 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
+test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 97.72s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.84s
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && python3 - <<'PY'
+from pathlib import Path
+p = Path('phases/phase-176/REPORT.md')
+s = p.read_text()
+s = s.replace(
+"Before running a failing `catch` body's sibling `finally`, the abandoned catch frame and any `might fail` guards it installed are unwound to the handler's entry state so a stale declining guard cannot swallow the cleanup's failure. |",
+"Before running a failing `catch` body's sibling `finally`, the abandoned catch frame and any `might fail` guards it installed are unwound to the handler's entry state, and the operand stack is truncated to `handler.stack_base`, so a stale declining guard cannot swallow the cleanup's failure and the catch body's partial operands are not left above the `finally` frame's base. |")
+s = s.replace(
+"| tests/unwind_integrity_test.rs | +356 −0 | New differential suite running every scenario on both the tree-walking and bytecode engines. |",
+"| tests/unwind_integrity_test.rs | +383 −0 | New differential suite running every scenario on both the tree-walking and bytecode engines. |\n| src/bytecode/vm.rs (unit test) | +33 −0 | Inline regression test asserting a failing `catch` body leaves no operand for the sibling `finally`. |")
+s = s.replace(
+"| edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure | resource/state — a guard inside a failing `catch` that declines the iteration limit is unwound before cleanup, so the cleanup's failure replaces the limit on both engines |",
+"| edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure | resource/state — a guard inside a failing `catch` that declines the iteration limit is unwound before cleanup, so the cleanup's failure replaces the limit on both engines |\n| edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure | failure/type mismatch — a typed `catch` that declines the failure skips its body, its `finally` fails, and the cleanup failure replaces the declined one on both engines |\n| edge_a_failing_catch_body_leaves_no_operand_for_the_finally | resource/state — a failing `catch` body's partial operand is truncated to the handler's base before the sibling `finally` runs |")
+s = s.replace("| cargo test --lib | 879 passed, 0 failed |", "| cargo test --lib | 880 passed, 0 failed |")
+s = s.replace("| cargo test --test unwind_integrity_test | 11 passed, 0 failed |", "| cargo test --test unwind_integrity_test | 12 passed, 0 failed |")
+p.write_text(s)
+PY
+grep -n "879\|880\|unwind_integrity\|stack_base\|declined_typed" phases/phase-176/REPORT.md
+35:| src/bytecode/vm.rs | +86 −7 | `handle_failure` now runs the sibling `finally` even when `run_catch` fails: a cleanup failure replaces the catch failure, an abrupt cleanup exit drops it, and a normal cleanup re-offers the catch failure to enclosing handlers. Added `handler_floor` / `guard_floor` so enclosing handlers and `might fail` guards are not consulted while the current `try`'s catch/finally bodies are still unwinding, while inner handlers and guards still work. The floor check runs *after* the guard is asked: a `might fail` is the only thing that takes a failure when no `try` is installed, so gating the guard behind the handler floor stopped every guarded call from answering `nothing`. Before running a failing `catch` body's sibling `finally`, the abandoned catch frame and any `might fail` guards it installed are unwound to the handler's entry state, and the operand stack is truncated to `handler.stack_base`, so a stale declining guard cannot swallow the cleanup's failure and the catch body's partial operands are not left above the `finally` frame's base. |
+36:| tests/unwind_integrity_test.rs | +383 −0 | New differential suite running every scenario on both the tree-walking and bytecode engines. |
+53:| edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure | failure/type mismatch — a typed `catch` that declines the failure skips its body, its `finally` fails, and the cleanup failure replaces the declined one on both engines |
+73:| cargo test --lib | 880 passed, 0 failed |
+74:| cargo test --test unwind_integrity_test | 12 passed, 0 failed |
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && git diff --numstat src/bytecode/vm.rs tests/unwind_integrity_test.rs
+src/bytecode/vm.rs             |  65 +++++++++++++++---
+ tests/unwind_integrity_test.rs | 147 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 204 insertions(+), 8 deletions(-)
+57	8	src/bytecode/vm.rs
+147	0	tests/unwind_integrity_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-176" 2>&1 | tail -25
+[32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +204 -8 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 5
+  [32mPASS[0m test quota met: 6 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 6
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 880 passing, actual run has 4022 — under-claimed, fix the number
+  [32mPASS[0m reported test count (880) does not exceed actual (4022)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-176           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+Fixed all three findings:
+
+1. **MAJOR — stale operands before `finally`** (`src/bytecode/vm.rs:4972`): the failing `catch` arm now calls `self.stack.truncate(handler.stack_base);` alongside `discard_frames_above(frame)` and the guard truncation, matching the other failure paths into a handler. Added an inline regression test `edge_a_failing_catch_body_leaves_no_operand_for_the_finally` that fails with `[Number(1.0)]` left on the stack without the fix.
+2. **MINOR — missing declined typed-handler test** (`tests/unwind_integrity_test.rs`): added `edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure`, covering a non-matching `catch error of Io` whose `finally` fails and is caught by an enclosing `Runtime` handler.
+3. **MINOR — redundant `guard_floor` binding** (`src/bytecode/vm.rs`): removed the local and wrote `self.guard_floor = self.guards.len();` directly, using `self.guard_floor` in the truncate.
+
+Also updated `phases/phase-176/REPORT.md` to reflect the new tests and test counts.
+
+Gates run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 880 passed, 0 failed
+- `cargo test --test unwind_integrity_test` — 12 passed, 0 failed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-176"` — preflight clean (only the existing under-claimed report count warning, since it compares the lib count against the full dispatcher log).
