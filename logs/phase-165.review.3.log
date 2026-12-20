@@ -1,0 +1,44 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the new adapter code in `src/wasm.rs` first.
+[0m✱ [0mGrep "pub fn |pub struct |pub enum |impl |fn wasi_code|MAX_HOST_SLICE_BYTES|MAX_OUTPUT_BYTES" [90min src/wasm.rs · 101 matches[0m
+[0m→ [0mRead src/wasm.rs [90m[offset=933, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/wasm.rs [90m[limit=220, offset=1133][0m
+[0m→ [0mRead src/wasm.rs [90m[limit=220, offset=1353][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn (edge_|wasi_)|assert!|assert_eq!" [90min tests/wasm_test.rs · 60 matches[0m
+[0m→ [0mRead src/wasm.rs [90m[limit=180, offset=1573][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "impl Default for Sandbox|pub fn new|derive\(|fn check_read_call|fn check_write_call|fn default" [90min src/capability.rs · 7 matches[0m
+[0m✱ [0mGrep "fn host_error|fn set\(|impl HostBuffer|fn run_lock|fn output_buffer" [90min src/wasm.rs · 5 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/wasm.rs [90m[limit=80, offset=386][0m
+[0m→ [0mRead src/capability.rs [90m[limit=110, offset=140][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/capability.rs [90m[limit=55, offset=85][0m
+[0m✱ [0mGrep "^fn |^#\[test\]|^// ---|WasiHost|HostFs|HOST_OUTPUT|set_wall_clock" [90min tests/wasm_test.rs · 40 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "read_bytes_bounded|rb_bridge_error|rb_wasi_version|MAX_HOST_SLICE_BYTES|temp_dir|std::env::temp_dir|sleep|SystemTime" [90min tests/wasm_test.rs · 31 matches[0m
+[0m✱ [0mGrep "fn (wasi_host_binds|edge_zero_length_slices|edge_oversized_lengths|edge_repeated_stdout|edge_capability_denial_inside|edge_invalid_clock|edge_short_guest|edge_stdin_read|edge_fs_and_clock|edge_bridge_error|edge_bounded_fs_reads|edge_clock_clearing|edge_wasi_version)" [90min tests/wasm_test.rs · 13 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I have enough to synthesize. Key facts I verified by reading `src/wasm.rs` lines 933–1736 (the whole new block), `src/capability.rs` 85–249, and the `src/vfs.rs` diff:
+
+- `Sandbox` derives `Default` with `Scope::Denied` as the default variant (`src/capability.rs:88-94`, `:158-160`), so `HostFs`'s derived `Default` really is deny-by-default — the report's claim holds. Not a finding.
+- All `HostMemory` offset/length arithmetic is checked (`checked_add`, `end > len`, `MAX_HOST_SLICE_BYTES`) — no panic path there.
+- The 13 test names in REPORT.md all exist at `tests/wasm_test.rs:2023–2958`; none is a stub.
+
+The defects that remain are in the C-ABI error channel, the bounded-read claim, and the phase's own scope.
+
+FINDINGS:
+1. [MAJOR] src/wasm.rs:1667 — `rb_bridge_error` is the only `rb_*` entry that takes a host-supplied length and does *no* upper bound: the sole checks are `if len < 0 || (len > 0 && message.is_null())`, then line 1673 `std::slice::from_raw_parts(message, len as usize)` and line 1676 `std::str::from_utf8(bytes)` scan up to `i32::MAX` (~2 GiB) of caller memory. Every other channel in this module is capped (`MAX_OUTPUT_BYTES`, `MAX_SOURCE_BYTES`, `MAX_HOST_SLICE_BYTES`), and the destination is a `HostBuffer` that truncates to a fixed capacity anyway (`src/wasm.rs:410-417`), so a length above that capacity buys nothing but a potential out-of-bounds read/UB and a multi-GiB scan. The doc's `# Safety` clause puts the burden on the caller, which is why this is MAJOR and not BLOCKER, but the adapter layer's whole premise ("none of them panics on a guest-supplied offset or length", line 951) is not upheld at the ABI edge. Fix: refuse `len as usize > MAX_OUTPUT_BYTES` (return `-1` without touching either channel) before constructing the slice, and pin it with a test alongside the existing null/negative case at `tests/wasm_test.rs:3000-3006`.
+
+2. [MINOR] src/wasm.rs:1670 — `rb_bridge_error(null, 0)` is accepted: `len == 0` short-circuits to `&[][..]`, `rendered` is `""`, and `bridge_message("")` runs `host_error().set("")`, which stores `used = 0`. So a zero-length call *clears* the previously stored error message while returning `-1`. REPORT.md claims the bridge "refuses null/negative input without clobbering the previous message"; the null-with-zero-length case is the one hole, and the test only covers `(null, 1)` (`tests/wasm_test.rs:3000`). A host that reads the channel after this call sees a successful-looking zero-length error. Fix: either refuse `message.is_null()` unconditionally, or document that a zero-length message intentionally clears the channel, and add the `(null, 0)` case to the test.
+
+3. [MINOR] src/vfs.rs:115 (`let file = std::fs::File::open(path)?;`) — `read_bytes_bounded` bounds *allocation* (`Read::take(limit + 1)`) but not *time*: `File::open` on a FIFO with no writer blocks indefinitely, and `read_to_end` on a slow character device or `/dev/zero`-like node can run arbitrarily long, with no timeout or cancellation anywhere in `HostFs`. The doc comment at `src/vfs.rs:100-105` and REPORT.md both advertise "a huge file, a FIFO or a device would make the host allocate however much the other end supplies" as if FIFOs were handled; only the allocation half is. Since a guest can name any path inside its granted scope, `HostFs::read`/`read_into` can hang the host process. Fix: say in the doc that only allocation is bounded (the FIFO caveat), or check `metadata()?.is_file()` (or `O_NONBLOCK`) before the bounded read so a non-regular file becomes a clean `WasmError::Io` instead of a hang.
+
+4. [MINOR] src/vfs.rs:233 — the in-memory twin `memory::read_bytes_bounded` has no test of its own. A grep of `tests/wasm_test.rs` for `read_bytes_bounded` returns nothing, so the only coverage is indirect through `HostFs::read`/`read_into`, which on a native test run always resolve to the *native* twin; the wasm32 branch added in this diff is compiled but never exercised. AGENTS.md 3.2 asks for both sides of a new branch. Fix: add a test that calls `vfs::memory::read_bytes_bounded` directly with a stored file of exactly `limit`, `limit + 1` and `0` bytes and asserts the `limit + 1` truncation signal, mirroring the native assertions in `edge_bounded_fs_reads_refuse_oversized_files_without_reading_them_all` (`tests/wasm_test.rs:2791`).
+
+5. [MAJOR] src/wasm.rs:1642 — the "Module Export Bridge" half of the phase title delivers exactly two new exports (`rb_wasi_version_ptr`/`rb_wasi_version_len`, lines 1642-1650) plus the error channel (line 1666). There is no exported entry point that lets a host reach `HostStdio`, `HostClock` or `HostFs`, and the module's own doc says so (lines 954-959: "which cannot cross a C ABI"). A browser/Node host loading the `.wasm` therefore cannot use ~700 of the 749 added lines; only a Rust embedder that already links `redblue` can, and that consumer never needed a WASI version handshake. REPORT.md discloses this under "Known gaps", so it is not fake completion, but it means the phase's headline artifact is a version string, not a bridge. What would settle it: the phase PROMPT's acceptance criteria — if it explicitly allowed a native-only Rust API, this is a STYLE nit about the title; if it expected the JS host in `wasm/check-examples.js` to drive stdio/clock/fs, the work is incomplete and needs a `#[no_mangle] extern "C"` shim set over a process-global `WasiHost` (guarded by the existing `run_lock`, `src/wasm.rs:167`).
+
+REVIEW VERDICT: FINDINGS 5
