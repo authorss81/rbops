@@ -1,0 +1,38 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core new code paths that the diff summary flags as risky: the pattern decoder in `format.rs` (recursion/limits), the matcher in `pattern.rs`, and the VM's `MATCH` handling.
+[0m→ [0mRead src/pattern.rs 
+[0m→ [0mRead src/bytecode/format.rs [90m[offset=60, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+The matcher appends bindings and relies on the caller truncating on failure — I need to verify both callers actually do that, and check the decoder's recursion bound.
+[0m✱ [0mGrep "When|match_pattern|MAX_PATTERN_DEPTH|Pattern::" [90min src/interpreter.rs · 3 matches[0m
+[0m✱ [0mGrep "MAX_PATTERN_DEPTH|fn encode_pattern|fn decode_pattern|Constant::Pattern|read_pattern|write_pattern" [90min src/bytecode/format.rs · 15 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=2765, limit=100][0m
+[0m→ [0mRead src/bytecode/format.rs [90m[offset=630, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the VM side: `MATCH`/`END_MATCH`/scope handling, and whether a `BREAK`/`RETURN` inside an arm leaves an open scope. Also need to confirm the interpreter's `push_scope` is balanced by a pop.
+[0m✱ [0mGrep "Match|EndMatch|MatchFail|fn push_scope|fn truncate_locals|scopes" [90min src/bytecode/vm.rs · 19 matches[0m
+[0m✱ [0mGrep "fn push_scope|fn truncate_locals|fn pop_scope|scopes\.push|scopes\.pop" [90min src/interpreter.rs · 3 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[limit=60, offset=2040][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=70, offset=2770][0m
+> reviewer · deepseek-v4.1-flash-free
+Two concrete leads to verify: the disassembler banner (docs now claim `v7` but `disasm.rs` is absent from the diff), and whether a `Pattern` constant reaching a value-pushing opcode panics.
+[0m✱ [0mGrep "version|FORMAT_VERSION|bytecode v" [90min src/bytecode/disasm.rs · 4 matches[0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=40, offset=2110][0m
+> reviewer · deepseek-v4.1-flash-free
+I checked the two highest-risk paths first, and both came back clean, so I'll record that rather than manufacture a defect:
+
+- **`src/bytecode/disasm.rs:40` / `:107`** — the docs now claim the banner prints `v7`, and `disasm.rs` is *not* in the diff. It is still correct: both sites format `crate::bytecode::FORMAT_VERSION`, so the banner follows the bump. Not a finding.
+- **`src/bytecode/vm.rs:2116`** — a `Constant::Pattern` reaching a value-pushing opcode is refused with a `Runtime` error naming the index and pattern, and `constant_pattern` (`:2124`) errors cleanly on both a wrong-tag constant and an out-of-range index. No panic, no `unreachable!`.
+- **`src/pattern.rs:70`** — the only direct slice index in the matcher, `found[items.len()..]`, is guarded by the `found.len() < items.len()` check at `:61-63` in the same arm. Unreachable as a panic.
+- **Interpreter arm scoping** (`src/interpreter.rs:2792-2830`) — `scope_base` is captured before `push_scope()` and `truncate_locals(scope_base)` runs on the miss, guard-false, guard-error and post-body paths; `bindings` is a fresh `Vec` per arm (`:2794`) so `match_pattern`'s no-rollback contract is honoured. The VM does the same at `vm.rs:2793-2801`.
+
+What I did not find is a *panic*, but the new matcher contains two documented behavioural decisions with no test on either side.
+
+FINDINGS:
+1. [MINOR] src/pattern.rs:37 — `*found == *expected` is a deliberate numeric-equality decision, and the comment at `:34-36` asserts two specific consequences ("`-0` a program wrote as `0`" compares equal, and "`NaN` is never a value a pattern can name"), but no test pins either. `when x matches -0` is expressible (unary minus on `0` yields `-0.0`), so the `-0.0 == 0.0` behaviour is reachable from Redblue source and untested; `tests/pattern_matching_test.rs` has no negative-zero or `2^53±1` case and the REPORT's edge matrix does not list that row. AGENTS.md §3.2 requires the `-0.0` / `2^53±1` coercion-boundary row for changed behaviour — add `edge_when_negative_zero_and_large_integers_compare_as_numbers` asserting `when -0 matches 0` and a `2^53 + 1` pattern, on both engines.
+2. [MINOR] src/pattern.rs:79 — the record arm iterates the pattern's `fields` in source order and re-tests a field if a key repeats, but no test covers a pattern with a repeated key (`{a: 1, a: 2}`). The parse-time matrix at `tests/pattern_matching_test.rs` covers duplicate *bindings* (`[x, x]`, `{a: x, b: x}`, `[...x, ...x]`) and missing/extra *fields*, which is a different row: AGENTS.md §3.2 lists "record with repeated keys" explicitly, and neither engine's behaviour (accept-and-require-both, or refuse) is pinned, so a future parser change that starts rejecting duplicate keys would silently break the format's pattern round-trip with no test noticing. Add one test asserting the chosen behaviour for `{a: 1, a: 2}` on both engines, or have the parser refuse it and assert that.
+
+REVIEW VERDICT: FINDINGS 2
