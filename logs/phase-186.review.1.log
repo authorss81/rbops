@@ -1,0 +1,40 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core new file `src/shape.rs` and the `Fields` change in `src/value.rs`.
+[0m✱ [0mGrep "shape_id|shape_stale|struct Fields|impl Fields|DerefMut|fn insert|fn get_index|fn shift_remove|fn remove" [90min src/value.rs · 6 matches[0m
+[0m→ [0mRead src/shape.rs [90m[offset=120, limit=100][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[limit=130, offset=1][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me check the VM inline cache path and the new test file.
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=90, offset=3745][0m
+[0m✱ [0mGrep "transition\(|shape::intern|field_offset|shape::keys|shape::len|shape_id\(\)" [90min tests · 23 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/record_shapes_test.rs [90m[limit=200, offset=1][0m
+[0m✱ [0mGrep "shape::|shape_id\(\)|ShapeId" [90min src · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn set_field|ValueKind::Record\(fields\)|make_mut|fn record" [90min src/value.rs · 27 matches[0m
+[0m✱ [0mGrep "\.map\.(insert|remove|shift_remove|clear|entry|extend|retain|sort|swap|pop)|fields\.map|\.fields\.map" [90min src · 0 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "struct PropertyCache|impl PropertyCache|fn position|fn insert|fn remove|MAX_CACHE|inline_cache_hits" [90min src/bytecode/vm.rs · 12 matches[0m
+[0m✱ [0mGlob "docs/PERFORMANCE_HISTORY.md" [90m1 match[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=75, offset=418][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [MAJOR] src/shape.rs:137-143 — `transition`'s doc promises "Adding a field a shape already has is the same shape … a duplicate key cannot leave a stale offset", but `Registry::transition` (src/shape.rs:83-93) only looks up `parent.transitions`; when the key is already present in `parent.keys` there is no transition entry, so it clones the key list and pushes the key **again**: `transition(intern(&["a"]), "a")` yields a shape with `keys == ["a","a"]`, `len == 2`, `offsets == [0,1]` for a one-field layout. Today the only in-crate caller is `intern` fed from `IndexMap::keys()` (deduped), so it is latent — but `transition`/`keys`/`len` were just exported as public API and the guarantee is asserted nowhere (`tests/record_shapes_test.rs:69-97` only transitions to a *new* key; the report's "overwrite keeps shape" row only exercises `map.insert`). Fix: in `Registry::transition`, check `parent.keys` for an existing `key` and return `from` before allocating a new shape, and add a test `edge_transition_with_existing_key_is_identity` asserting `transition(s, "name") == s` and `len(s) == 1`.
+
+2. [MAJOR] src/shape.rs:86-97 — unbounded process-lifetime resource growth on a path reachable from Redblue source, and the report's `resource_limit` row does not test it. Every new layout does `keys = parent.keys.clone(); offsets = parent.offsets.clone()` and is `push`ed into a `static OnceLock<Mutex<Registry>>` that has no removal, eviction or cap anywhere in the module. A program that grows one record key-by-key (`Value::set_field` → `Shared::make_mut(fields)` → `Fields` `DerefMut` → next `shape_id()` → `intern`) interns every prefix shape and retains Σ(k) cloned key strings, i.e. O(n²) retained memory for an n-field record, and the retained registry outlives every record. The only "resource" test, `edge_ten_thousand_records_share_one_shape` (tests/record_shapes_test.rs:118-140), measures *sharing*, the opposite of growth. Fix: bound the registry (e.g. cap distinct shapes and fall back to `ShapeId::EMPTY`/an overflow marker, or store keys in an interned `Arc<[String]>` shared with the parent prefix so a chain costs O(n) not O(n²)) and add an `edge_*` test that grows a record by many distinct keys and asserts retained shapes/bytes stay bounded.
+
+3. [MAJOR] src/value.rs:90-95 — the invalidation rule makes the property fast path O(fields) per mutation. `DerefMut` stores `SHAPE_UNKNOWN` on *every* mutable borrow, and `Value::set_field` (src/value.rs:1636-1639) always goes through `Shared::make_mut(fields)`, so a loop that writes a field (`set r.x to i`) and reads any field re-enters `Fields::shape_id` (src/value.rs:55-64) on each iteration: it clones every key into a fresh `Vec<String>`, takes the process-global `Mutex` in `shape::with_registry` (src/shape.rs:113-118), and walks the transition table cloning the whole key/offset list. For a record with n fields that is O(n) allocation plus a global lock per mutate-then-read — the phase can be measurably *slower* than the `Shared::as_ptr` pointer compare it replaces (src/bytecode/vm.rs:3756-3765). This is traced from the code, not benchmarked; nothing in the diff measures it. Fix: keep the cached `ShapeId` valid across an overwrite (only invalidate on insert of a *new* key, or recompute from the map's key sequence lazily without the `Vec` clone, e.g. hash-incrementally), and record before/after numbers (see finding 4).
+
+4. [MAJOR] src/bytecode/vm.rs:3756-3765 — AGENTS.md "Performance & Optimization Protocol" makes measured before/after wall-clock numbers on the same machine, the hardware profile and the speedup multiplier mandatory documentation in `docs/PERFORMANCE_HISTORY.md` for any phase that implements a VM enhancement or execution speedup. This phase rewrites the `LOAD_PROPERTY` inline-cache key (`Shared::as_ptr(fields)` → `fields.shape_id()`), the file list shows `docs/PERFORMANCE_HISTORY.md` untouched, and `phases/phase-186/REPORT.md` contains no benchmark row, no hardware profile and no multiplier. Fix: run the before/after measurement on one machine for a homogeneous-record property loop and a mutate-then-read loop, append the verified numbers to `docs/PERFORMANCE_HISTORY.md`, and add the measurement to the REPORT's Gates/What-changed tables.
+
+5. [MAJOR] tests/record_shapes_test.rs:193-199 — the phase's only failure-asserting test (`edge_shaped_record_is_still_not_a_list`) asserts that `length({a: 1})` errors, which is pre-existing interpreter behaviour that has nothing to do with shapes; it would pass on the pre-186 tree. `edge_field_write_on_a_non_record_is_rejected` (tests/record_shapes_test.rs:182-190) likewise only pins `Value::Number(5.0).set_field(...) == false`, unchanged behaviour. Per AGENTS.md §3.5, an `edge_*` test that does not pin the new behaviour is not an edge test, and here they are the evidence behind the report's `type_mismatch` row and its "asserts a failure is produced" requirement. Fix: add a failure test that exercises the new surface — e.g. `Fields`/`shape` handling of a `ShapeId` that the registry does not know, or a record whose layout is changed through `set_field` and then read through a previously cached shape — and keep the non-record test as a regression guard rather than counting it as shape coverage.
+
+6. [MINOR] src/bytecode/vm.rs:423-425 — the `PropertyCacheEntry::shape` doc still says "The identity of the record's field storage. A shape whose storage was copied by `Arc::make_mut` has a new identity, so it misses and is re-learned", but the field now holds a `ShapeId` (`fields.shape_id().get() as usize`, vm.rs:3757/3764) and a copied storage with the same key order now *hits*. The comment describes the opposite of the new semantics and will mislead the next reader about cache soundness. Fix: reword to "the interned shape id of the record's layout; a record whose layout changes answers a different shape and misses".
+
+7. [STYLE] src/shape.rs:211 — REPORT.md's change table claims `src/shape.rs +221`, `src/value.rs +133 −1` and `vm.rs +4 −7`, while the actual change set is `shape.rs 211`, `value.rs 131/2`, `vm.rs 6/5`, and the module exports `shape::keys` (src/shape.rs:159) which no caller in `src/` or `tests/` exercises. Reconcile the REPORT line counts with the diff and either cover or justify the unused exported helper.
+
+REVIEW VERDICT: FINDINGS 7
