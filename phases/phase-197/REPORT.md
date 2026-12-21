@@ -20,8 +20,8 @@ lists the command.
 | File | Lines | What |
 |---|---|---|
 | src/build.rs | +1112 (new) | New build module: `--target`/`-o`/`--output` parsing with conflict and missing-value refusal (including dash-leading `-o`/`--output` values), `--` terminator handling, target resolution (`bytecode`, the current host triple and its `host`/`native`/`linux-x64`… aliases, `wasm32`/`wasm32-wasi`/`wasm32-wasip1`/`wasm32-unknown-unknown` and foreign host triples refused with a reason), compile plus bytecode round-trip verification, deterministic FNV-1a metadata with the source root, raw `.rbc` output for `bytecode`, a `RBLDEXE1` self-extracting native executable for the host triple (this `rb` image with the compiled program appended), default `.rbc`/`.rba` output paths, in-memory artifact verification, atomic temporary-file write plus rename with execute-bit-only permission widening, and `run_embedded_program` using the recorded root so the built executable resolves imports from the source directory |
-| src/lib.rs | +33 | Register `pub mod build`; run an appended program before any command dispatch; dispatch `rb build` for bare and flagged invocations before the positional arms; document `rb build` in `rb help` |
-| tests/build_target_test.rs | +875 (new) | 19 integration tests driving the real `rb` binary: target selection, aliases, refusals, metadata, artifact content, default extensions, built-executable success, built-executable runtime failure, built-executable import-root parity with `rb run`, and cleanup/no double `Error:` prefix after a failed rename |
+| src/lib.rs | +36 | Register `pub mod build`; run an appended program before any command dispatch; dispatch `rb build` for bare and flagged invocations before the positional arms; document `rb build` in `rb help`. Resumed merge: the new `build` arm and `main`'s newer `format` arm are both kept, side by side, in the flag-dispatch match |
+| tests/build_target_test.rs | +875 (new) | 20 integration tests driving the real `rb` binary: target selection, aliases, refusals, metadata, artifact content, default extensions, built-executable success, built-executable runtime failure, built-executable import-root parity with `rb run`, and cleanup/no double `Error:` prefix after a failed rename |
 | phases/phase-197/FINDINGS.md | +69 (new) | F-197-01: the missing Cranelift/WASI code generator, with reproduction and why it is out of scope |
 | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 | F-197-01 row under "Build & Cross-Compilation Backends", `[OPEN]`, targeted at the Phase 197 Cranelift/WASI follow-up |
 
@@ -120,10 +120,12 @@ refused before the source is read, naming the target and what is supported. No
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 908 passed, 0 failed (includes the 22 `src/build.rs` unit tests) |
+| cargo test --lib | 962 passed, 0 failed (includes the 22 `src/build.rs` unit tests) |
 | cargo test --test build_target_test | 20 passed, 0 failed |
-| cargo test --test version_surface_test | 5 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-197" | pass — preflight clean (diff checks only; no build) |
+
+Counts above were observed on the resumed tree after the merge-conflict
+resolution below, on `redblue v0.34.0`.
 
 `cargo test --all-targets` is run by the dispatcher's full gate immediately after
 this report, not by the agent.
