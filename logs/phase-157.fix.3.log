@@ -1,0 +1,554 @@
+[0m
+> build · deepseek-v4.1-flash-free
+I'll start by examining the phase and the specific findings.
+[0m→ [0mRead phases/phase-157/FINDINGS.md 
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls phases/phase-157/ && git log --oneline -5 && git status --short | head -50
+FINDINGS.md
+REPORT.md
+0a3cee4 chore(release): bump minor v0.26.0 (phase-156)
+884aec8 rbops: phase-156 (2026-12-21T02:40:05Z)
+d816350 chore(release): bump minor v0.25.0 (phase-195)
+3cd0abd chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+6149eec rbops: phase-195 (2026-12-20T23:35:28Z)
+ M SURVEY.md
+ M docs/PERFORMANCE_HISTORY.md
+ A phases/phase-157/FINDINGS.md
+ A phases/phase-157/REPORT.md
+ M src/bytecode/vm.rs
+ M src/interpreter.rs
+ M src/runtime.rs
+ M src/stdlib.rs
+ M src/value.rs
+ A tests/phase_157_reuse_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && echo "=== value.rs diff ===" && git diff src/value.rs | head -400
+SURVEY.md                     |   8 +-
+ docs/PERFORMANCE_HISTORY.md   |  55 ++++
+ phases/phase-157/FINDINGS.md  |  24 ++
+ phases/phase-157/REPORT.md    |  68 +++++
+ src/bytecode/vm.rs            |  47 +++-
+ src/interpreter.rs            |  35 ++-
+ src/runtime.rs                |  91 ++++++
+ src/stdlib.rs                 |  42 +++
+ src/value.rs                  | 109 ++++++++
+ tests/phase_157_reuse_test.rs | 632 ++++++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 1084 insertions(+), 27 deletions(-)
+=== value.rs diff ===
+diff --git a/src/value.rs b/src/value.rs
+index 793a4d0..0e2fc82 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -1217,6 +1217,101 @@ impl SmallList {
+         };
+         self.repr = Self::heap_repr(Shared::new_typed(grown, TYPE_LIST));
+     }
++
++    /// The heap item buffer, when this list is backed by one and this handle is
++    /// the only owner of it.
++    ///
++    /// This is the Perceus uniqueness query a transformation asks before it
++    /// rewrites an item: one header load answers whether the buffer may be
++    /// written in place or has to be copied for another binding first. An
++    /// inline list answers `None`; its slots are the list's own storage, so a
++    /// transformation rewrites them without a buffer to hand out.
++    fn unique_buffer(&mut self) -> Option<&mut Vec<Value>> {
++        if !self.is_heap() {
++            return None;
++        }
++        let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
++        if !items.is_unique() {
++            return None;
++        }
++        Shared::get_mut(items)
++    }
++
++    /// Appends `value`, reusing the buffer when this handle is its only owner.
++    ///
++    /// This is the consuming form of [`SmallList::push`]: the caller owns the
++    /// list, so a buffer nobody else holds is grown in place and a shared one
++    /// is copied by [`Shared::make_mut`] before the write.
++    pub fn into_pushed(mut self, value: Value) -> Self {
++        self.push(value);
++        self
++    }
++
++    /// Reverses the items, reusing the buffer when this handle is its only
++    /// owner.
++    ///
++    /// A shared list copies first, so the order another binding sees is its
++    /// own. An inline list reverses its slots through a fresh inline list —
++    /// there is no heap buffer to allocate either way.
++    pub fn into_reversed(mut self) -> Self {
++        let rewritten = match self.unique_buffer() {
++            Some(items) => {
++                items.reverse();
++                true
++            }
++            None => false,
++        };
++        if rewritten {
++            return self;
++        }
++        Self::from_values(self.as_slice().iter().rev().cloned())
++    }
++
++    /// Keeps the first `count` items, reusing the buffer when this handle is
++    /// its only owner.
++    ///
++    /// A count at or past the length answers the list unchanged, so a unique
++    /// buffer is handed back without being touched. A shared list copies its
++    /// kept prefix, leaving the other binding's items where they are.
++    pub fn into_taken(mut self, count: usize) -> Self {
++        if count >= self.len() {
++            return self;
++        }
++        let rewritten = match self.unique_buffer() {
++            Some(items) => {
++                items.truncate(count);
++                true
++            }
++            None => false,
++        };
++        if rewritten {
++            return self;
++        }
++        Self::from_values(self.as_slice().iter().take(count).cloned())
++    }
++
++    /// Drops the first `count` items, reusing the buffer when this handle is
++    /// its only owner.
++    ///
++    /// A count of zero answers the list unchanged. A shared list copies the
++    /// items it keeps, so the other binding still holds the ones dropped here.
++    pub fn into_skipped(mut self, count: usize) -> Self {
++        if count == 0 {
++            return self;
++        }
++        let rewritten = match self.unique_buffer() {
++            Some(items) => {
++                let drop = count.min(items.len());
++                items.drain(..drop).for_each(std::mem::drop);
++                true
++            }
++            None => false,
++        };
++        if rewritten {
++            return self;
++        }
++        Self::from_values(self.as_slice().iter().skip(count).cloned())
++    }
+ }
+ 
+ impl Clone for SmallList {
+@@ -1478,6 +1573,20 @@ impl Value {
+         }))
+     }
+ 
++    /// The items of this list, moved out of the handle.
++    ///
++    /// When this value holds the only handle to its variant the items move
++    /// without copying, so a caller that consumed a list — a transformation
++    /// the VM owns the only handle to — reaches the buffer without allocating.
++    /// When another binding still shares it the items are cloned, which is the
++    /// copy-on-write rule.
++    pub fn into_list(self) -> Option<SmallList> {
++        match self.into_kind() {
++            ValueKind::List(items) => Some(items),
++            _ => None,
++        }
++    }
++
+     /// Appends `value` to this list if it is a list, growing the storage in
+     /// place when this value holds the only handle to it and copying it when it
+     /// does not.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff src/runtime.rs src/stdlib.rs src/interpreter.rs src/bytecode/vm.rs
+diff --git a/src/bytecode/vm.rs b/src/bytecode/vm.rs
+index 0c84702..66ac38c 100644
+--- a/src/bytecode/vm.rs
++++ b/src/bytecode/vm.rs
+@@ -3963,14 +3963,20 @@ impl BytecodeVm {
+     fn call(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
+         let name = self.constant_text(instruction.arg)?;
+         let args = self.pop_n(instruction.aux)?;
+-        self.call_named(&name, &args, frame, false)
++        self.call_owned(&name, args, frame, false)
+     }
+ 
+     /// Calls `name`, which is either a builtin or a declared function.
+-    fn call_named(
++    ///
++    /// The arguments are owned: a `CALL` popped them off the stack, so no
++    /// caller keeps a handle to them. A list transformation can therefore take
++    /// the handle it was given and rewrite the buffer in place when it is the
++    /// only owner. See [`crate::stdlib::builtin_for_owned`] for the entry
++    /// point that does it.
++    fn call_owned(
+         &mut self,
+         name: &str,
+-        args: &[Value],
++        mut args: Vec<Value>,
+         frame: usize,
+         from_module: bool,
+     ) -> Result<()> {
+@@ -3981,7 +3987,7 @@ impl BytecodeVm {
+             .local_function(name)
+             .or_else(|| self.global_function(name))
+         {
+-            self.call_function(name, &function, args, None)?;
++            self.call_function(name, &function, &args, None)?;
+             self.advance(frame);
+             return Ok(());
+         }
+@@ -3992,7 +3998,7 @@ impl BytecodeVm {
+             // as it did before the utilities were stored under this name; only a
+             // call with nothing declared behind it is refused.
+             if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
+-                self.call_function(name, &function, args, None)?;
++                self.call_function(name, &function, &args, None)?;
+                 self.advance(frame);
+                 return Ok(());
+             }
+@@ -4007,7 +4013,7 @@ impl BytecodeVm {
+         // refused the same way and in the same place.
+         if name == "append" {
+             let span = self.span();
+-            let target = runtime::append_target(span, args)?;
++            let target = runtime::append_target(span, &args)?;
+             if self.module_depth == 0 {
+                 self.refuse_constant_rebind(target)?;
+             }
+@@ -4020,7 +4026,7 @@ impl BytecodeVm {
+         // not language names, so they are answered here rather than registered
+         // as builtins a program could call.
+         if name == crate::stdlib::LRU_CACHE_DECLARE {
+-            let kinds = Value::kinds(args);
++            let kinds = Value::kinds(&args);
+             let [ValueKind::Text(declared), ValueKind::Number(capacity)] = kinds.as_slice() else {
+                 return Err(Error::Runtime(
+                     "lru_cache declaration requires a name and a capacity".to_string(),
+@@ -4066,7 +4072,7 @@ impl BytecodeVm {
+         // type rather than bound to a name, so this carries the object and the
+         // method as well as the capacity.
+         if name == crate::stdlib::LRU_CACHE_DECLARE_METHOD {
+-            let kinds = Value::kinds(args);
++            let kinds = Value::kinds(&args);
+             let [ValueKind::Text(object), ValueKind::Text(method), ValueKind::Number(capacity)] =
+                 kinds.as_slice()
+             else {
+@@ -4118,7 +4124,7 @@ impl BytecodeVm {
+         // VM asks the same `stdlib::list_operation` before its own call into
+         // `stdlib::builtin`; see [`crate::interpreter::Vm::call`].
+         if let Some(operation) = crate::stdlib::list_operation(name) {
+-            let [first, rest @ ..] = args else {
++            let [first, rest @ ..] = args.as_slice() else {
+                 return Err(Error::Runtime(
+                     format!("{operation} requires a list and a function"),
+                     self.span(),
+@@ -4160,11 +4166,28 @@ impl BytecodeVm {
+         }
+         // The same single resolver the tree-walker uses, so the two engines
+         // cannot disagree about which names exist. See `stdlib::builtin`.
++        //
++        // Its owning form is asked first: a `CALL` handed over the arguments it
++        // popped, so a list transformation can reuse the buffer when this call
++        // holds the only handle to it instead of copying it for a borrowed
++        // argument that the caller still owns. Every other name falls through to
++        // the resolver unchanged.
++        if let Some(value) = crate::stdlib::builtin_for_owned(
++            self.profile,
++            self.span(),
++            name,
++            &mut args,
++            self.get_var(name).is_some(),
++        )? {
++            self.push(value);
++            self.advance(frame);
++            return Ok(());
++        }
+         if let Some(value) = crate::stdlib::builtin_for_with_user_binding(
+             self.profile,
+             self.span(),
+             name,
+-            args,
++            &args,
+             self.get_var(name).is_some(),
+         )? {
+             self.push(value);
+@@ -4173,7 +4196,7 @@ impl BytecodeVm {
+         }
+         match (self.get_var(name)).kind() {
+             Some(ValueKind::Function(function)) => {
+-                self.call_function(name, &function, args, None)?;
++                self.call_function(name, &function, &args, None)?;
+                 self.advance(frame);
+                 Ok(())
+             }
+@@ -4330,7 +4353,7 @@ impl BytecodeVm {
+                     self.span(),
+                 ));
+             }
+-            return self.call_named(&qualified, &args, frame, true);
++            return self.call_owned(&qualified, args, frame, true);
+         };
+         let Some(ValueKind::Function(function)) = (object.methods.get(method).cloned()).kind()
+         else {
+diff --git a/src/interpreter.rs b/src/interpreter.rs
+index 019f456..21e11e4 100644
+--- a/src/interpreter.rs
++++ b/src/interpreter.rs
+@@ -3353,7 +3353,7 @@ impl Vm {
+             Expr::Call { name, args } => {
+                 let arg_values: Result<Vec<Value>> =
+                     args.iter().map(|a| self.evaluate(a)).collect();
+-                self.call(name, &arg_values?, false)
++                self.call(name, arg_values?, false)
+             }
+             Expr::MethodCall {
+                 receiver,
+@@ -3469,13 +3469,13 @@ impl Vm {
+         runtime::unary_op(self.span(), op, value)
+     }
+ 
+-    fn call(&mut self, name: &str, args: &[Value], from_module: bool) -> Result<Value> {
++    fn call(&mut self, name: &str, mut args: Vec<Value>, from_module: bool) -> Result<Value> {
+         // A function the program declared in a live scope is the meaning of
+         // this name, exactly as it is for a read of it. Asking the builtins
+         // first would let a standard-library function answer a call the
+         // program wrote — see [`Vm::local_function`].
+         if let Some(function) = self.local_function(name) {
+-            return self.call_user_function(name, &function, args);
++            return self.call_user_function(name, &function, &args);
+         }
+         if !from_module && stdlib::is_module_only_builtin(name) {
+             // The internal module-only name is not part of the flat surface, but
+@@ -3484,7 +3484,7 @@ impl Vm {
+             // as it did before the utilities were stored under this name; only a
+             // call with nothing declared behind it is refused.
+             if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
+-                return self.call_user_function(name, &function, args);
++                return self.call_user_function(name, &function, &args);
+             }
+             return Err(Error::Runtime(
+                 format!("Unknown function '{}'", name),
+@@ -3510,7 +3510,7 @@ impl Vm {
+         // `runtime::builtin` does not have; every other builtin is asked first.
+         if name == "append" {
+             let span = self.span();
+-            let target = runtime::append_target(span, args)?;
++            let target = runtime::append_target(span, &args)?;
+             runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
+             return Ok(Value::Nothing());
+         }
+@@ -3525,9 +3525,9 @@ impl Vm {
+         // Asking the resolver first would turn a working call into a refusal.
+         if let Some(operation) = stdlib::list_operation(name) {
+             return match operation {
+-                "map" => self.map_builtin(args),
+-                "filter" => self.filter_builtin(args),
+-                "reduce" => self.reduce_builtin(args),
++                "map" => self.map_builtin(&args),
++                "filter" => self.filter_builtin(&args),
++                "reduce" => self.reduce_builtin(&args),
+                 _ => Err(Error::Runtime(
+                     format!("Unknown function '{}'", name),
+                     self.span(),
+@@ -3535,17 +3535,30 @@ impl Vm {
+             };
+         }
+ 
++        // The arguments were evaluated into a vector this call owns, so the
++        // owning entry point can hand their handles over and a list
++        // transformation can rewrite its buffer in place when this call holds
++        // the only handle to it. See [`crate::stdlib::builtin_for_owned`].
++        if let Some(value) = stdlib::builtin_for_owned(
++            self.profile,
++            self.span(),
++            stdlib::resolve(name),
++            &mut args,
++            self.get_var(name).is_some(),
++        )? {
++            return Ok(value);
++        }
+         if let Some(value) = stdlib::builtin_for_with_user_binding(
+             self.profile,
+             self.span(),
+             stdlib::resolve(name),
+-            args,
++            &args,
+             self.get_var(name).is_some(),
+         )? {
+             return Ok(value);
+         }
+         match (self.get_var(name)).kind() {
+-            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, args),
++            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, &args),
+             _ => Err(Error::Runtime(
+                 format!("Unknown function '{}'", name),
+                 self.span(),
+@@ -3814,7 +3827,7 @@ impl Vm {
+                         self.span(),
+                     ));
+                 }
+-                return self.call(&qualified, &args, true);
++                return self.call(&qualified, args, true);
+             }
+         };
+ 
+diff --git a/src/runtime.rs b/src/runtime.rs
+index c9b0d3a..0e074d7 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -4059,6 +4059,97 @@ fn bytes_write(
+     Ok(Value::list(items))
+ }
+ 
++/// [`builtin`] for a caller that owns its arguments, so a list transformation
++/// can rewrite the buffer it was handed instead of copying it first.
++///
++/// [`builtin`] takes a `&[Value]`, and a borrow is exactly what makes Perceus
++/// reuse impossible: the caller keeps a handle for the length of the call, so
++/// the list is shared with it and every transformation has to copy. A bytecode
++/// `CALL` pops its arguments into an owned vector, so it can hand the handles
++/// over. Only the four names whose answer is the transformed list are answered
++/// here; the capability guard and the module sub-dispatchers run first, just
++/// as they do in [`builtin`], and every argument shape the four names refuse —
++/// a wrong arity, a non-list, a count that is not a number of items — falls
++/// back to [`builtin`] with its arguments intact, so the refusal wording is
++/// the one definition the borrowed path gives.
++pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Option<Value>> {
++    if !matches!(name, "push" | "reverse" | "take" | "skip") {
++        return Ok(None);
++    }
++    // The capability sandbox and the module sub-dispatchers run before the
++    // four fast-path answers, exactly as they do in [`builtin`]. Otherwise a
++    // sandboxed call or a future `matrix.reverse` / `statistics.take` could be
++    // shadowed by the owned path without the guard noticing.
++    crate::capability::guard(name, args.as_slice(), span)?;
++    if let Some(value) = crate::statistics::builtin(span, name, args.as_slice())? {
++        return Ok(Some(value));
++    }
++    if let Some(value) = decimal_builtin(span, name, args.as_slice())? {
++        return Ok(Some(value));
++    }
++    if let Some(value) = bigint_builtin(span, name, args.as_slice())? {
++        return Ok(Some(value));
++    }
++    if let Some(value) = crate::matrix::builtin(span, name, args.as_slice())? {
++        return Ok(Some(value));
++    }
++    match name {
++        "push" => {
++            if args.len() >= 2 && matches!(args[0].kind(), ValueKind::List(_)) {
++                // Taking the handles out of the vector rather than replacing
++                // them with a placeholder is what keeps the reuse allocation
++                // free: a placeholder `Value` is a fresh node of its own. The
++                // kind was checked first, so `into_list` cannot fail; if it
++                // somehow did, report the refusal directly rather than fall
++                // back to `builtin` with a drained argument vector.
++                let list = args.remove(0);
++                let value = args.remove(0);
++                let Some(items) = list.into_list() else {
++                    return Err(Error::Runtime(
++                        "push requires a list and a value".to_string(),
++                        span,
++                    ));
++                };
++                return Ok(Some(Value::List(items.into_pushed(value))));
++            }
++        }
++        "reverse" => {
++            if args.len() == 1 && matches!(args[0].kind(), ValueKind::List(_)) {
++                let list = args.remove(0);
++                let Some(items) = list.into_list() else {
++                    return Err(Error::Runtime(
++                        "reverse requires one list".to_string(),
++                        span,
++                    ));
++                };
++                return Ok(Some(Value::List(items.into_reversed())));
++            }
++        }
++        _ => {
++            if let [ValueKind::List(_), ValueKind::Number(count)] = Value::kinds(args).as_slice() {
++                // The count is validated before the list is taken, so a refused
++                // count leaves the arguments as they were for the refusal
++                // [`builtin`] gives below.
++                let count = iteration_count(name, *count, span)?;
++                let list = args.remove(0);
++                let Some(items) = list.into_list() else {
++                    return Err(Error::Runtime(
++                        format!("{name} requires a list and a number"),
++                        span,
++                    ));
++                };
++                let items = if name == "take" {
++                    items.into_taken(count)
++                } else {
++                    items.into_skipped(count)
++                };
++                return Ok(Some(Value::List(items)));
++            }
++        }
++    }
++    builtin(span, name, args)
++}
++
+ /// Every function that is not a user-defined one, in the one place both VMs
+ /// reach for.
+ ///
+diff --git a/src/stdlib.rs b/src/stdlib.rs
+index 18713a5..a49321c 100644
+--- a/src/stdlib.rs
++++ b/src/stdlib.rs
+@@ -1504,6 +1504,48 @@ pub fn builtin_for_with_user_binding(
+     // A module member is answered under its bare builtin name, so `text.uppercase`
+     // and `uppercase` are one function rather than two.
+     let name = resolve(name);
++    resolve_builtin(span, name, args)
++}
++
++/// [`builtin_for_with_user_binding`] for a caller that owns its arguments.
++///
++/// A bytecode `CALL` pops its arguments into an owned vector, so it can hand
++/// the handles over instead of lending them. That is what lets a list
++/// transformation rewrite the buffer it was given when the handle is its only
++/// owner: a caller that keeps a borrow through the call always shares the list
++/// with it, so the transformation would have to copy. The profile rule is the
++/// same one [`builtin_for_with_user_binding`] applies, and every name the
++/// owned path does not answer is answered by the shared dispatch, which is the
++/// single definition of each builtin.
++pub fn builtin_for_owned(
++    profile: StdlibProfile,
++    span: crate::error::Span,
++    name: &str,
++    args: &mut Vec<Value>,
++    user_binds_name: bool,
++) -> crate::error::Result<Option<Value>> {
++    if let Some(module) = builtin_module(name) {
++        if let Some(message) = profile_module_error(profile, module) {
++            if user_binds_name {
++                return Ok(None);
++            }
++            return Err(crate::error::Error::Runtime(message, span));
++        }
++    }
++    let name = resolve(name);
++    if let Some(value) = crate::runtime::builtin_owned(span, name, args)? {
++        return Ok(Some(value));
++    }
++    resolve_builtin(span, name, args)
++}
++
++/// The builtin dispatch below the profile check, shared by the borrowing and
++/// the owning entry points.
++fn resolve_builtin(
++    span: crate::error::Span,
++    name: &str,
++    args: &[Value],
++) -> crate::error::Result<Option<Value>> {
+     if let Some(value) = crate::runtime::builtin(span, name, args)? {
+         return Ok(Some(value));
+     }
+> build · deepseek-v4.1-flash-free
+[91m[1mError: [0mFree usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
