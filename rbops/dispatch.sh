@@ -1556,7 +1556,7 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
         --dir "$PROJECT_DIR" --agent reviewer --title "rbops-review-${phase}-${round}"
 
     local rc_round=$?
-    if [ "$rc_round" = "75" ] || [ "$rc_round" = "76" ]; then
+    if [ "$rc_round" = "75" ] || [ "$rc_round" = "76" ] || { [ "$rc_round" -ne 0 ] && infra_failure "$LOG_DIR/$phase.review.$round.log"; }; then
       log "review round $round: model chain unusable (exit $rc_round) — deferring, no attempt consumed"
       defer_phase "$phase" "model chain unusable in review round $round"
       local rc=$?
@@ -1654,10 +1654,17 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
 
     if [ "$blocking" -gt 0 ]; then
       if [ "$round" -ge "$verify_round" ]; then
-        touch "$(marker "$phase" .blocked)"
-        log "$phase BLOCKED - verification round still finds blocking findings"
+        bump "$phase" .attempts
+        local va; va="$(read_n "$phase" .attempts)"
+        if [ "$va" -ge "$MAX_ATTEMPTS" ]; then
+          touch "$(marker "$phase" .blocked)"
+          log "$phase BLOCKED - verification round still finds blocking findings (attempt $va/$MAX_ATTEMPTS)"
+          stop_checkpoint_loop
+          return 3
+        fi
+        log "$phase verification round still finds blocking findings (attempt $va/$MAX_ATTEMPTS) — retrying"
         stop_checkpoint_loop
-        return 3
+        return 1
       fi
       log "review round $round: $blocking blocking finding(s) - fixing"
     elif [ "$has_clean" -gt 0 ]; then
