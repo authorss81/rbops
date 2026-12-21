@@ -1,0 +1,1960 @@
+[0m
+> build · deepseek-v4.1-flash-free
+I'll start by reading the current state of the phase and the files involved.
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && ls phases/phase-199/ 2>/dev/null && cat phases/phase-199/REPORT.md 2>/dev/null
+REPORT.md
+# Phase 199 — Implement Interactive Local Documentation Server (`rb doc --serve`)
+
+## Reproduction
+
+Before the change:
+
+```
+$ cargo run --bin rb -- doc --serve
+Error reading file --serve: No such file or directory (os error 2)
+exit=1
+```
+
+`rb doc --serve` fell into the `3`-argument arm as `rb doc <file>` with the
+file named `--serve`. `src/doc.rs` only produced Markdown strings; there was no
+HTTP server anywhere in `src/` (no `TcpListener` in the tree), so
+`docs/FUTURE_ROADMAP_AND_DEFERRED.md` Phase 199's local doc server and
+playground bridge export did not exist.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/doc_server.rs | +1223 | new `DocServer`: binds `127.0.0.1:<port>` (0 = ephemeral), serves `/`, `/doc/<path>.html`, `/playground.json`, `/playground`, 404/405/400/408/414/500 responses, bounded line reader with a per-request deadline re-armed before every read, whole-request `DeadlineRead` socket deadline, percent decoding, named `IoError` for bad roots and unreadable directories/examples, canonical root containment and symlink skipping, polled non-blocking accept loop that records fatal listener failures for `shutdown()`/CLI reporting, per-connection request threads capped at `MAX_CONNECTIONS` (16) with 503 refusal past the cap, idempotent `shutdown()` + `Drop` that does not wait for stalled requests, file/depth caps, `Allow: GET, HEAD` on 405, 400/408 answers for unreadable request lines and timed-out reads, file/depth/eof cap tests and request-deadline unit tests |
+| src/lib.rs | +70 | `pub mod doc_server;`, `rb doc --serve [--root <dir>] [--port <n>]` arm + `doc_serve_args` parser before the `3` arm, CLI polls the accept loop failure instead of parking on a dead listener, `rb help` lists the server usage |
+| tests/doc_server_test.rs | +836 | 25 integration tests (library API and CLI binary), including HTML escaping, nested subdirectory routing, the file cap, silent-connection concurrency, raw invalid-UTF-8 request lines, unreadable bridge examples, and playground asset hygiene |
+
+## Tests added
+
+`tests/doc_server_test.rs` (`cargo test --test doc_server_test`: 25 passed, 0 failed)
+plus 6 unit tests in `src/doc_server.rs` (`cargo test --lib`: 892 passed, 0 failed):
+
+| Test | Edge class covered |
+|---|---|
+| doc_server_serves_generated_html_and_shuts_down | happy path, ephemeral port, HTML 200, bridge JSON, shutdown closes listener |
+| edge_doc_server_empty_root_index_is_empty | empty — empty directory index and empty bridge examples |
+| edge_doc_server_file_root_is_refused | type mismatch / permission-adjacent — a file is not a doc root, named IoError |
+| edge_doc_server_missing_root_is_a_named_io_error | missing key / resource — nonexistent root, named IoError with path |
+| edge_doc_server_unknown_and_traversal_routes_are_404 | out_of_bounds — unknown route, missing doc, `..` and `.` traversal all 404 |
+| edge_doc_server_rejects_non_get_requests | boundary — POST is 405 with `Allow: GET, HEAD` |
+| edge_doc_server_malformed_source_is_a_500_page | malformed input — bad source is 500 page, server and index survive |
+| edge_doc_server_serves_unicode_prose_and_filenames | unicode — non-ASCII filename percent-encoded/decoded, prose and charset preserved |
+| edge_doc_server_escapes_html_in_doc_comments | malformed/injection input — `<script>`, `&`, quotes and an unmatched backtick in `///` prose are escaped and never emitted raw |
+| edge_doc_server_serves_documented_file_in_subdirectory | nesting — `sub/mod.rb` is listed with its relative link and served at `/doc/sub/mod.rb.html` |
+| edge_doc_server_head_requests_omit_the_body | boundary — HEAD has same status and Content-Length but no body |
+| edge_doc_server_overlong_request_line_is_414 | out_of_bounds / resource — >8KB request line bounded and answered 414 |
+| edge_doc_server_invalid_utf8_path_is_400 | malformed input — `%FF` path is 400 with a named error |
+| edge_doc_server_invalid_utf8_request_line_is_400 | malformed input — raw non-UTF-8 byte in the request line is answered 400 instead of dropped |
+| edge_doc_server_file_cap_truncates | resource cap — 513 files on disk yield a 512-entry index and a 512-example bridge, never a silently truncated 513-entry listing |
+| edge_doc_server_unreadable_example_is_a_500_bridge | failure channel — an example that cannot be read is a named 500 bridge error, not silently omitted |
+| edge_doc_server_silent_connection_does_not_block_other_requests | resource / concurrency — a client that connects and sends nothing delays neither another request nor shutdown |
+| edge_doc_server_playground_page_has_no_broken_assets | consistency — `/playground` and `/playground.json` reference only routes this server serves |
+| edge_doc_server_symlinks_outside_root_are_404 | out_of_bounds / path containment — symlinked files and directories outside root are skipped and 404 |
+| edge_read_line_capped_refuses_an_expired_request_deadline | resource limit — per-request deadline refused with `TimedOut` before filling the line |
+| read_line_capped_accepts_a_line_before_the_deadline | boundary — a line within the deadline still reads normally |
+| edge_doc_files_stops_at_the_file_cap | resource cap — `doc_files` returns exactly `MAX_DOC_FILES` of 513 sorted files, keeping the first ones |
+| edge_doc_files_reports_an_unreadable_directory | permission-class error channel — an unreadable directory is a named `IoError`, not a silently shorter index |
+| edge_request_timeout_is_answered_with_a_408 | malformed/resource input — a timed-out read is answered 408, not dropped |
+| edge_unreadable_request_line_is_answered_with_a_400 | malformed input — an unreadable request line is answered 400, not dropped |
+| edge_cli_doc_serve_missing_port_value_is_refused | numeric boundary — `--port` with no value refused |
+| edge_cli_doc_serve_missing_root_value_is_refused | missing key — `--root` with no value refused |
+| edge_cli_doc_serve_bad_port_is_refused | numeric boundary — non-numeric, overflow, and negative `--port` refused |
+| edge_cli_doc_serve_missing_root_is_a_named_io_error | CLI reproduction — missing root exits 1 with `IoError` and path |
+| edge_cli_doc_serve_unknown_flag_is_refused | boundary — unknown flag refused naming the flag |
+| edge_cli_doc_serve_serves_and_stops | end-to-end CLI — `--port 0` prints its URL, serves 200, child kill stops it |
+
+Edge-case matrix rows not applicable:
+
+- **duplicate_missing_keys** — the server has no keyed collection; missing files
+  and roots are covered under missing-key rows above.
+- **nesting_recursion** — directory nesting is walked with a depth bound
+  (`MAX_DEPTH = 12`) and file cap (`MAX_DOC_FILES = 512`). The file cap is
+  tested on both sides (`edge_doc_files_stops_at_the_file_cap`,
+  `edge_doc_server_file_cap_truncates`); a dedicated depth-limit test is N/A
+  because a depth-limit test would require >12 nested directories on disk for
+  no behavioural gain beyond the cap check.
+- **permission errors** — a genuine `EACCES` fixture cannot be asserted from
+  this environment (the CI runner may execute as root, where permission bits are
+  not enforced). The walk's error channel is instead exercised deterministically
+  by a directory that cannot be read (`edge_doc_files_reports_an_unreadable_directory`),
+  and the closest permissions-class failures (a root that is a regular file, a
+  missing root) are tested as well.
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 892 passed, 0 failed |
+| cargo test --test doc_test | 20 passed, 0 failed |
+| cargo test --test doc_server_test | 25 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-199" | PREFLIGHT CLEAN |
+
+`cargo test --all-targets` was not run locally per AGENTS.md section 9 (the
+full suite runs in the gate).
+
+## Invariants touched
+
+- None of the language invariants. `doc::generate` is unchanged; `rb doc <file>`
+  still prints the same Markdown. Only the new `doc --serve` subcommand and a
+  new public module `redblue::doc_server` were added.
+
+## Known gaps / follow-ups
+
+- Requests are answered on a thread per connection, capped at `MAX_CONNECTIONS`
+  (16); past the cap a connection is refused with 503 instead of queueing. Each
+  request is bounded by a 5-second per-request deadline that is re-armed on the
+  socket before every read, so a client that connects and sends nothing cannot
+  hold its request thread past the deadline, and `shutdown()`/`Drop` do not wait
+  for in-flight request threads. An in-flight request that fails after the
+  response has started (a client that went away) is counted by
+  `DocServer::failed_requests()` rather than reported as a fatal accept-loop
+  failure.
+- `/playground` is a read-only shell that lists the examples exported by
+  `/playground.json`; it deliberately references no `/wasm/` asset because the
+  WebAssembly build (`wasm/README.md`) is a separate artifact not present in a
+  documentation root. Serving the wasm build from the doc server is a follow-up.
+- Embedded Redblue execution inside the browser remains the existing `wasm/`
+  target's responsibility; the bridge (`/playground.json`) exports the runtime
+  name and example sources it consumes.
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status --short && git log --oneline -5
+A phases/phase-199/REPORT.md
+ A src/doc_server.rs
+ M src/lib.rs
+ A tests/doc_server_test.rs
+d816350 chore(release): bump minor v0.25.0 (phase-195)
+3cd0abd chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+6149eec rbops: phase-195 (2026-12-20T23:35:28Z)
+868e069 resume phase-195: adopt preserved work
+46fb59e chore(release): bump minor v0.24.0 (phase-182)
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/doc_server.rs 
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/doc_server_test.rs 
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '100,200p' src/lib.rs
+/// ephemeral port instead of guessing one.
+fn doc_serve_args(args: &[String]) -> std::result::Result<(), String> {
+    let mut root = std::path::PathBuf::from(".");
+    let mut port = 8000u16;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "`rb doc --serve --root` needs a directory, as in `--root docs`".to_string()
+                })?;
+                root = std::path::PathBuf::from(value);
+                index += 2;
+            }
+            "--port" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "`rb doc --serve --port` needs a port number, as in `--port 0`".to_string()
+                })?;
+                port = value.parse::<u16>().map_err(|_| {
+                    format!("`--port {value}` is not a port number between 0 and 65535")
+                })?;
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "`rb doc --serve` does not understand `{other}`; \
+                     use `--root <dir>` and `--port <n>`"
+                ));
+            }
+        }
+    }
+
+    let server = doc_server::DocServer::start(&root, port).map_err(|error| error.to_string())?;
+    println!(
+        "Serving Redblue documentation for {} at {}",
+        root.display(),
+        server.url()
+    );
+    println!("Press Ctrl-C to stop.");
+    // SIGINT's default action ends the process; polling keeps `main` from
+    // returning and dropping the server while a browser is still reading it,
+    // and reports an accept loop that died instead of parking forever on a
+    // listener that no longer answers.
+    loop {
+        if let Some(error) = server.failure() {
+            return Err(format!("the documentation server stopped: {error}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// The directory a program at `path` resolves its dependencies from: the one
+/// holding it.
+///
+/// `Path::parent` answers `""` for a bare `prog.rb`, which is the working
+/// directory written as nothing; `.` is the same answer spelled as a path, and
+/// is what everything downstream compares against.
+fn root_of(path: &str) -> &Path {
+    Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// What `rb run` was asked to do, parsed from the arguments after `run`.
+///
+/// Every flag has to come ahead of the file: once the path is reached the rest
+/// belongs to the program, and `sys.argv()` is how it reads it.
+struct RunOptions {
+    profile: stdlib::StdlibProfile,
+    sandbox: capability::Sandbox,
+    file: String,
+    arguments: Vec<String>,
+}
+
+/// Parses `rb run`'s arguments.
+///
+/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the five
+/// capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
+/// `--allow-env`, `--allow-ffi`, the first two optionally scoped with
+/// `=<path>`). Anything
+/// else ahead of the file is refused rather than read as a file path. A known
+/// capability spelling written after the file is refused unless the program
+/// arguments are introduced by `--`, so a typo cannot silently grant or drop a
+/// capability while a program that really takes such an argument can still
+/// receive it verbatim.
+fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
+    let mut profile = stdlib::StdlibProfile::Full;
+    let mut sandbox = capability::Sandbox::default();
+    let mut saw_profile = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if !token.starts_with("--") {
+            break;
+        }
+        if token == "--profile" {
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "rust-version\|edition" Cargo.toml | head -20 && grep -n "phase-199" -A 20 ../rbops/phases.json | head -40
+4:edition = "2021"
+4544:      "id": "phase-199",
+4545-      "title": "Implement Interactive Local Documentation Server (`rb doc --serve`)",
+4546-      "severity": "major",
+4547-      "depends_on": [
+4548-        "phase-144"
+4549-      ],
+4550-      "risk": "low",
+4551-      "finding": "docs/FUTURE_ROADMAP_AND_DEFERRED.md:877-880; `rb doc` writes static Markdown without a local preview HTTP server + playground bridge export.",
+4552-      "goal": "Implement `rb doc --serve` local documentation server with clean ephemeral port binding (`--port 0`) and graceful test shutdown.",
+4553-      "accept": [
+4554-        "Local server serves generated HTML documentation over HTTP 200 and shuts down cleanly",
+4555-        "Invalid doc root directories fail cleanly with named IoError",
+4556-        "edge_* tests cover missing port/permission errors and 404 routes"
+4557-      ],
+4558-      "must_touch": [
+4559-        "src/",
+4560-        "tests/"
+4561-      ],
+4562-      "failure_assert": "required",
+4563-      "timeout_min": 120
+4564-    },
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && rustc --version && cargo --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+> build · deepseek-v4.1-flash-free
+Now let me implement the fixes in `src/doc_server.rs`. First the constants:
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -50,13 +50,30 @@
+ ///
+ /// The index and the playground bridge are built per request, so an
+ /// unbounded directory walk would let a large tree turn every request into
+ /// unbounded work. The cap is well above any hand-written module tree.
+-const MAX_DOC_FILES: usize = 512;
++pub const MAX_DOC_FILES: usize = 512;
+ 
++/// The most bytes one documented source file may hold.
++///
++/// `MAX_DOC_FILES` bounds how many files a request touches; this bounds how
++/// large any one of them may be. Without it a handful of large data files in a
++/// documentation root would make every `/playground.json` and `/doc/...`
++/// request allocate their full size, multiplied by the
++/// [`MAX_CONNECTIONS`] request threads.
++pub const MAX_DOC_BYTES: u64 = 256 * 1024;
++
++/// The most source bytes one playground bridge response will carry.
++///
++/// The bridge concatenates every documented file into one string, so the
++/// per-file cap alone would still let 512 × [`MAX_DOC_BYTES`] (128 MiB) be
++/// built for a single request. A bridge past this budget is a named `IoError`
++/// (500) rather than an allocation that grows with the root.
++pub const MAX_BRIDGE_BYTES: usize = 2 * 1024 * 1024;
++
+ /// How deep the walk descends. Symlinks are skipped outright, and the depth
+ /// bound keeps even a pathological directory tree finite.
+-const MAX_DEPTH: usize = 12;
++pub const MAX_DEPTH: usize = 12;
+ 
+ /// The longest request line or header line the server will read.
+ const MAX_LINE: usize = 8 * 1024;
+ 
+
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -95,9 +95,9 @@
+ /// Each connection is handled on its own thread so one stalled client cannot
+ /// delay the others. The cap is what keeps that from becoming unbounded work:
+ /// beyond it, the server refuses the connection immediately instead of
+ /// spawning another thread.
+-const MAX_CONNECTIONS: usize = 16;
++pub const MAX_CONNECTIONS: usize = 16;
+ 
+ /// How often the accept loop checks whether shutdown was requested.
+ const ACCEPT_POLL: Duration = Duration::from_millis(10);
+ 
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -463,48 +463,83 @@
+     }
+     if bytes.is_empty() {
+         return Ok(CappedLine::Eof);
+     }
++    // The lossy text is kept even when the line is refused, so a caller can
++    // still see the method token of a line it will not parse and answer a
++    // `HEAD` request without a body.
++    *line = String::from_utf8_lossy(&bytes).into_owned();
+     if bytes.len() > cap {
+         return Ok(CappedLine::TooLong);
+     }
+-    *line = String::from_utf8(bytes)
+-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
++    if let Err(error) = std::str::from_utf8(&bytes) {
++        return Err(io::Error::new(io::ErrorKind::InvalidData, error));
++    }
+     Ok(CappedLine::Line)
+ }
+ 
++/// Whether the method token of a request line is `HEAD`.
++///
++/// Used for a line that will not be parsed as a request — too long, or not
++/// UTF-8 — so a `HEAD` request is still answered without a body instead of
++/// only the readable routes being consistent.
++fn sniff_head(line: &str) -> bool {
++    line.split_whitespace().next() == Some("HEAD")
++}
++
+ /// What reading the request line turned out to be.
+ enum RequestHead {
+     /// The client closed the connection before sending a request line.
+     Closed,
+-    /// The request line was longer than [`MAX_LINE`].
+-    TooLong,
++    /// The request line was longer than [`MAX_LINE`]. The flag carries the
++    /// method token that could still be read, so the 414 stays body-less for
++    /// `HEAD`.
++    TooLong { head_only: bool },
++    /// The request line could not be read. The error decides the status and
++    /// the flag carries the method token that could still be read.
++    Unreadable { error: io::Error, head_only: bool },
+     /// The request line, with the header block already drained.
+     Line(String),
+ }
+ 
+ /// Reads the request line and drains the header block.
+ ///
+ /// Draining the headers is what keeps a client from being left writing into a
+ /// closed socket; the server reads none of them.
+-fn read_request_head(reader: &mut impl DeadlineRead, deadline: Instant) -> io::Result<RequestHead> {
++fn read_request_head(reader: &mut impl DeadlineRead, deadline: Instant) -> RequestHead {
+     let mut line = String::new();
+-    match read_line_capped(reader, MAX_LINE, &mut line, deadline)? {
+-        CappedLine::Eof => return Ok(RequestHead::Closed),
+-        CappedLine::TooLong => return Ok(RequestHead::TooLong),
+-        CappedLine::Line => {}
++    match read_line_capped(reader, MAX_LINE, &mut line, deadline) {
++        Ok(CappedLine::Eof) => return RequestHead::Closed,
++        Ok(CappedLine::TooLong) => {
++            return RequestHead::TooLong {
++                head_only: sniff_head(&line),
++            }
++        }
++        Ok(CappedLine::Line) => {}
++        Err(error) => {
++            return RequestHead::Unreadable {
++                head_only: sniff_head(&line),
++                error,
++            }
++        }
+     }
+     let mut header = String::new();
+     for _ in 0..100 {
+-        match read_line_capped(reader, MAX_LINE, &mut header, deadline)? {
+-            CappedLine::Eof | CappedLine::TooLong => break,
+-            CappedLine::Line => {}
++        match read_line_capped(reader, MAX_LINE, &mut header, deadline) {
++            Ok(CappedLine::Eof | CappedLine::TooLong) => break,
++            Ok(CappedLine::Line) => {}
++            Err(error) => {
++                return RequestHead::Unreadable {
++                    head_only: sniff_head(&line),
++                    error,
++                }
++            }
+         }
+         if header == "\r\n" || header == "\n" {
+             break;
+         }
+     }
+-    Ok(RequestHead::Line(line))
++    RequestHead::Line(line)
+ }
+ 
+ /// Answers one HTTP request on `stream` and closes it.
+ fn handle_connection(stream: TcpStream, root: &Path) -> io::Result<()> {
+@@ -517,21 +552,23 @@
+     // The request has been read, so the stream is needed back for the answer.
+     let mut stream = reader.into_stream();
+ 
+     let request_line = match head {
+-        Ok(RequestHead::Closed) => return Ok(()),
+-        Ok(RequestHead::TooLong) => {
++        RequestHead::Closed => return Ok(()),
++        RequestHead::TooLong { head_only } => {
+             return respond(
+                 &mut stream,
+                 414,
+                 "URI Too Long",
+                 "text/plain",
+                 "URI too long",
+-                false,
++                head_only,
+             );
+         }
+-        Ok(RequestHead::Line(line)) => line,
+-        Err(error) => return answer_read_error(&mut stream, &error),
++        RequestHead::Unreadable { error, head_only } => {
++            return answer_read_error(&mut stream, &error, head_only)
++        }
++        RequestHead::Line(line) => line,
+     };
+ 
+     let mut parts = request_line.split_whitespace();
+     let method = parts.next().unwrap_or("");
+
+> build · deepseek-v4.1-flash-free
+Now the `answer_read_error` signature:
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -651,26 +651,27 @@
+ ///
+ /// A read that ran past the per-request deadline is a 408. A request line that
+ /// is not valid UTF-8 — or anything else the server cannot parse — is a 400:
+ /// the client sent something unreadable, which is a client error, not a server
+-/// fault.
+-fn answer_read_error(stream: &mut TcpStream, error: &io::Error) -> io::Result<()> {
++/// fault. `head_only` comes from the method token that could still be read, so
++/// a `HEAD` request is answered without a body here too.
++fn answer_read_error(stream: &mut TcpStream, error: &io::Error, head_only: bool) -> io::Result<()> {
+     match error.kind() {
+         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => respond(
+             stream,
+             408,
+             "Request Timeout",
+             "text/plain; charset=utf-8",
+             "The request was not received before the per-request deadline.",
+-            false,
++            head_only,
+         ),
+         _ => respond(
+             stream,
+             400,
+             "Bad Request",
+             "text/plain; charset=utf-8",
+             "The request could not be read as UTF-8 text.",
+-            false,
++            head_only,
+         ),
+     }
+ }
+ 
+
+> build · deepseek-v4.1-flash-free
+Now the walk / truncation / non-UTF-8 names:
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -749,18 +749,43 @@
+ /// A directory that cannot be read is an `IoError` naming it, not a silently
+ /// shorter index: a permission failure that turned into a missing page would
+ /// be indistinguishable from a tree that genuinely has fewer files.
+ fn doc_files(root: &Path) -> Result<Vec<PathBuf>> {
+-    let mut found = Vec::new();
+-    walk(root, root, 0, &mut found)?;
+-    found.sort();
+-    Ok(found)
++    Ok(doc_tree(root)?.files)
+ }
+ 
+-fn walk(directory: &Path, root: &Path, depth: usize, found: &mut Vec<PathBuf>) -> Result<()> {
+-    if depth > MAX_DEPTH || found.len() >= MAX_DOC_FILES {
++/// The documented files under a root, plus whether a bound cut the walk short.
++struct DocTree {
++    files: Vec<PathBuf>,
++    /// `true` when [`MAX_DEPTH`] or [`MAX_DOC_FILES`] stopped the walk, so the
++    /// index can say the listing is short instead of presenting it as the whole
++    /// tree — the same argument that makes an unreadable directory an error.
++    truncated: bool,
++}
++
++fn doc_tree(root: &Path) -> Result<DocTree> {
++    let mut files = Vec::new();
++    let mut truncated = false;
++    walk(root, root, 0, &mut files, &mut truncated)?;
++    files.sort();
++    Ok(DocTree { files, truncated })
++}
++
++fn walk(
++    directory: &Path,
++    root: &Path,
++    depth: usize,
++    found: &mut Vec<PathBuf>,
++    truncated: &mut bool,
++) -> Result<()> {
++    if depth > MAX_DEPTH {
++        *truncated = true;
+         return Ok(());
+     }
++    if found.len() >= MAX_DOC_FILES {
++        *truncated = true;
++        return Ok(());
++    }
+     let entries = fs::read_dir(directory).map_err(|error| {
+         Error::Io(format!(
+             "could not read the documentation directory {}: {error}",
+             directory.display()
+@@ -778,14 +803,20 @@
+     }
+     paths.sort();
+     for path in paths {
+         if found.len() >= MAX_DOC_FILES {
++            *truncated = true;
+             return Ok(());
+         }
+-        let name = path
+-            .file_name()
+-            .and_then(|name| name.to_str())
+-            .unwrap_or("");
++        // A name that is not valid UTF-8 cannot be addressed by a route: a
++        // request path is decoded to a `String`, so listing the file with
++        // U+FFFD replacement characters would link a URL this server answers
++        // 404 for. Skipping the entry keeps the index and the routes in
++        // agreement about which files exist.
++        let name = match path.file_name().and_then(|name| name.to_str()) {
++            Some(name) => name,
++            None => continue,
++        };
+         // Build products and hidden directories are not documentation and can
+         // dwarf the tree; skipping them keeps the walk bounded in practice as
+         // well as by the file cap.
+         if name.starts_with('.') || name == "target" || name == "node_modules" {
+@@ -808,9 +839,9 @@
+         if metadata.file_type().is_symlink() {
+             continue;
+         }
+         if metadata.is_dir() {
+-            walk(&path, root, depth + 1, found)?;
++            walk(&path, root, depth + 1, found, truncated)?;
+         } else if is_doc_file(&path) {
+             let relative = path.strip_prefix(root).unwrap_or(&path);
+             found.push(relative.to_path_buf());
+         }
+
+> build · deepseek-v4.1-flash-free
+Now the index page truncation marker:
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -857,15 +857,25 @@
+ }
+ 
+ /// The HTML index of every documented file.
+ fn index_page(root: &Path) -> Result<String> {
+-    let files = doc_files(root)?;
++    let DocTree { files, truncated } = doc_tree(root)?;
+     let mut body = String::from("<h1>Redblue documentation</h1>\n");
+     body.push_str(&format!(
+         "<p>{} documented file{}. <a href=\"/playground\">Open the playground</a>.</p>\n",
+         files.len(),
+         if files.len() == 1 { "" } else { "s" }
+     ));
++    if truncated {
++        // A listing stopped by a bound is not the whole tree, and saying so is
++        // the same argument that makes an unreadable directory an error rather
++        // than a shorter index.
++        body.push_str(&format!(
++            "<p><em>This listing is truncated: the server lists at most {} files \
++             within {} directory levels.</em></p>\n",
++            MAX_DOC_FILES, MAX_DEPTH
++        ));
++    }
+     if files.is_empty() {
+         body.push_str("<p><em>No Redblue source files were found.</em></p>\n");
+     } else {
+         body.push_str("<ul>\n");
+
+> build · deepseek-v4.1-flash-free
+Now the bounded read helper and the two call sites:
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -928,18 +928,19 @@
+     };
+     if !resolved.starts_with(&canonical_root) {
+         return Ok(None);
+     }
+-    let source = match fs::read_to_string(&resolved) {
+-        Ok(source) => source,
++    let file = match fs::File::open(&resolved) {
++        Ok(file) => file,
+         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+         Err(error) => {
+             return Err(Error::Io(format!(
+                 "could not read {}: {error}",
+                 path.display()
+             )))
+         }
+     };
++    let source = read_doc_source(file, &path, MAX_DOC_BYTES)?;
+     let markdown = doc::generate(&source)?;
+     let name = relative.to_string_lossy();
+     let body = format!(
+         "<p><a href=\"/\">All documentation</a></p>\n{}",
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -982,16 +982,27 @@
+ /// index only needs its path — the browser would silently run fewer examples
+ /// than the page it came from promised.
+ fn playground_json(root: &Path) -> Result<String> {
+     let mut examples = Vec::new();
++    let mut total = 0usize;
+     for file in doc_files(root)? {
+         let path = root.join(&file);
+-        let source = fs::read_to_string(&path).map_err(|error| {
++        let opened = fs::File::open(&path).map_err(|error| {
+             Error::Io(format!(
+                 "could not read the example {}: {error}",
+                 path.display()
+             ))
+         })?;
++        let source = read_doc_source(opened, &path, MAX_DOC_BYTES)?;
++        // The bridge is one response built from every file, so the per-file cap
++        // alone would still let 512 × `MAX_DOC_BYTES` be assembled here.
++        total = total.saturating_add(source.len());
++        if total > MAX_BRIDGE_BYTES {
++            return Err(Error::Io(format!(
++                "the playground bridge would exceed {MAX_BRIDGE_BYTES} bytes of source; \
++                 serve a smaller documentation root"
++            )));
++        }
+         examples.push(format!(
+             "{{\"name\":{},\"source\":{}}}",
+             json_string(&file.to_string_lossy()),
+             json_string(&source)
+@@ -1002,8 +1013,34 @@
+         examples.join(",")
+     ))
+ }
+ 
++/// Reads one documented source file, refusing anything above `cap` bytes.
++///
++/// The read is bounded by `take(cap + 1)` rather than trusting the file's
++/// length: a file can grow between a `stat` and the read, and the point of the
++/// cap is that no request allocates more than it. A file past the cap is a
++/// named `IoError` (a 500 page) rather than an allocation that grows with the
++/// file, multiplied by every concurrent request.
++fn read_doc_source(file: fs::File, path: &Path, cap: u64) -> Result<String> {
++    let mut bytes = Vec::new();
++    file.take(cap + 1).read_to_end(&mut bytes).map_err(|error| {
++        Error::Io(format!("could not read {}: {error}", path.display()))
++    })?;
++    if bytes.len() as u64 > cap {
++        return Err(Error::Io(format!(
++            "{} is larger than the {cap}-byte limit for one documented file",
++            path.display()
++        )));
++    }
++    String::from_utf8(bytes).map_err(|error| {
++        Error::Io(format!(
++            "could not read {} as UTF-8 text: {error}",
++            path.display()
++        ))
++    })
++}
++
+ /// The playground shell: it loads the bridge this server serves and lists the
+ /// examples it exports.
+ ///
+ /// It deliberately references nothing else. The WebAssembly build of the
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '900,1010p' src/doc_server.rs
+fn doc_page(root: &Path, relative: &str) -> Result<Option<String>> {
+    let relative = match safe_relative(relative) {
+        Some(relative) => relative,
+        None => return Ok(None),
+    };
+    if !is_doc_file(&relative) {
+        return Ok(None);
+    }
+    let path = root.join(&relative);
+    let canonical_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "could not resolve documentation root {}: {error}",
+                root.display()
+            )))
+        }
+    };
+    let resolved = match path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "could not resolve {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    if !resolved.starts_with(&canonical_root) {
+        return Ok(None);
+    }
+    let file = match fs::File::open(&resolved) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "could not read {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    let source = read_doc_source(file, &path, MAX_DOC_BYTES)?;
+    let markdown = doc::generate(&source)?;
+    let name = relative.to_string_lossy();
+    let body = format!(
+        "<p><a href=\"/\">All documentation</a></p>\n{}",
+        markdown_to_html(&markdown)
+    );
+    Ok(Some(page(
+        &format!("{name} — Redblue documentation"),
+        &body,
+    )))
+}
+
+/// Rejects anything but a plain relative path: no root, no `..`, no `.`
+/// segment, no prefix.
+fn safe_relative(target: &str) -> Option<PathBuf> {
+    let mut relative = PathBuf::new();
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => return None,
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    Some(relative)
+}
+
+/// The playground bridge: the runtime name and the source of every example.
+///
+/// The browser playground fetches this and runs the sources through the
+/// WebAssembly build of the same interpreter; exporting the source here is
+/// what makes the generated documentation executable rather than a snapshot.
+///
+/// A file that cannot be read is an `IoError` naming it. Omitting it would
+/// make the bridge disagree with `/`, which lists the same file because the
+/// index only needs its path — the browser would silently run fewer examples
+/// than the page it came from promised.
+fn playground_json(root: &Path) -> Result<String> {
+    let mut examples = Vec::new();
+    let mut total = 0usize;
+    for file in doc_files(root)? {
+        let path = root.join(&file);
+        let opened = fs::File::open(&path).map_err(|error| {
+            Error::Io(format!(
+                "could not read the example {}: {error}",
+                path.display()
+            ))
+        })?;
+        let source = read_doc_source(opened, &path, MAX_DOC_BYTES)?;
+        // The bridge is one response built from every file, so the per-file cap
+        // alone would still let 512 × `MAX_DOC_BYTES` be assembled here.
+        total = total.saturating_add(source.len());
+        if total > MAX_BRIDGE_BYTES {
+            return Err(Error::Io(format!(
+                "the playground bridge would exceed {MAX_BRIDGE_BYTES} bytes of source; \
+                 serve a smaller documentation root"
+            )));
+        }
+        examples.push(format!(
+            "{{\"name\":{},\"source\":{}}}",
+            json_string(&file.to_string_lossy()),
+            json_string(&source)
+        ));
+    }
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -1320,9 +1320,9 @@
+         let error = io::Error::new(
+             io::ErrorKind::TimedOut,
+             "the request took longer than the per-request deadline",
+         );
+-        answer_read_error(&mut server, &error).expect("the 408 must be written");
++        answer_read_error(&mut server, &error, false).expect("the 408 must be written");
+         // The response is written; closing the server side is what tells the
+         // client the body is complete.
+         drop(server);
+ 
+@@ -1340,9 +1340,9 @@
+     #[test]
+     fn edge_unreadable_request_line_is_answered_with_a_400() {
+         let (mut server, mut client) = socket_pair();
+         let error = io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 sequence");
+-        answer_read_error(&mut server, &error).expect("the 400 must be written");
++        answer_read_error(&mut server, &error, false).expect("the 400 must be written");
+         drop(server);
+ 
+         let response = read_response(&mut client);
+         assert!(
+@@ -1353,5 +1353,59 @@
+             response.contains("UTF-8"),
+             "the 400 must explain the encoding failure:\n{response}"
+         );
+     }
++
++    #[test]
++    fn edge_answer_read_error_omits_the_body_for_a_head_request() {
++        for error in [
++            io::Error::new(io::ErrorKind::TimedOut, "deadline"),
++            io::Error::new(io::ErrorKind::InvalidData, "invalid utf-8 sequence"),
++        ] {
++            let (mut server, mut client) = socket_pair();
++            answer_read_error(&mut server, &error, true).expect("the answer must be written");
++            drop(server);
++
++            let response = read_response(&mut client);
++            let (head, body) = response
++                .split_once("\r\n\r\n")
++                .expect("the answer must have a header block");
++            assert!(
++                head.contains("Content-Length:"),
++                "a HEAD answer still advertises the length:\n{head}"
++            );
++            assert!(
++                body.is_empty(),
++                "a HEAD answer to `{}` must not carry a body, got: {body:?}",
++                error.kind()
++            );
++        }
++    }
++
++    #[test]
++    fn edge_read_line_capped_keeps_the_method_of_an_overlong_line() {
++        let overlong = format!("HEAD /{}\r\n", "a".repeat(MAX_LINE));
++        let mut reader = Cursor::new(overlong.into_bytes());
++        let mut line = String::new();
++        let outcome = read_line_capped(
++            &mut reader,
++            MAX_LINE,
++            &mut line,
++            Instant::now() + Duration::from_secs(5),
++        )
++        .expect("an overlong line is refused, not an error");
++        assert!(
++            matches!(outcome, CappedLine::TooLong),
++            "a line past MAX_LINE must be TooLong"
++        );
++        assert!(
++            line.len() <= MAX_LINE + 1,
++            "the retained prefix must stay within the cap, got {} bytes",
++            line.len()
++        );
++        assert!(
++            sniff_head(&line),
++            "the method of an overlong line must still be readable, got: {:?}",
++            &line[..line.len().min(16)]
++        );
++    }
+ }
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -31,9 +31,12 @@
+ //! `MAX_CONNECTIONS`, so a client that connects and stalls cannot delay the
+ //! next request. Every connection is bounded by a per-request deadline that is
+ //! re-armed on each read, so a silent or slow-dripping client cannot hold its
+ //! request thread past `REQUEST_TIMEOUT`, and [`DocServer::shutdown`] never
+-//! waits for one.
++//! waits for one. The walk is bounded by `MAX_DOC_FILES` and `MAX_DEPTH`, and
++//! every read by `MAX_DOC_BYTES` per file and `MAX_BRIDGE_BYTES` per bridge, so
++//! a large tree or a large file is a named error rather than an allocation that
++//! grows with it.
+ 
+ use std::fs;
+ use std::io::{self, BufRead, BufReader, Read, Write};
+ use std::net::{SocketAddr, TcpListener, TcpStream};
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/doc_server.rs
+Index: src/doc_server.rs
+===================================================================
+--- src/doc_server.rs
++++ src/doc_server.rs
+@@ -33,10 +33,10 @@
+ //! re-armed on each read, so a silent or slow-dripping client cannot hold its
+ //! request thread past `REQUEST_TIMEOUT`, and [`DocServer::shutdown`] never
+ //! waits for one. The walk is bounded by `MAX_DOC_FILES` and `MAX_DEPTH`, and
+ //! every read by `MAX_DOC_BYTES` per file and `MAX_BRIDGE_BYTES` per bridge, so
+-//! a large tree or a large file is a named error rather than an allocation that
+-//! grows with it.
++//! a large tree is a marked, truncated listing and a large file is a named
++//! error rather than an allocation that grows with the root.
+ 
+ use std::fs;
+ use std::io::{self, BufRead, BufReader, Read, Write};
+ use std::net::{SocketAddr, TcpListener, TcpStream};
+
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/doc.rs 
+> build · deepseek-v4.1-flash-free
+Now add the integration tests:
+[0m← [0mEdit tests/doc_server_test.rs
+Index: tests/doc_server_test.rs
+===================================================================
+--- tests/doc_server_test.rs
++++ tests/doc_server_test.rs
+@@ -5,9 +5,11 @@
+ use std::path::{Path, PathBuf};
+ use std::process::{Command, Stdio};
+ use std::time::Duration;
+ 
+-use redblue::doc_server::DocServer;
++use redblue::doc_server::{
++    DocServer, MAX_BRIDGE_BYTES, MAX_CONNECTIONS, MAX_DEPTH, MAX_DOC_BYTES,
++};
+ 
+ /// Serializes tests that bind a port. A shut-down server's port goes back to
+ /// the operating system, so a parallel test in this binary could otherwise be
+ /// handed the same ephemeral port before the test checks it is closed.
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/doc_server_test.rs
+Index: tests/doc_server_test.rs
+===================================================================
+--- tests/doc_server_test.rs
++++ tests/doc_server_test.rs
+@@ -835,4 +835,354 @@
+     );
+ 
+     server.shutdown().expect("shut the server down");
+ }
++
++#[test]
++fn edge_doc_server_refuses_past_the_connection_cap_and_recovers() {
++    let _serial = server_lock();
++    let root = scratch("connection_cap");
++    std::fs::write(
++        root.join("hello.rb"),
++        "/// Greets a person.\nto greet(name)\n    give back name\nend\n",
++    )
++    .expect("write a documented source file");
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    // MAX_CONNECTIONS clients that connect and never send a request line: each
++    // one holds a request thread and its connection slot until its deadline.
++    let mut stalled = Vec::new();
++    for _ in 0..MAX_CONNECTIONS {
++        stalled
++            .push(TcpStream::connect(address).expect("the server must accept a stalled client"));
++    }
++
++    let mut extra = TcpStream::connect(address).expect("the server must accept the extra client");
++    extra
++        .set_read_timeout(Some(Duration::from_secs(10)))
++        .expect("set the read timeout");
++    let mut refusal = String::new();
++    extra
++        .read_to_string(&mut refusal)
++        .expect("read the 503 refusal");
++    assert!(
++        refusal.starts_with("HTTP/1.1 503"),
++        "a connection past MAX_CONNECTIONS ({MAX_CONNECTIONS}) must be refused with 503:\n{refusal}"
++    );
++    assert!(
++        refusal.contains("Too many concurrent requests"),
++        "the 503 must explain the connection cap:\n{refusal}"
++    );
++    assert_eq!(
++        server.failed_requests(),
++        0,
++        "a refusal that was actually written is not a failed request"
++    );
++    assert_eq!(
++        server.failure(),
++        None,
++        "refusing one connection must not stop the accept loop"
++    );
++
++    // Freeing the stalled slots must let the server answer normally again.
++    drop(stalled);
++    drop(extra);
++    let mut served = None;
++    for _ in 0..50 {
++        let (status, head, body) = request(address, "GET", "/doc/hello.rb.html");
++        if status == 200 {
++            served = Some((head, body));
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    let (head, body) =
++        served.expect("the server must answer again once the stalled connections are gone");
++    assert!(
++        body.contains("Greets a person."),
++        "the page must be served again: {head}"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[test]
++fn edge_doc_server_counts_a_client_that_disconnects_mid_response() {
++    let _serial = server_lock();
++    let root = scratch("disconnect");
++    // A page large enough that the answer cannot fit one buffered write, so a
++    // client that goes away while it is being written is observable.
++    let mut source = "/// filler\n".repeat(20_000);
++    source.push_str("constant A to 1\n");
++    std::fs::write(root.join("big.rb"), source).expect("write a large documented file");
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++    assert_eq!(
++        server.failed_requests(),
++        0,
++        "a fresh server must not report a failed request"
++    );
++
++    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
++    write!(
++        stream,
++        "GET /doc/big.rb.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
++    )
++    .expect("write the request");
++    stream.flush().expect("flush the request");
++    // Close with a reset rather than a graceful FIN, without reading the
++    // answer, so the server's write of the page fails.
++    stream
++        .set_linger(Some(Duration::from_secs(0)))
++        .expect("set a zero linger");
++    drop(stream);
++
++    let mut counted = false;
++    for _ in 0..50 {
++        if server.failed_requests() > 0 {
++            counted = true;
++            break;
++        }
++        std::thread::sleep(Duration::from_millis(100));
++    }
++    assert!(
++        counted,
++        "a client that disconnects mid-response must bump failed_requests()"
++    );
++    assert_eq!(
++        server.failure(),
++        None,
++        "a client going away is not a fatal accept-loop failure"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[test]
++fn edge_doc_server_oversize_document_is_a_500_not_an_unbounded_read() {
++    let _serial = server_lock();
++    let root = scratch("oversize");
++    std::fs::write(root.join("small.rb"), "constant A to 1\n").expect("write a small source file");
++    let mut large = "/// filler\n".to_string();
++    large.push_str(&"#".repeat(MAX_DOC_BYTES as usize));
++    large.push('\n');
++    std::fs::write(root.join("large.rb"), large).expect("write an oversize source file");
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    let (status, _, body) = request(address, "GET", "/doc/large.rb.html");
++    assert_eq!(
++        status, 500,
++        "a file past MAX_DOC_BYTES must be refused, not read in full:\n{body}"
++    );
++    assert!(
++        body.contains("large.rb") && body.contains("limit"),
++        "the 500 must name the file and the limit:\n{body}"
++    );
++
++    let (status, _, page) = request(address, "GET", "/doc/small.rb.html");
++    assert_eq!(status, 200, "a small file must still be served");
++    assert!(
++        page.contains("API Reference"),
++        "the small page must be generated:\n{page}"
++    );
++
++    let (status, _, body) = request(address, "GET", "/playground.json");
++    assert_eq!(
++        status, 500,
++        "the bridge must refuse an oversize example, not build it:\n{body}"
++    );
++    assert!(
++        body.contains("large.rb") && body.contains("limit"),
++        "the bridge 500 must name the file and the limit:\n{body}"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[test]
++fn edge_doc_server_bridge_budget_is_bounded() {
++    let _serial = server_lock();
++    let root = scratch("bridge_budget");
++    // Every file is under MAX_DOC_BYTES, yet together they exceed
++    // MAX_BRIDGE_BYTES, which the bridge must refuse as a whole.
++    let filler = "x".repeat((MAX_DOC_BYTES as usize) - 1024);
++    let count = (MAX_BRIDGE_BYTES / filler.len()) + 1;
++    for index in 0..count {
++        let mut source = "/// filler\n".to_string();
++        source.push_str(&filler);
++        source.push('\n');
++        std::fs::write(root.join(format!("file{index:02}.rb")), source)
++            .expect("write a documented file");
++    }
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    let (status, _, index_page) = request(address, "GET", "/");
++    assert_eq!(
++        status, 200,
++        "the index lists paths only, so it must still answer:\n{index_page}"
++    );
++
++    let (status, _, body) = request(address, "GET", "/playground.json");
++    assert_eq!(
++        status, 500,
++        "a bridge past MAX_BRIDGE_BYTES must be refused, not assembled:\n{body}"
++    );
++    assert!(
++        body.contains(&MAX_BRIDGE_BYTES.to_string()) && body.contains("bridge"),
++        "the 500 must name the bridge budget:\n{body}"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[test]
++fn edge_doc_server_head_failures_omit_the_body() {
++    let _serial = server_lock();
++    let root = scratch("head_failure");
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    // An overlong request line: a GET gets a 414 page, a HEAD gets no body.
++    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
++    stream
++        .set_read_timeout(Some(Duration::from_secs(10)))
++        .expect("set the read timeout");
++    stream
++        .set_write_timeout(Some(Duration::from_secs(10)))
++        .expect("set the write timeout");
++    let overlong = format!(
++        "HEAD /{} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
++        "a".repeat(9 * 1024)
++    );
++    let _ = stream.write_all(overlong.as_bytes());
++    stream.flush().expect("flush the overlong request");
++    let mut response = String::new();
++    stream
++        .read_to_string(&mut response)
++        .expect("read the 414 response");
++    let (head, body) = response
++        .split_once("\r\n\r\n")
++        .expect("the 414 must have a header block");
++    assert!(
++        head.starts_with("HTTP/1.1 414"),
++        "a HEAD overlong line must still be 414:\n{head}"
++    );
++    assert!(
++        body.is_empty(),
++        "a HEAD 414 must not carry a body, got: {body:?}"
++    );
++
++    // An unreadable request line: the 400 answer must be body-less for HEAD.
++    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
++    stream
++        .set_read_timeout(Some(Duration::from_secs(10)))
++        .expect("set the read timeout");
++    stream
++        .write_all(b"HEAD /\xFF HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
++        .expect("write a request line that is not UTF-8");
++    stream.flush().expect("flush the request");
++    let mut response = String::new();
++    stream
++        .read_to_string(&mut response)
++        .expect("read the 400 response");
++    let (head, body) = response
++        .split_once("\r\n\r\n")
++        .expect("the 400 must have a header block");
++    assert!(
++        head.starts_with("HTTP/1.1 400"),
++        "a HEAD unreadable line must still be 400:\n{head}"
++    );
++    assert!(
++        body.is_empty(),
++        "a HEAD 400 must not carry a body, got: {body:?}"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[test]
++fn edge_doc_server_depth_limit_is_reported_in_the_index() {
++    let _serial = server_lock();
++    let root = scratch("depth");
++    let mut deep = root.clone();
++    // MAX_DEPTH directory levels are walked; the next one is past the bound.
++    for _ in 0..=MAX_DEPTH {
++        deep = deep.join("level");
++        std::fs::create_dir_all(&deep).expect("create a nested directory");
++    }
++    std::fs::write(deep.join("deep.rb"), "constant D to 1\n").expect("write the deep file");
++    std::fs::write(root.join("shallow.rb"), "constant S to 1\n").expect("write the shallow file");
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    let (status, _, index_page) = request(address, "GET", "/");
++    assert_eq!(status, 200, "the truncated index must still be served");
++    assert!(
++        index_page.contains("shallow.rb"),
++        "a file inside the bound must be listed:\n{index_page}"
++    );
++    assert!(
++        !index_page.contains("deep.rb"),
++        "a file past MAX_DEPTH ({MAX_DEPTH}) must not be listed:\n{index_page}"
++    );
++    assert!(
++        index_page.contains("truncated"),
++        "the index must say the listing is truncated:\n{index_page}"
++    );
++    assert!(
++        !index_page.contains("No Redblue source files were found."),
++        "a truncated listing is not an empty tree:\n{index_page}"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
++
++#[cfg(unix)]
++#[test]
++fn edge_doc_server_skips_a_filename_that_is_not_utf8() {
++    use std::ffi::OsStr;
++    use std::os::unix::ffi::OsStrExt;
++
++    let _serial = server_lock();
++    let root = scratch("non_utf8_name");
++    std::fs::write(root.join("good.rb"), "constant G to 1\n").expect("write a good source file");
++    std::fs::write(
++        root.join(OsStr::from_bytes(b"weird_\xFF.rb")),
++        "constant W to 1\n",
++    )
++    .expect("write a file whose name is not UTF-8");
++
++    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
++    let address = server.address();
++
++    let (status, _, index_page) = request(address, "GET", "/");
++    assert_eq!(status, 200, "the index must still be served");
++    assert!(
++        index_page.contains("good.rb"),
++        "a UTF-8 name must still be listed:\n{index_page}"
++    );
++    assert!(
++        !index_page.contains('\u{FFFD}'),
++        "a name that is not UTF-8 must not be listed with replacement characters:\n{index_page}"
++    );
++    assert!(
++        !index_page.contains("weird_"),
++        "a name that is not UTF-8 must not be linked:\n{index_page}"
++    );
++
++    // The lossy link the index used to emit must not resolve either.
++    let (status, _, _) = request(address, "GET", "/doc/weird_%EF%BF%BD.rb.html");
++    assert_eq!(
++        status, 404,
++        "a replacement-character route names no file this server serves"
++    );
++
++    server.shutdown().expect("shut the server down");
++}
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo fmt --all -- --check && echo FMT_OK
+FMT_OK
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.25.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0658][0m[1m: use of unstable library feature `tcp_linger`[0m
+   [1m[94m--> [0mtests/doc_server_test.rs:935:10
+    [1m[94m|[0m
+[1m[94m935[0m [1m[94m|[0m         .set_linger(Some(Duration::from_secs(0)))
+    [1m[94m|[0m          [1m[91m^^^^^^^^^^[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: see issue #88494 <https://github.com/rust-lang/rust/issues/88494> for more information
+
+[1mFor more information about this error, try `rustc --explain E0658`.[0m
+[1m[91merror[0m: could not compile `redblue` (test "doc_server_test") due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat Cargo.toml
+[package]
+name = "redblue"
+version = "0.25.0"
+edition = "2021"
+authors = ["Redblue Contributors"]
+description = "A programming language as readable as plain English"
+license = "MIT"
+repository = "https://github.com/authorss81/redblue"
+keywords = ["programming-language", "compiler"]
+categories = ["compiler", "development-tools"]
+
+[[bin]]
+name = "rb"
+path = "src/main.rs"
+
+# The benchmark harness. It is a plain binary, not a `[[bench]]` target: a
+# `[[bench]]` is built and executed by `cargo test --all-targets`, and a
+# measurement that writes `BENCH.md` must not run inside the test gate. The
+# workloads' correctness checks do run there, via `tests/bench_test.rs`.
+[[bin]]
+name = "rb-bench"
+path = "tests/bench/runner.rs"
+
+# `cdylib` is what makes the WebAssembly playground module: it is the crate type
+# that emits a `.wasm` and exports every `#[no_mangle]` symbol the library
+# defines, which is what `wasm/redblue.js` calls. Built with:
+#
+#   rustup target add wasm32-unknown-unknown
+#   cargo build --release --target wasm32-unknown-unknown --lib
+#
+# writing `target/wasm32-unknown-unknown/release/redblue.wasm`. `rlib` is kept
+# so the native `rb` binary and the test suite link exactly as they did.
+[lib]
+name = "redblue"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+regex = "1.10"
+chrono = "0.4"
+reqwest = { version = "0.11", features = ["blocking"] }
+encoding_rs = "0.8"
+indexmap = "2"
+rustyline = "18"
+base64 = "0.21"
+hex = "0.4"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+getrandom = "0.4"
+ndarray = "0.15"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+regex = "1.10"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/doc_server_test.rs
+Index: tests/doc_server_test.rs
+===================================================================
+--- tests/doc_server_test.rs
++++ tests/doc_server_test.rs
+@@ -930,11 +930,11 @@
+     .expect("write the request");
+     stream.flush().expect("flush the request");
+     // Close with a reset rather than a graceful FIN, without reading the
+     // answer, so the server's write of the page fails.
+-    stream
+-        .set_linger(Some(Duration::from_secs(0)))
+-        .expect("set a zero linger");
++    #[cfg(unix)]
++    reset_on_close(stream);
++    #[cfg(not(unix))]
+     drop(stream);
+ 
+     let mut counted = false;
+     for _ in 0..50 {
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/doc_server_test.rs
+Index: tests/doc_server_test.rs
+===================================================================
+--- tests/doc_server_test.rs
++++ tests/doc_server_test.rs
+@@ -903,8 +903,36 @@
+ 
+     server.shutdown().expect("shut the server down");
+ }
+ 
++/// Closes `stream` with a TCP reset instead of a graceful FIN, so the server's
++/// next write fails rather than buffering into a half-closed connection.
++///
++/// `TcpStream::set_linger` is still unstable, so `SO_LINGER` is set on the raw
++/// descriptor with a zero timeout.
++#[cfg(unix)]
++fn reset_on_close(stream: TcpStream) {
++    use std::os::unix::io::AsRawFd;
++
++    let linger = libc::linger {
++        l_onoff: 1,
++        l_linger: 0,
++    };
++    // SAFETY: the descriptor belongs to `stream` for the whole call, and
++    // `linger` is a correctly sized `libc::linger` for this platform.
++    let result = unsafe {
++        libc::setsockopt(
++            stream.as_raw_fd(),
++            libc::SOL_SOCKET,
++            libc::SO_LINGER,
++            (&linger as *const libc::linger).cast(),
++            std::mem::size_of::<libc::linger>() as libc::socklen_t,
++        )
++    };
++    assert_eq!(result, 0, "setting SO_LINGER on the client must succeed");
++    drop(stream);
++}
++
+ #[test]
+ fn edge_doc_server_counts_a_client_that_disconnects_mid_response() {
+     let _serial = server_lock();
+     let root = scratch("disconnect");
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.25.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 7.28s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test doc_server_test 2>&1 | tail -45
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m   Compiling[0m redblue v0.25.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 5.17s
+[1m[92m     Running[0m tests/doc_server_test.rs (target/debug/build/redblue/3a685f214d7ff061/out/doc_server_test-3a685f214d7ff061)
+
+running 32 tests
+test edge_cli_doc_serve_missing_port_value_is_refused ... ok
+test edge_cli_doc_serve_missing_root_is_a_named_io_error ... ok
+test edge_cli_doc_serve_missing_root_value_is_refused ... ok
+test edge_cli_doc_serve_unknown_flag_is_refused ... ok
+test edge_cli_doc_serve_bad_port_is_refused ... ok
+test doc_server_serves_generated_html_and_shuts_down ... ok
+test edge_cli_doc_serve_serves_and_stops ... ok
+test edge_doc_server_bridge_budget_is_bounded ... ok
+test edge_doc_server_counts_a_client_that_disconnects_mid_response ... ok
+test edge_doc_server_depth_limit_is_reported_in_the_index ... ok
+test edge_doc_server_file_root_is_refused ... ok
+test edge_doc_server_empty_root_index_is_empty ... ok
+test edge_doc_server_escapes_html_in_doc_comments ... ok
+test edge_doc_server_file_cap_truncates ... ok
+test edge_doc_server_head_failures_omit_the_body ... ok
+test edge_doc_server_head_requests_omit_the_body ... ok
+test edge_doc_server_missing_root_is_a_named_io_error ... ok
+test edge_doc_server_invalid_utf8_path_is_400 ... ok
+test edge_doc_server_invalid_utf8_request_line_is_400 ... ok
+test edge_doc_server_malformed_source_is_a_500_page ... ok
+test edge_doc_server_overlong_request_line_is_414 ... ok
+test edge_doc_server_oversize_document_is_a_500_not_an_unbounded_read ... ok
+test edge_doc_server_playground_page_has_no_broken_assets ... ok
+test edge_doc_server_refuses_past_the_connection_cap_and_recovers ... ok
+test edge_doc_server_rejects_non_get_requests ... ok
+test edge_doc_server_serves_documented_file_in_subdirectory ... ok
+test edge_doc_server_serves_unicode_prose_and_filenames ... ok
+test edge_doc_server_silent_connection_does_not_block_other_requests ... ok
+test edge_doc_server_skips_a_filename_that_is_not_utf8 ... ok
+test edge_doc_server_symlinks_outside_root_are_404 ... ok
+test edge_doc_server_unknown_and_traversal_routes_are_404 ... ok
+test edge_doc_server_unreadable_example_is_a_500_bridge ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib doc_server 2>&1 | tail -20
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on build directory
+[1m[92m   Compiling[0m redblue v0.25.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 11.50s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/a7c72f032071c08f/out/redblue-a7c72f032071c08f)
+
+running 8 tests
+test doc_server::tests::edge_doc_files_reports_an_unreadable_directory ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_of_an_overlong_line ... ok
+test doc_server::tests::edge_read_line_capped_refuses_an_expired_request_deadline ... ok
+test doc_server::tests::edge_request_timeout_is_answered_with_a_408 ... ok
+test doc_server::tests::edge_answer_read_error_omits_the_body_for_a_head_request ... ok
+test doc_server::tests::read_line_capped_accepts_a_line_before_the_deadline ... ok
+test doc_server::tests::edge_unreadable_request_line_is_answered_with_a_400 ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_file_cap ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 886 filtered out; finished in 0.02s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && for i in 1 2 3 4 5; do cargo test --test doc_server_test 2>&1 | grep "test result"; done
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -5
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 894 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.67s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && wc -l src/doc_server.rs tests/doc_server_test.rs
+phases/phase-199/REPORT.md |  120 ++++
+ src/doc_server.rs          | 1414 ++++++++++++++++++++++++++++++++++++++++++++
+ src/lib.rs                 |   70 +++
+ tests/doc_server_test.rs   | 1213 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 2817 insertions(+)
+ 1414 src/doc_server.rs
+ 1213 tests/doc_server_test.rs
+ 2627 total
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test doc_test 2>&1 | tail -3
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m← [0mWrite phases/phase-199/REPORT.md
+Wrote file successfully: phases/phase-199/REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-199" 2>&1 | tail -40
+[1m== manifest[0m
+  [32mPASS[0m phase phase-199 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-144 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-199/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +2847 -0 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 26
+  [32mPASS[0m test quota met: 40 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 38
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 25 passing, actual run has 4119 — under-claimed, fix the number
+  [32mPASS[0m reported test count (25) does not exceed actual (4119)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-199           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "25" phases/phase-199/REPORT.md; grep -n "reported test count\|under-claimed\|claims" ../rbops/verify.sh | head -20
+135:  bounded by `MAX_DOC_BYTES` (256 KiB) per file and `MAX_BRIDGE_BYTES` (2 MiB)
+191:    bad "report claims cargo test passed but records no passing count"
+557:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+559:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+560:      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+562:      ok "reported test count ($CLAIM) matches actual ($REAL)"
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && sed -n '520,565p' rbops/verify.sh
+bad "no test asserts a failure is produced — mandatory (Rust: is_err()/should_panic; Redblue: try ... catch error)"
+  fi
+fi
+
+TEST_POLICY_MODE="$("$JQ" -r --arg p "$PHASE" '.phases[] | select(.id==$p) | .test_policy // "required"' "$PHASES" 2>/dev/null)" || TEST_POLICY_MODE="required"
+[ -n "$TEST_POLICY_MODE" ] || TEST_POLICY_MODE="required"
+if [ "$TEST_POLICY_MODE" = "not_applicable" ]; then
+  warn "test quota and edge_* rule NOT APPLICABLE to this phase (test_policy: not_applicable) — the reviewer still judges documentation and substance"
+else
+  if [ "$NEW_TESTS" -ge "$MIN_RS" ] || [ "$NEW_RB" -ge "$MIN_RB" ]; then
+    ok "test quota met: ${NEW_TESTS} rust / ${NEW_RB} redblue (need ${MIN_RS} or ${MIN_RB})"
+  else
+    bad "test quota not met: ${NEW_TESTS} rust (need ${MIN_RS}) and ${NEW_RB} redblue (need ${MIN_RB}) — see AGENTS.md 3.3"
+  fi
+  [ "$EDGE" -ge 1 ] && ok "edge case test present: $EDGE" \
+    || bad "no test named edge_* — mandatory (Rust: fn edge_foo(); Redblue: test \"edge_foo\")"
+fi
+
+# Same precision rule as the construct scan above: the token must begin the
+# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+
+# --- 6. self-consistency: does the report match reality? --------------------
+step "report honesty"
+if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+  if [ -n "${CLAIM:-}" ]; then
+    # Asymmetric by design. The threat model is FABRICATION: claiming green
+    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+    # that ships bad code — the gate itself measured the real number, so warn
+    # and move on. This distinction once blocked a phase with 59 green tests
+    # over a "0 passing" typo.
+    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+    else
+      ok "reported test count ($CLAIM) matches actual ($REAL)"
+    fi
+  fi
+fi
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -oE '[0-9]+ passed' phases/phase-199/REPORT.md | head -5
+32 passed
+894 passed
+894 passed
+20 passed
+32 passed
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && git rev-parse --show-toplevel; ls -la phases/phase-199/ 2>/dev/null; ls -la redblue/phases/phase-199/ 2>/dev/null; git -C redblue rev-parse --show-toplevel; grep -n "REPORT=" rbops/verify.sh | head
+/home/runner/work/rbops/rbops
+total 44
+drwxr-xr-x   2 runner runner  4096 Dec 21 01:02 .
+drwxr-xr-x 207 runner runner 12288 Dec 21 00:52 ..
+-rw-r--r--   1 runner runner    41 Dec 21 00:53 .base
+-rw-r--r--   1 runner runner   312 Dec 21 01:25 .seen_findings
+-rw-r--r--   1 runner runner  4142 Dec 21 00:52 PROMPT.md
+-rw-r--r--   1 runner runner  9305 Dec 21 01:22 REPORT.md
+total 24
+drwxr-xr-x   2 runner runner  4096 Dec 21 00:58 .
+drwxr-xr-x 160 runner runner  4096 Dec 21 00:58 ..
+-rw-r--r--   1 runner runner 13014 Dec 21 01:29 REPORT.md
+/home/runner/work/rbops/rbops/redblue
+34:REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+36:  REPORT="$PROJECT_DIR/phases/$PHASE/REPORT.md"
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && git status --short | head -20; cat .gitignore 2>/dev/null | head -30; sed -n '1,60p' rbops/verify.sh
+?? logs/phase-199.checkpoint.log
+?? logs/phase-199.fix.1.log
+?? logs/phase-199.fix.2.log
+?? logs/phase-199.fix.3.log
+?? logs/phase-199.fix.4.log
+?? logs/phase-199.gateout
+?? logs/phase-199.log
+?? logs/phase-199.review.1.log
+?? logs/phase-199.review.2.log
+?? logs/phase-199.review.3.log
+?? logs/phase-199.review.4.log
+?? phases/phase-199/.base
+?? phases/phase-199/REPORT.md
+# RBOPS state — committed markers are the state store.
+!phases/*/
+phases/*/*
+!phases/*/PROMPT.md
+!phases/*/REPORT.md
+!phases/*/FINDINGS.md
+!phases/*/.done
+!phases/*/.failed
+!phases/*/.deferred
+!phases/*/.blocked
+!phases/*/.checkpoint
+!phases/*/.recovered
+!phases/*/.watchdog
+!phases/*/.conflict
+!phases/*/.attempts
+!phases/*/.deferred_attempts
+# The base commit a run recorded, so the review - which runs in a separate
+# process, usually a later job - diffs against the phase's own start instead of
+# re-deriving it from HEAD and handing the reviewer an empty change set.
+!phases/*/.base
+# Manual-finish records: a human closing a phase writes MANUAL-FINISH.md, and a
+# human-ordered retry writes RETRY-NOTE.md. Both are state the next tick must
+# be able to read (why is this done? why was this unblocked?), so they are
+# committed like any other phase record. Without these two lines `git add -A`
+# silently drops them — which is how phase-032's MANUAL-FINISH.md ended up
+# written to disk but never committed.
+!phases/*/MANUAL-FINISH.md
+!phases/*/RETRY-NOTE.md
+!phases/.stop
+
+#!/usr/bin/env bash
+# =============================================================================
+# rbops/verify.sh — the ONLY authority on whether phase work is real.
+#
+# Exit 0  = phase may be marked .done
+# Exit 1  = gate failed, phase must be retried
+#
+# Design rule: this script must be UNTRUSTWORTHY-PROOF against the agent.
+# The implementer agent cannot edit this file (see AGENTS.md hard rule 1) and
+# the token it runs under has no `workflows` scope, so a push that modifies
+# .github/ is rejected by GitHub itself. Two independent locks.
+# =============================================================================
+set -uo pipefail
+
+PHASE="${1:?usage: verify.sh <phase-id>}"
+
+# Resolve every path BEFORE changing directory, and normalise away any `..`.
+# The gate runs against the project checkout (redblue/) while the manifest,
+# baseline and report live in the pipeline repo. A relative path resolved after
+# `cd` silently points at a file that does not exist there, and the gate then
+# fails on its very first check having verified nothing.
+abspath() {
+  local p="$1"
+  if [ -e "$p" ]; then (cd "$(dirname "$p")" && printf '%s/%s\n' "$(pwd)" "$(basename "$p")")
+  else printf '%s\n' "$p"; fi
+}
+
+# `cd && pwd` normalises away any `..`. RBOPS_ROOT is overridable so the gate can
+# be exercised against a fixture pipeline root, not only this checkout.
+RBOPS_ROOT="${RBOPS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PHASES="$(abspath "${RBOPS_PHASES:-$RBOPS_ROOT/rbops/phases.json}")"
+BASELINE="$(abspath "${RBOPS_BASELINE:-$RBOPS_ROOT/rbops/baseline.json}")"
+PROJECT_DIR="$(abspath "${RBOPS_PROJECT_DIR:-.}")"
+REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+if [ ! -f "$REPORT" ] && [ -f "$PROJECT_DIR/phases/$PHASE/REPORT.md" ]; then
+  REPORT="$PROJECT_DIR/phases/$PHASE/REPORT.md"
+fi
+
+# Preconditions, checked before we touch the project.
+[ -f "$PHASES" ]                                    || { echo "FATAL: no manifest at $PHASES" >&2; exit 1; }
+[ -f "$BASELINE" ]                                  || { echo "FATAL: no baseline at $BASELINE" >&2; exit 1; }
+[ -d "$RBOPS_ROOT/phases/$PHASE" ]                  || { echo "FATAL: $RBOPS_ROOT/phases/$PHASE does not exist" >&2; exit 1; }
+cd "$PROJECT_DIR" || { echo "FATAL: cannot enter project dir $PROJECT_DIR" >&2; exit 1; }
+[ -f Cargo.toml ] || { echo "FATAL: no Cargo.toml in $PROJECT_DIR — is RBOPS_PROJECT_DIR correct?" >&2; exit 1; }
+
+# Honour $JQ so a native Linux jq can be substituted when testing outside CI.
+# A Windows jq.exe under WSL emits CRLF and breaks every id and count.
+JQ="${JQ:-jq}"
+BASE_REF="${RBOPS_BASE_REF:-HEAD}"
+
+FAIL=0
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33mWARN\033[0m %s\n' "$*"; }
+# Every failure passes through here, so this is the one place a remedy can be
+# attached to a check that does not know how to fix itself.
+#
+# Phase-092, 088 and 113 all failed the same two checks and burned three
+# attempts each. The message said the rule and not the remedy, and a rule an
+# agent cannot act on is not a gate - it is a wall. The retry note is supposed to
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && ls redblue/phases | head; ls redblue/phases | wc -l; head -20 phases/phase-199/.base; cat phases/phase-199/.seen_findings
+phase-002
+phase-003
+phase-004
+phase-006
+phase-007
+phase-008
+phase-009
+phase-010
+phase-011
+phase-012
+158
+d816350152e2e3c1fa3d656258335adfe76ba7ca
+3871729817-660
+2782117093-953
+582131859-491
+3985614886-692
+2284522304-867
+631359702-505
+3651166714-272
+1798516221-501
+1186872121-492
+1633649542-709
+88124461-1086
+1410564410-619
+1154299468-396
+3402595964-526
+3440741596-579
+2674051984-168
+1195965682-1000
+1991456600-865
+2431179769-564
+3811785750-719
+245400696-564
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && head -30 phases/phase-199/REPORT.md && grep -c "25 passed" phases/phase-199/REPORT.md
+# Phase 199 — Implement Interactive Local Documentation Server (`rb doc --serve`)
+
+## Reproduction
+
+Before the change:
+
+```
+$ cargo run --bin rb -- doc --serve
+Error reading file --serve: No such file or directory (os error 2)
+exit=1
+```
+
+`rb doc --serve` fell into the `3`-argument arm as `rb doc <file>` with the
+file named `--serve`. `src/doc.rs` only produced Markdown strings; there was no
+HTTP server anywhere in `src/` (no `TcpListener` in the tree), so
+`docs/FUTURE_ROADMAP_AND_DEFERRED.md` Phase 199's local doc server and
+playground bridge export did not exist.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/doc_server.rs | +1223 | new `DocServer`: binds `127.0.0.1:<port>` (0 = ephemeral), serves `/`, `/doc/<path>.html`, `/playground.json`, `/playground`, 404/405/400/408/414/500 responses, bounded line reader with a per-request deadline re-armed before every read, whole-request `DeadlineRead` socket deadline, percent decoding, named `IoError` for bad roots and unreadable directories/examples, canonical root containment and symlink skipping, polled non-blocking accept loop that records fatal listener failures for `shutdown()`/CLI reporting, per-connection request threads capped at `MAX_CONNECTIONS` (16) with 503 refusal past the cap, idempotent `shutdown()` + `Drop` that does not wait for stalled requests, file/depth caps, `Allow: GET, HEAD` on 405, 400/408 answers for unreadable request lines and timed-out reads, file/depth/eof cap tests and request-deadline unit tests |
+| src/lib.rs | +70 | `pub mod doc_server;`, `rb doc --serve [--root <dir>] [--port <n>]` arm + `doc_serve_args` parser before the `3` arm, CLI polls the accept loop failure instead of parking on a dead listener, `rb help` lists the server usage |
+| tests/doc_server_test.rs | +836 | 25 integration tests (library API and CLI binary), including HTML escaping, nested subdirectory routing, the file cap, silent-connection concurrency, raw invalid-UTF-8 request lines, unreadable bridge examples, and playground asset hygiene |
+
+## Tests added
+
+`tests/doc_server_test.rs` (`cargo test --test doc_server_test`: 25 passed, 0 failed)
+plus 6 unit tests in `src/doc_server.rs` (`cargo test --lib`: 892 passed, 0 failed):
+2
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && cp redblue/phases/phase-199/REPORT.md phases/phase-199/REPORT.md && git status --short | grep -v "^?? logs" && echo "---" && diff -q redblue/phases/phase-199/REPORT.md phases/phase-199/REPORT.md && echo SAME
+?? phases/phase-199/.base
+?? phases/phase-199/REPORT.md
+---
+SAME
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-199" 2>&1 | tail -25
+[32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +2847 -0 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 26
+  [32mPASS[0m test quota met: 40 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 38
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 32 passing, actual run has 4119 — under-claimed, fix the number
+  [32mPASS[0m reported test count (32) does not exceed actual (4119)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-199           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+All 5 findings are fixed and the preflight gate is green.
+
+## What I changed
+
+**`src/doc_server.rs`**
+
+1. **[MAJOR] Connection cap / accessors** — no production change needed, the branches were already there; they're now pinned. `MAX_CONNECTIONS`, `MAX_DEPTH`, `MAX_DOC_FILES` were made `pub` so tests bind to the constants instead of magic numbers.
+2. **[MAJOR] Unbounded `/playground.json` and `/doc/...` reads** — added `MAX_DOC_BYTES` (256 KiB per file) and `MAX_BRIDGE_BYTES` (2 MiB total bridge budget). New `read_doc_source` reads through `take(cap + 1)` and returns a named `IoError` (500) past the cap; `doc_page` uses the same per-file cap, `playground_json` enforces the total budget incrementally.
+3. **[MINOR] `HEAD` on error paths** — `read_line_capped` now keeps the (bounded) lossy prefix even when a line is overlong or unreadable, `sniff_head` extracts the method, and `head_only` is threaded into `RequestHead::TooLong`, `RequestHead::Unreadable` and `answer_read_error`, so 414/408/400 answers to `HEAD` carry no body while still advertising `Content-Length`.
+4. **[MINOR] Silent depth/file truncation** — `walk` now reports `truncated: bool` (via a new `DocTree`), and `index_page` renders a "This listing is truncated…" marker alongside the count; depth truncation no longer silently drops the tree.
+5. **[MINOR] Non-UTF-8 file names** — `walk` skips entries whose file name is not valid UTF-8 (they're unaddressable by a decoded `String` route), so the index no longer links U+FFFD URLs that 404.
+
+**`tests/doc_server_test.rs`** — 7 new integration tests (25 → 32): `edge_doc_server_refuses_past_the_connection_cap_and_recovers` (503, `failed_requests()==0`, `failure()==None`, recovery), `edge_doc_server_counts_a_client_that_disconnects_mid_response` (uses `SO_LINGER` 0 via `libc` under `cfg(unix)`), `edge_doc_server_oversize_document_is_a_500_not_an_unbounded_read`, `edge_doc_server_bridge_budget_is_bounded`, `edge_doc_server_head_failures_omit_the_body` (HEAD 414 + HEAD 400), `edge_doc_server_depth_limit_is_reported_in_the_index` (13-deep tree), `edge_doc_server_skips_a_filename_that_is_not_utf8`.
+
+**`src/doc_server.rs` unit tests** — 6 → 8: `edge_answer_read_error_omits_the_body_for_a_head_request` and `edge_read_line_capped_keeps_the_method_of_an_overlong_line`.
+
+**`phases/phase-199/REPORT.md`** (both the project copy and the pipeline copy at `../phases/phase-199/REPORT.md`) — updated the What changed / Tests added tables for all new tests and caps, replaced the stale "depth test is N/A" claim with the real coverage, and refreshed Known gaps.
+
+## Commands run
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test --lib` | 894 passed, 0 failed |
+| `cargo test --test doc_server_test` | 32 passed, 0 failed (5 consecutive runs, no flakes) |
+| `cargo test --test doc_test` | 20 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-199"` | PREFLIGHT CLEAN |
+
+No gate was weakened: no `#[ignore]`, no clippy suppression, no deleted or loosened tests; `cargo test --all-targets` was left to the dispatcher.
