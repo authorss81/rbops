@@ -1,0 +1,43 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by reading the new package module and the dispatch changes, since those are the highest-risk surfaces.
+[0m→ [0mRead src/pkg.rs [90m[limit=200][0m
+[0m→ [0mRead src/lib.rs [90m[offset=440, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+Key dispatch change spotted. Now the rest of `src/pkg.rs`.
+[0m→ [0mRead src/pkg.rs [90m[limit=200, offset=400][0m
+[0m→ [0mRead src/pkg.rs [90m[limit=200, offset=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/pkg.rs [90m[limit=30, offset=599][0m
+[0m✱ [0mGrep ""update"|"install"|"add"|"remove"|"search"|"tree"|"publish"" [90min tests · 40 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/upgrade_test.rs [90m[limit=40, offset=518][0m
+[0m→ [0mRead tests/upgrade_test.rs [90m[limit=40, offset=30][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/pkg_cli_test.rs [90m[limit=60, offset=540][0m
+[0m→ [0mRead tests/pkg_cli_test.rs [90m[limit=80, offset=1][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "pub fn modules|pub fn module\b|pub fn lockfile|pub struct ResolvedModule|pub path|pub fn resolve" [90min src · 11 matches[0m
+[0m✱ [0mGrep "rb update|rb install|rb add |rb publish" [90min . · 13 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Tool budget exhausted. Synthesizing from the files I read (`src/pkg.rs` 1–627, `src/lib.rs` 440–559 + help/diff, `tests/pkg_cli_test.rs` 1–80 & 540–599, `tests/upgrade_test.rs` 30–69 & 518–542, ledger grep, `src/manifest.rs` symbol grep).
+
+FINDINGS:
+
+1. [MAJOR] src/lib.rs:471 — bare `rb update` no longer updates the binary. The old arm `n if n >= 2 && (args[1] == "upgrade" || args[1] == "update")` is replaced by `args[1] == "update" && update_means_upgrade(&args[2..])`; `update_means_upgrade` (src/lib.rs:862-866) is `rest.iter().any(...)`, which is `false` for an empty slice, so `rb update` falls through to the package arm at src/lib.rs:477 and reaches `pkg::update` (src/pkg.rs:462) → `Ok("Updated 0 locked package(s)")`, exit 0. Phase 202 shipped `rb update` as the self-update command (phases/phase-202/REPORT.md:8, "dispatch `rb upgrade` / `rb update`"); after this change every user/CI that runs `rb update` to update the binary gets a success exit code and no update, with no warning. No test pins this: `tests/upgrade_test.rs:44` and `:529` only exercise `rb update --help` and `rb update --bogus`, both of which the new heuristic routes to `upgrade::run`, so the regression is invisible to the suite. — Fix: keep bare `rb update` on `upgrade::run` and require `rb pkg update` (or `rb update --packages`) for the package command, or at minimum print a one-line notice that `rb update` no longer self-updates. — Settled by: adding `edge_bare_update_still_self_updates` (or `edge_bare_update_reports_that_it_no_longer_self_updates`); either answer is acceptable, silence is not.
+
+2. [MAJOR] src/pkg.rs:377 — re-adding an already-pinned dependency silently destroys the pin. `parse_spec` returns `Requirement::Any` when the spec carries no version (src/pkg.rs:342), and `upsert_dependency` replaces the existing entry unconditionally (src/pkg.rs:377-381, `requirement: requirement.clone()`). So a manifest containing `dependency Foo =1.0.0`, after `rb add Foo` (or `rb install Foo`, which routes to the same `add_or_install` at src/pkg.rs:82), becomes `dependency Foo *`. That is a silent widening of an exact version constraint written by the user, on a command whose documented purpose is merely "Install packages and record them in redblue.manifest" (src/pkg.rs:35). The only re-add test, `edge_add_and_remove_rewrite_manifest_and_lock_idempotently` (tests/pkg_cli_test.rs:107,131), re-adds `Foo` with `Any` both times, so the destructive path is untested. — Fix: if the incoming requirement is `Any` and the dependency already exists with `Exact`, keep the existing pin; only an explicit `name@version`/`name=version` may change it. — Missing test: `edge_add_existing_pinned_dependency_keeps_its_pin`.
+
+3. [MAJOR] src/pkg.rs:552 — the `(cycle)` branch of `render_tree_module` is untested, and the REPORT's matrix row asserts it is covered. `REPORT.md` claims `nesting_recursion | covered — tree rendering walks nested module manifests and guards cycles with a stack (cycle fixture is resolver coverage)`; the parenthetical concedes the cycle fixture lives in the *resolver*, not in a `rb tree` test. The only `tree` invocations in the new suite (tests/pkg_cli_test.rs:204, :430) use acyclic single-module fixtures, and the only `tree` failure case is a missing registry (:222). If `manifest::resolve` rejects cycles (which the existing resolver tests imply), lines 552-557 are dead code that no test can reach; if it does not, the branch is live and unverified. Either way this is a new branch with no test on either side. — Fix: add `edge_tree_marks_a_dependency_cycle` with a two-module cyclic registry (A→B, B→A) asserting the `(cycle)` line, or delete the branch and let `resolve`'s error surface.
+
+4. [MAJOR] src/pkg.rs:563 — `render_tree_module` recurses once per dependency edge with no output cap and no depth cap; only name-cycles are cut (`stack` at src/pkg.rs:544). A registry containing a diamond DAG (A→B,C; B,C→D; D→E,F; …) makes `rb tree` render 2^n lines into `lines: &mut Vec<String>` (src/pkg.rs:545) before joining at :537, i.e. unbounded memory and output from a local registry the user was told to trust. `REPORT.md` claims the `resource_limit` row is "covered", but no test bounds tree output. — Fix: dedupe already-rendered module names (or cap total lines / depth) and note the truncation. — I could not run it; a 20-module diamond registry plus `rb tree` would settle whether `resolve` already fails first.
+
+5. [MINOR] src/pkg.rs:412 — `add_or_install` calls `resolve_and_hydrate` (which writes into `modules/` and the cache, src/pkg.rs:264-280) *before* `write_manifest`/`write_lockfile` (:413-414). A failure part-way through the hydrate loop (e.g. the second module's `fs::read` at src/pkg.rs:255, or a cache write at :277) returns `Err` after module files were already created, leaving `modules/<Pkg>/<ver>/<Pkg>.rb` on disk with no matching `redblue.manifest` entry. The REPORT's claim that a failed add "leaves the manifest untouched" is true only of the manifest file, not of the working tree. — Fix: resolve and validate everything first, hydrate into a staging area (or hydrate last, after the manifest write).
+
+6. [MINOR] docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md:89 — PKG-001 (`No CLI package lifecycle commands (rb install, rb add, rb remove, rb update, rb search, rb publish)…`) is still marked `[BLOCKED_BY_CORE]` / `[OPEN]`, although this phase implements exactly that entry (and the publish half of PKG-004 at :92). Per AGENTS.md the ledger must be updated when the core blocker lands; left as-is, the auditor will re-queue the same work as a duplicate phase. — Fix: mark PKG-001 resolved with the phase-204 reference and narrow PKG-004 to the signing/typosquatting remainder.
+
+7. [STYLE] src/lib.rs:1219 — `rb --help` now advertises `rb update` only as "Re-resolve dependencies and rewrite redblue.lock", while `rb update --help` (routed to `upgrade::run` by `update_means_upgrade`) prints the *upgrade* help. Two different help texts for one command name, with nothing in `rb --help` saying that `--check`/`--version` still mean self-update. The `edge_help_lists_every_package_subcommand` test (tests/pkg_cli_test.rs:562-570) only checks the upgrade help contains `--check`; it never checks the two surfaces agree. — Fix: add a line to the package help (`rb update --check|--version|--help` → self-update) and to the `print_help` entry.
+
+No reachable `unwrap`/`panic!`/slice-index/`unreachable!` path was found in `src/pkg.rs`: the only `unreachable!` (src/pkg.rs:88) is guarded by the `is_command` check at :57, `positionals[0]`/`[1]` (src/pkg.rs:360-366, :482) are length-guarded, and the double `names.into_iter()` (src/pkg.rs:450, :458) is a conditional move on a diverging branch, so it compiles cleanly.
+
+REVIEW VERDICT: FINDINGS 7
