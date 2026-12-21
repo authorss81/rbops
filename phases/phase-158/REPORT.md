@@ -25,7 +25,7 @@ error[E0432]: unresolved imports `redblue::collect_cycles_step`,
 ```
 
 After the change the integration target passes 5/5, and the library suite
-passes 897/897.
+passes 909/909.
 
 ## What changed
 | File | Lines | What |
@@ -64,6 +64,7 @@ passes 897/897.
 | edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle | src/value.rs | release/collector interleaving — a bounded step injected between the release note and the releasing scope's drop must not consume the buffered root while the releasing handle still makes the cycle look live |
 | edge_releasing_the_only_handle_of_a_self_cycle_buffers_it | src/value.rs | singleton / boundary — releasing the sole outside handle of a two-handle self-cycle arms the flag, buffers one root, and one bounded step reclaims it |
 | edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a held collection lock makes `try_collect_cycles_step` refuse instead of blocking |
+| edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step | src/value.rs | dead-root head / budget — two dead weak roots ahead of a garbage self-cycle are both skipped inside one bounded step, the live cycle behind them is examined and reclaimed, and the buffer ends empty |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
@@ -115,7 +116,7 @@ passes 897/897.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 897 passed, 0 failed |
+| cargo test --lib | 909 passed, 0 failed |
 | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
 
@@ -162,6 +163,25 @@ now per-thread: a bounded step that leaves work behind records the current
 obligation. `collect_then` drains when the candidate flag is armed or this
 thread has an undischarged deferred obligation. `sweep_pending` is now
 `#[cfg(test)]` because it is only used by unit tests.
+
+## Review round 1 fix
+- `purple_sweep_step_locked` previously broke out of the component loop as
+  soon as `take_purple_roots(1)` returned an empty batch due to a dead root at
+  the head of the buffer, even though `skipped_dead == 1`. A run of N dead
+  roots ahead of a live candidate therefore consumed only one dead entry per
+  cadence tick and starved reclamation of the live garbage behind them. The
+  loop now charges dead pops against the same `PURPLE_SWEEP_BUDGET` and
+  `continue`s when `skipped_dead > 0`, breaking only when the buffer is truly
+  empty. Added `edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step`,
+  which fails on the old loop (`examined == 0`, cycle left alive) and passes
+  with the fix.
+- Removed the stale rustdoc block that described the deleted `TEST_LOCK` from
+  `lock_purple_buffer`; the real test lock documents `cycle_test_lock`.
+- The MINOR non-blocking note about `note_graph_mutation_at` contending on the
+  global journal mutex on every write is left as a follow-up: it is a
+  performance observation (the reviewer confirmed no deadlock or correctness
+  defect), and making the journal fast path lock-free requires preserving the
+  cross-thread publication ordering between the epoch and the journal entry.
 
 ## Known gaps / follow-ups
 - One bounded step's work is capped by `PURPLE_SWEEP_NODE_BUDGET` node visits
