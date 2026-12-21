@@ -4,7 +4,7 @@
 | File | Lines | What |
 |---|---|---|
 | src/lexer.rs | +4 | Reserves `public` and `private` as keywords (`TokenKind::Public`, `TokenKind::Private`). |
-| src/parser.rs | +116 / −3 | `Visibility` enum on `Statement::Function` (default `Public`); `public to` / `private to` parsing, rejection of duplicate/misplaced modifiers; `module_public_names` and `module_private_names` helpers shared by both VMs and the analyzer. |
+| src/parser.rs | +119 / −3 | `Visibility` enum on `Statement::Function` (default `Public`); `public to` / `private to` parsing as a block starter, rejection of duplicate/misplaced modifiers; `module_public_names` and `module_private_names` helpers shared by both VMs and the analyzer; preserves `main`'s terse `fn` declarations. |
 | src/interpreter.rs | +70 / −3 | `load_module` publishes only public members; `declare_module` excludes private members from `export all` and refuses exporting a private name; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
 | src/analyzer.rs | +94 | Tracks module aliases, private member sets and the scope depth each module spelling was bound at; refuses `M.member` when `member` is private, including transitive calls through a facade and dotted self/nested calls; skips the check when a nearer binding shadows the receiver so a local of that name reaches its own member. |
 | SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. |
@@ -53,15 +53,16 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 886 passed, 0 failed |
+| cargo test --lib | 928 passed, 0 failed |
 | cargo test --test module_system_test | 58 passed, 0 failed |
-| cargo test --test keyword_reservation_test | 47 passed, 0 failed |
+| cargo test --test keyword_reservation_test | 50 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test tooling_grammar_test | 185 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
 | cargo test --test bytecode_test | 51 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 9 rust tests / 9 edge / 9 failure assertions; 0 diff-based findings |
+| cargo test --test terse_style_test | 34 passed, 0 failed |
+| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 11 rust tests / 11 edge / 9 failure assertions; 0 diff-based findings |
 
 ## Invariants touched
 - `public` and `private` are now reserved keywords (documented in SPEC.md and docs/GRAMMAR.md); the keyword count changes from 47 to 49.
