@@ -1,0 +1,39 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by reading the actual implementation in `src/runtime.rs`, since the diff was truncated.
+[0m✱ [0mGrep "RegionArena|ArenaScope|ArenaSlice|next_generation|generations" [90min src/runtime.rs · 52 matches[0m
+[0m→ [0mRead src/runtime.rs [90m[offset=2253, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[limit=200, offset=2453][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn edge_|GlobalAlloc|alloc_count|COUNTING|thread_local|static ALLOC" [90min tests/phase_159_fiber_arena_test.rs · 23 matches[0m
+[0m→ [0mRead src/runtime.rs [90m[limit=80, offset=2653][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_159_fiber_arena_test.rs [90m[limit=60, offset=700][0m
+[0m→ [0mRead tests/phase_159_fiber_arena_test.rs [90m[limit=70, offset=1][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "outside the live|as_ptr|align_of|% 8|offset\(\)" [90min tests/phase_159_fiber_arena_test.rs · 14 matches[0m
+[0m→ [0mRead tests/phase_159_fiber_arena_test.rs [90m[limit=50, offset=288][0m
+> reviewer · deepseek-v4.1-flash-free
+I've read the full implementation, the tests, and the report. Summarizing what I found before finalizing:
+
+- The diff is additive (new `RegionArena`/`ArenaSlice`/`ArenaScope` + re-export + 15 integration tests). No existing language/VM behaviour changed, so no error-regression or spec-drift class applies.
+- The generation + cursor liveness check at `runtime.rs:2578-2590` is sound under the safe-Rust borrow: `ArenaScope` holds `&mut RegionArena`, so no cursor-decreasing action (`Drop`, `reset`) can run while a scope's handles can still be minted.
+- Panic scan of the added code: only `RegionArena::new`'s documented `.expect` (line 2411); `alloc`/`alloc_bytes`/`slice`/`slice_mut` use checked arithmetic and their only indexing (`2549`, `2562`, `2570`) is bounded by `cursor <= storage.len()`.
+
+The real defects are the alignment guarantee, the eager zero-fill/OOM of `try_new`, one unreachable refusal branch, an untested deep-nesting heap path, and misstated report stats.
+
+```
+FINDINGS:
+1. [MAJOR] src/runtime.rs:2387 — `try_new` eagerly zero-fills the whole requested budget (`storage.resize(capacity, 0)`) after an uncapped `try_reserve_exact(capacity)` at 2381. Under Linux overcommit `try_reserve_exact` succeeds for multi-GiB/TiB budgets, so the reserve error path is never taken and the failure surfaces as a page-fault loop / OOM-killer abort — contradicting the contract at 2368-2369 ("Returns `Error::Runtime` if `capacity` exceeds MAX_CAPACITY or the allocation cannot be reserved") and the phase goal of a clean, catchable resource failure. No upper bound on `capacity` exists anywhere (MAX_CAPACITY = isize::MAX is 8 EiB). — Concrete fix: reject capacities above a documented arena ceiling in `try_new` (e.g. a few GiB) returning `Error::Runtime`, and stop zero-filling the entire budget at construction (either document the eager touch and rely on the cap, or reserve lazily).
+
+2. [MAJOR] src/runtime.rs:2277 — `storage: Box<[u8]>` has alignment 1, yet the public API advertises alignment: the `alloc` doc at 2497-2501 says "Reserves an aligned byte range of `size` bytes" and `alignment` is documented as a parameter of the returned range (2499, 2506), while `aligned` is computed purely relative to the buffer's (unaligned) base address (2520-2529). A host — this primitive is explicitly for `rbos`/fibers — that puts a `u64` in an "8-aligned" slice gets an unaligned pointer, which is UB the type system never checked. The tests only assert the offset, not the address: `tests/phase_159_fiber_arena_test.rs:81` (`slice.offset() % 8`) and `:315` (`aligned.offset() == 8`); no test dereferences `as_ptr()` alignment. Undocumented and untested branch. — Concrete fix: back the arena with an over-aligned buffer (e.g. `Vec<u64>`/`Layout::from_size_align(capacity, MAX_SUPPORTED_ALIGNMENT)`), document the maximum supported alignment, and add `edge_allocated_ranges_are_address_aligned` asserting `slice_ptr as usize % alignment == 0` for alignments 1/2/4/8/16.
+
+3. [MINOR] src/runtime.rs:2589 — `SliceRefusal::OutsideLiveRegion` (message at 2610-2612, doc claim at 2555-2557) is unreachable. Every handle is minted with `offset + len == cursor` (2531-2538), and the only decreases of `cursor` are `ArenaScope::drop` (2694) and `reset` (2459): `drop` retires the generation of every handle minted since the scope opened, and `reset` retires all generations, so `live_end` always returns `RetiredGeneration` before the cursor test can fail. No test in the 15 exercises this message (grep for "outside the live" in `tests/phase_159_fiber_arena_test.rs` returns nothing), yet the doc and REPORT present outside-cursor refusal as a reached guarantee. — Concrete fix: drop the variant/message or document it as a purely defensive assertion, and stop presenting it as a covered behaviour in the doc and REPORT.
+
+4. [MINOR] src/runtime.rs:2480 — `generations.push(generation)` heap-allocates once nesting exceeds the 32-entry reservation at 2295, and `close_generation` (2486) scans the whole stack with `retain` on every scope drop (O(depth) per access too, via `contains` at 2582). The only allocation-invariance test (`tests/phase_159_fiber_arena_test.rs:741-759`) opens exactly one scope, so the untested depth>32 branch silently reintroduces heap traffic and quadratic teardown for recursive fiber tasks. — Concrete fix: add an `edge_deeply_nested_scopes_do_not_touch_the_heap` test at depth 40, or reject nesting past a documented cap with a clean `Error::Runtime`.
+
+5. [MINOR] phases/phase-159/REPORT.md:26 — the "What changed" table misstates the change: it claims `src/runtime.rs | +410 −15` and `tests/phase_159_fiber_arena_test.rs | +747`, while the committed diff stat is `445 1 src/runtime.rs` and `760 0 tests/…`. It also reports 15 deleted lines in a change whose only deletion is one `use std::sync::atomic` line (runtime.rs:19-21 replacement). REPORT.md numbers should be the diff's numbers; a reviewer cannot rely on the report when its own totals disagree with the commit. — Concrete fix: regenerate both tables from `git diff --stat` and correct the `−15` to `−1`.
+
+REVIEW VERDICT: FINDINGS 5
+```
