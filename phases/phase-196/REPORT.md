@@ -24,7 +24,7 @@ flags as `rb run` and requires every flag ahead of the file.
 | File | Lines | What |
 |---|---|---|
 | src/profiler.rs | +343 (new) | New deterministic profiler: per-function call/self/inclusive tick totals, ordered hotspot table rendering, folded-stack rendering, recursion-safe frame aggregation, a `(root)` frame that cannot collide with a user `main`, one-tick accounting for cached calls, and a bounded folded-stack map |
-| src/interpreter.rs | +125 −15 | VM profiler state, `start_profiler` / `take_profile_report`, per-statement tick accounting, call-frame enter/exit on every path (including failures and cached calls), builtin and higher-order list frames (`profile_builtin`, `profile_builtin_scope`) so builtin-heavy work lands on its own row, and `run_isolated_in_with_profile_profiled` |
+| src/interpreter.rs | +126 −15 | VM profiler state, `start_profiler` / `take_profile_report`, per-statement tick accounting, call-frame enter/exit on every path (including failures and cached calls), builtin and higher-order list frames (`profile_builtin`, `profile_builtin_scope`) on both the owned and borrowing builtin dispatch paths, and `run_isolated_in_with_profile_profiled` |
 | src/lib.rs | +336 −0 | Dispatches `rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]`, parses flags only ahead of the file (the boundary `rb run` uses), builds and installs a `capability::Sandbox` for the profile run, writes the report to stderr so the program owns stdout, runs lex/parse/analyze/VM, flushes partial profile output before returning a runtime failure, refuses to fabricate a report when the profiler never started, and documents the command in `rb help` |
 | tests/profile_cli_test.rs | +753 (new) | End-to-end CLI tests for hotspot ordering, determinism, folded stacks, recursion, a user function named `main`, cached calls, program arguments, the flamegraph alias, `--help`, after-file program arguments, stderr separation with a printing program, capability grants and denials, builtin rows, deep recursion at a large call depth, zero-work scripts, failing programs, and bad arguments |
 
@@ -83,7 +83,7 @@ flags as `rb run` and requires every flag ahead of the file.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 898 passed, 0 failed |
+| cargo test --lib | 940 passed, 0 failed |
 | cargo test --test profile_cli_test | 16 passed, 0 failed |
 | cargo test --test version_surface_test | 5 passed, 0 failed |
 | cargo test --test stdlib_profile_test | 19 passed, 0 failed |
