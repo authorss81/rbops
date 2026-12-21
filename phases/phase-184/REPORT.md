@@ -104,29 +104,37 @@ unknown variables.
 | malformed_input | covered — empty clause and failing condition expression both report errors (`edge_malformed_contract_clause_is_refused`, `edge_contract_condition_runtime_failure_is_clean`) |
 | resource_limit | N/A — contract evaluation adds no new loop or allocation guard beyond the existing expression and call-depth limits |
 
+## Merge resolution (resumed attempt)
+
+| Conflict / break | Resolution |
+|---|---|
+| `src/parser.rs` conflict markers | Kept both `main`'s `BlockStarter` table and `terse_alias_lines` field and this phase's `ParsedCallable` alias and `contract_clause_lines` field. Kept `main`'s `parse_cached_function` block-budget accounting (the block budget is claimed in `parse_statement`) while binding the contract clause vectors. |
+| `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, `tests/doc_blocks_known_fail.txt` | Regenerated every line number against the merged `SPEC.md` and `docs/GRAMMAR.md`: all of `main`'s blocks keep their bucket and reason at their new lines, the four blocks that `main` removed are dropped, and the new contract example is classified FRAGMENT with its bytecode-support reason. |
+| `src/value.rs` compile error | `FunctionValue`'s `Drop` destructuring now names the merged `needs`, `guarantees` and `declaration_span` fields. |
+| phase_088 reachability scan | `tests/contract_test.rs::edge_callable_named_guarantees_may_be_used_with_postfix_operators` now binds each `run_source_value` answer before `assert_eq!`, so the scanner sees the comparison against the program's answer. |
+
 ## Gates
 
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test | 4079 passed, 0 failed (round-1 full gate; see count note below) |
-| cargo test --lib | 886 passed, 0 failed |
-| cargo test --test type_annotation_test | 18 passed, 0 failed |
+| cargo test --lib | 928 passed, 0 failed |
 | cargo test --test contract_test | 25 passed, 0 failed |
-| cargo test --test linter_test | 54 passed, 0 failed |
+| cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
+| cargo test --test type_annotation_test | 18 passed, 0 failed |
+| cargo test --test linter_test | 55 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test coverage_test | 24 passed, 0 failed |
 | cargo test --test bytecode_test | 51 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
-| cargo test --test keyword_reservation_test | 47 passed, 0 failed |
-| cargo test --test doc_test | 185 passed, 0 failed |
+| cargo test --test keyword_reservation_test | 50 passed, 0 failed |
+| cargo test --test doc_test | 20 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-184" | pass (preflight clean; build gates skipped) |
 
-The `cargo test` line is the 4079 the round-1 full gate measured on this tree.
-Review round 2 adds three tests to `tests/contract_test.rs` (22 → 25) and one to
-`tests/linter_test.rs`, so the dispatcher's full gate re-measures should read
-4083. The targeted rows above were run on the round-2 tree.
+The full `cargo test` run is left to the dispatcher's verify gate per the local
+execution speed discipline. Only the exact counts observed from the targeted
+runs above are reported.
 
 ## Invariants touched
 
