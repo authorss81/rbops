@@ -1,0 +1,2484 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,220p' src/profiler.rs
+//! Deterministic function profiler for `rb profile`.
+//!
+//! The profiler measures *work units* (statements executed) rather than wall
+//! clock nanoseconds. That makes two runs of the same program produce the exact
+//! same hotspot table and folded stacks, while still showing which functions
+//! dominate a run and how calls nest.
+//!
+//! A synthetic root frame wraps the whole program. Every user function call
+//! pushes a frame named after the function, so recursion appears as repeated
+//! frames in folded stacks and is aggregated by name in the table.
+//!
+//! The root is named `(root)` rather than `main` because `main` is an ordinary
+//! Redblue identifier: a program may define `to main()` and call it, and a root
+//! also called `main` would merge the two frames into one table row and make
+//! folded paths such as `main;main` ambiguous. Parentheses cannot appear in an
+//! identifier, so the root name can never collide with a user function.
+
+use std::collections::BTreeMap;
+
+/// The root frame that wraps a profiled program's top-level statements.
+///
+/// Deliberately not a valid Redblue identifier, so a user function named `main`
+/// stays a separate row and a separate folded frame.
+pub const ROOT_FRAME: &str = "(root)";
+
+/// The most distinct folded stacks one profile keeps.
+///
+/// A folded stack is keyed by its full `;`-joined call path, so a deeply
+/// recursive program would otherwise hold O(depth²) path text and copy the
+/// whole path on every executed statement. Past this many distinct stacks,
+/// further ticks are aggregated into [`FOLDED_OVERFLOW`], keeping memory
+/// bounded while the report still sums to the root inclusive total.
+pub const MAX_FOLDED_STACKS: usize = 10_000;
+
+/// The stack that absorbs ticks once [`MAX_FOLDED_STACKS`] distinct stacks exist.
+pub const FOLDED_OVERFLOW: &str = "(folded overflow)";
+
+/// Totals for one function name, aggregated across all of its calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionStats {
+    pub calls: u64,
+    pub self_ticks: u64,
+    pub inclusive_ticks: u64,
+}
+
+/// One active call frame.
+#[derive(Debug)]
+struct Frame {
+    name: String,
+    self_ticks: u64,
+    inclusive_ticks: u64,
+}
+
+/// The finished profile, in deterministic sorted order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileReport {
+    /// Rows of `(function name, stats)`, hottest inclusive first.
+    pub functions: Vec<(String, FunctionStats)>,
+    /// Folded stacks `(stack, ticks)`, sorted by stack text.
+    pub folded: Vec<(String, u64)>,
+    /// Total statement ticks recorded in the run.
+    pub total_ticks: u64,
+    /// Total function call entries recorded (including the root frame).
+    pub total_calls: u64,
+}
+
+impl ProfileReport {
+    /// Renders the ordered hotspot table.
+    pub fn render_table(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Profile: {} function(s), {} call(s), {} tick(s)\n",
+            self.functions.len(),
+            self.total_calls,
+            self.total_ticks
+        ));
+        let width = self
+            .functions
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0)
+            .max("Function".len());
+        out.push_str(&format!(
+            "{:<width$} {:>8} {:>10} {:>12}\n",
+            "Function",
+            "Calls",
+            "Self",
+            "Inclusive",
+            width = width
+        ));
+        for (name, stats) in &self.functions {
+            out.push_str(&format!(
+                "{:<width$} {:>8} {:>10} {:>12}\n",
+                name,
+                stats.calls,
+                stats.self_ticks,
+                stats.inclusive_ticks,
+                width = width
+            ));
+        }
+        out
+    }
+
+    /// Renders standard folded flamegraph stacks, one `stack;frames count` per
+    /// line. A run that executed no work emits no lines.
+    pub fn render_folded(&self) -> String {
+        let mut out = String::new();
+        for (stack, ticks) in &self.folded {
+            out.push_str(stack);
+            out.push(' ');
+            out.push_str(&ticks.to_string());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Live profiling state held by a VM while `rb profile` runs a program.
+#[derive(Debug, Default)]
+pub struct Profiler {
+    frames: Vec<Frame>,
+    functions: BTreeMap<String, FunctionStats>,
+    folded: BTreeMap<String, u64>,
+    path: String,
+    total_ticks: u64,
+}
+
+impl Profiler {
+    /// Starts a profile with the synthetic root frame open.
+    pub fn new() -> Self {
+        let mut profiler = Self::default();
+        profiler.enter(ROOT_FRAME);
+        profiler
+    }
+
+    /// Enters a call to `name`, pushing a frame and counting the call.
+    pub fn enter(&mut self, name: &str) {
+        if self.path.is_empty() {
+            self.path.push_str(name);
+        } else {
+            self.path.push(';');
+            self.path.push_str(name);
+        }
+        self.functions.entry(name.to_string()).or_default().calls += 1;
+        self.frames.push(Frame {
+            name: name.to_string(),
+            self_ticks: 0,
+            inclusive_ticks: 0,
+        });
+    }
+
+    /// Records a call answered from a cache without entering the body.
+    ///
+    /// A cache hit is still a call the program made, and the lookup is still
+    /// work, so it is charged one tick to a leaf frame named after the
+    /// function. That keeps the row's `Calls` column and its `Self`/`Inclusive`
+    /// totals consistent instead of showing many calls with no measured work.
+    pub fn record_cached_call(&mut self, name: &str) {
+        self.enter(name);
+        self.tick();
+        self.exit();
+    }
+
+    /// Charges one executed statement to the innermost open frame and to its
+    /// folded stack path.
+    pub fn tick(&mut self) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        frame.self_ticks += 1;
+        frame.inclusive_ticks += 1;
+        self.total_ticks += 1;
+        // Looking the existing key up borrowed avoids cloning the whole path on
+        // every tick; only a path seen for the first time allocates its key.
+        if let Some(count) = self.folded.get_mut(&self.path) {
+            *count += 1;
+        } else if self.folded.len() < MAX_FOLDED_STACKS {
+            self.folded.insert(self.path.clone(), 1);
+        } else {
+            *self.folded.entry(FOLDED_OVERFLOW.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    /// Leaves the innermost frame, folding its inclusive ticks into its parent
+    /// and its totals into the table.
+    pub fn exit(&mut self) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        if let Some(stats) = self.functions.get_mut(&frame.name) {
+            stats.self_ticks += frame.self_ticks;
+            stats.inclusive_ticks += frame.inclusive_ticks;
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            parent.inclusive_ticks += frame.inclusive_ticks;
+        }
+        if let Some(position) = self.path.rfind(';') {
+            self.path.truncate(position);
+        } else {
+            self.path.clear();
+        }
+    }
+
+    /// Closes any frames still open (for example after a runtime failure) so a
+    /// partial profile is still a balanced report.
+    pub fn finish(&mut self) {
+        while !self.frames.is_empty() {
+            self.exit();
+        }
+    }
+
+    /// Consumes the live state into a deterministic report.
+    pub fn report(mut self) -> ProfileReport {
+        self.finish();
+        let total_calls: u64 = self.functions.values().map(|stats| stats.calls).sum();
+        let mut functions: Vec<(String, FunctionStats)> = self.functions.into_iter().collect();
+        functions.sort_by(|(left_name, left), (right_name, right)| {
+            right
+                .inclusive_ticks
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status && git log --oneline -5 && ls phases/phase-196 2>/dev/null || ls ../phases/phase-196 2>/dev/null
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	new file:   phases/phase-196/REPORT.md
+	modified:   src/interpreter.rs
+	modified:   src/lib.rs
+	new file:   src/profiler.rs
+	new file:   tests/profile_cli_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+d816350 chore(release): bump minor v0.25.0 (phase-195)
+3cd0abd chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+6149eec rbops: phase-195 (2026-12-20T23:35:28Z)
+868e069 resume phase-195: adopt preserved work
+46fb59e chore(release): bump minor v0.24.0 (phase-182)
+REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '220,500p' src/profiler.rs
+.inclusive_ticks
+                .cmp(&left.inclusive_ticks)
+                .then_with(|| right.self_ticks.cmp(&left.self_ticks))
+                .then_with(|| left_name.cmp(right_name))
+        });
+        ProfileReport {
+            functions,
+            folded: self.folded.into_iter().collect(),
+            total_ticks: self.total_ticks,
+            total_calls,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_profiler_aggregates_recursion_and_keeps_folded_paths() {
+        let mut profiler = Profiler::new();
+        profiler.tick();
+        profiler.enter("countdown");
+        profiler.tick();
+        profiler.enter("countdown");
+        profiler.tick();
+        profiler.exit();
+        profiler.exit();
+        let report = profiler.report();
+
+        let countdown = report
+            .functions
+            .iter()
+            .find(|(name, _)| name == "countdown")
+            .map(|(_, stats)| stats.clone())
+            .expect("countdown row");
+        assert_eq!(countdown.calls, 2);
+        assert_eq!(countdown.self_ticks, 2);
+        assert_eq!(countdown.inclusive_ticks, 3);
+        assert_eq!(
+            report.folded,
+            vec![
+                ("(root)".to_string(), 1),
+                ("(root);countdown".to_string(), 1),
+                ("(root);countdown;countdown".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn edge_profiler_cached_calls_are_counted_and_charged_one_tick() {
+        let mut profiler = Profiler::new();
+        profiler.tick();
+        profiler.enter("memo");
+        profiler.tick();
+        profiler.exit();
+        profiler.record_cached_call("memo");
+        let report = profiler.report();
+
+        let memo = report
+            .functions
+            .iter()
+            .find(|(name, _)| name == "memo")
+            .map(|(_, stats)| stats.clone())
+            .expect("memo row");
+        assert_eq!(memo.calls, 2, "the cached call still counts as a call");
+        assert_eq!(
+            memo.self_ticks, 2,
+            "one tick for the body run and one for the cache lookup"
+        );
+        assert_eq!(
+            memo.inclusive_ticks, 2,
+            "a cache hit is a leaf frame with no callees"
+        );
+        assert_eq!(
+            report.folded,
+            vec![("(root)".to_string(), 1), ("(root);memo".to_string(), 2)],
+            "cached ticks appear on the caller's folded path, not nowhere"
+        );
+    }
+
+    #[test]
+    fn edge_profiler_bounds_folded_stacks_to_a_fixed_map() {
+        let mut profiler = Profiler::new();
+        // More distinct call paths than the cap allows, so the overflow
+        // aggregation is actually reached. Each path is shallow, which keeps
+        // the test itself cheap while proving the map cannot grow without
+        // bound.
+        for index in 0..(MAX_FOLDED_STACKS + 500) {
+            profiler.enter(&format!("fn{index}"));
+            profiler.tick();
+            profiler.exit();
+        }
+        let report = profiler.report();
+
+        assert_eq!(
+            report.folded.len(),
+            MAX_FOLDED_STACKS + 1,
+            "at most the cap plus the single overflow stack are kept"
+        );
+        assert!(
+            report
+                .folded
+                .iter()
+                .any(|(stack, _)| stack == FOLDED_OVERFLOW),
+            "ticks past the cap are aggregated rather than dropped"
+        );
+        let folded_total: u64 = report.folded.iter().map(|(_, ticks)| *ticks).sum();
+        assert_eq!(
+            folded_total, report.total_ticks,
+            "aggregation must not lose or duplicate ticks"
+        );
+    }
+
+    #[test]
+    fn edge_profiler_zero_work_has_root_only_and_no_folded_lines() {
+        let report = Profiler::new().report();
+        assert_eq!(report.total_ticks, 0);
+        assert_eq!(report.total_calls, 1);
+        assert_eq!(report.folded, Vec::new());
+        assert!(report.render_folded().is_empty());
+        assert!(report.render_table().contains("(root)"));
+    }
+}
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff src/interpreter.rs src/lib.rs && cat phases/phase-196/REPORT.md
+diff --git a/src/interpreter.rs b/src/interpreter.rs
+index 5fdf9fe..3ced581 100644
+--- a/src/interpreter.rs
++++ b/src/interpreter.rs
+@@ -11,6 +11,7 @@ use crate::failure::{value_of as failure_value, FailureKind};
+ use crate::lexer::Lexer;
+ use crate::parser as redblue_parser;
+ use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
++use crate::profiler::{ProfileReport, Profiler};
+ use crate::runtime;
+ use crate::stdlib;
+ use crate::testing::coverage::Coverage;
+@@ -183,6 +184,25 @@ pub fn run_isolated_in_with_profile(
+         None,
+         false,
+         profile,
++        false,
++    )
++}
++
++/// [`run_isolated_in_with_profile`] with deterministic function profiling
++/// enabled on the VM before the program runs.
++pub fn run_isolated_in_with_profile_profiled(
++    program: &Program,
++    root: &std::path::Path,
++    profile: crate::stdlib::StdlibProfile,
++) -> (Vm, Result<Value>) {
++    run_isolated_with_depth_in_hook_coverage(
++        program,
++        resolve_max_call_depth(),
++        root,
++        None,
++        false,
++        profile,
++        true,
+     )
+ }
+ 
+@@ -230,6 +250,7 @@ pub fn run_isolated_with_depth_in_hook(
+         hook,
+         false,
+         crate::stdlib::StdlibProfile::Full,
++        false,
+     )
+ }
+ 
+@@ -242,6 +263,7 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
+         None,
+         true,
+         crate::stdlib::StdlibProfile::Full,
++        false,
+     )
+ }
+ 
+@@ -252,13 +274,14 @@ fn run_isolated_with_depth_in_hook_coverage(
+     hook: Option<DebugHook>,
+     coverage: bool,
+     profile: crate::stdlib::StdlibProfile,
++    profiled: bool,
+ ) -> (Vm, Result<Value>) {
+     let limit = depth.max(1);
+     let root = root.to_path_buf();
+ 
+     #[cfg(target_arch = "wasm32")]
+     {
+-        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile);
++        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile, profiled);
+     }
+ 
+     #[cfg(not(target_arch = "wasm32"))]
+@@ -283,13 +306,18 @@ fn run_isolated_with_depth_in_hook_coverage(
+                 if coverage {
+                     vm.start_coverage();
+                 }
++                if profiled {
++                    vm.start_profiler();
++                }
+                 let result = vm.run(&threaded);
+                 (vm, result)
+             }
+         }) {
+             Ok(handle) => handle.join(),
+             Err(_) => {
+-                return run_without_a_sized_thread(program, limit, root, None, coverage, profile)
++                return run_without_a_sized_thread(
++                    program, limit, root, None, coverage, profile, profiled,
++                )
+             }
+         };
+ 
+@@ -330,6 +358,7 @@ fn run_without_a_sized_thread(
+     hook: Option<DebugHook>,
+     coverage: bool,
+     profile: crate::stdlib::StdlibProfile,
++    profiled: bool,
+ ) -> (Vm, Result<Value>) {
+     #[cfg(target_arch = "wasm32")]
+     {
+@@ -342,12 +371,15 @@ fn run_without_a_sized_thread(
+         if coverage {
+             vm.start_coverage();
+         }
++        if profiled {
++            vm.start_profiler();
++        }
+         let result = vm.run(program);
+         (vm, result)
+     }
+     #[cfg(not(target_arch = "wasm32"))]
+     {
+-        let _ = (program, root, hook, coverage, profile);
++        let _ = (program, root, hook, coverage, profile, profiled);
+         (
+             Vm::new(),
+             Err(Error::Limit(
+@@ -671,6 +703,12 @@ pub struct Vm {
+     /// `None` for every ordinary run, so the only cost a program pays for the
+     /// coverage instrument is the branch in [`Vm::execute_statement`].
+     coverage: Option<Coverage>,
++    /// Deterministic function call and statement-work profiling, while
++    /// `rb profile` is measuring.
++    ///
++    /// `None` for every ordinary run, so the profiler costs nothing when it is
++    /// not selected.
++    profiler: Option<Profiler>,
+ }
+ 
+ /// One statement's clock reading, while it is executing.
+@@ -1000,6 +1038,7 @@ impl Vm {
+             return_value: None,
+             line_timer: None,
+             coverage: None,
++            profiler: None,
+         }
+     }
+ 
+@@ -2480,6 +2519,7 @@ impl Vm {
+         self.debug_before(stmt.span.line);
+         // Opened before the step charge and before the body, closed on every
+         // path out, so a statement that fails still has its cost recorded.
++        self.profile_tick();
+         let profile = self.profile_enter(stmt.span.line);
+         let result = self
+             .charge_step()
+@@ -2527,6 +2567,65 @@ impl Vm {
+         self.coverage.take()
+     }
+ 
++    /// Starts deterministic function profiling for the next run.
++    pub fn start_profiler(&mut self) {
++        self.profiler = Some(Profiler::new());
++    }
++
++    /// Stops profiling and answers the finished report, if one was started.
++    pub fn take_profile_report(&mut self) -> Option<ProfileReport> {
++        self.profiler.take().map(Profiler::report)
++    }
++
++    /// Charges one statement to the active profiler, if any.
++    fn profile_tick(&mut self) {
++        if let Some(profiler) = self.profiler.as_mut() {
++            profiler.tick();
++        }
++    }
++
++    fn profile_call_enter(&mut self, name: &str) {
++        if let Some(profiler) = self.profiler.as_mut() {
++            profiler.enter(name);
++        }
++    }
++
++    fn profile_call_exit(&mut self) {
++        if let Some(profiler) = self.profiler.as_mut() {
++            profiler.exit();
++        }
++    }
++
++    /// Charges one work unit to a builtin call that ran to completion.
++    ///
++    /// Builtins execute in Rust rather than as Redblue statements, so there is
++    /// no statement tick inside them and their work would otherwise be charged
++    /// entirely to the statement that called them. A leaf frame named after the
++    /// builtin gives a builtin-heavy program a hotspot row of its own. It is a
++    /// leaf because the only builtins that run Redblue code — `map`, `filter`
++    /// and `reduce` — are framed around their driver instead, so the functions
++    /// they apply nest under the builtin rather than beside it.
++    fn profile_builtin(&mut self, name: &str) {
++        self.profile_call_enter(name);
++        self.profile_tick();
++        self.profile_call_exit();
++    }
++
++    /// Runs `run` with a profiler frame open for the higher-order builtin
++    /// `name`, so the user functions it applies appear beneath it in the
++    /// hotspot table and in folded stacks.
++    fn profile_builtin_scope(
++        &mut self,
++        name: &str,
++        run: impl FnOnce(&mut Self) -> Result<Value>,
++    ) -> Result<Value> {
++        self.profile_call_enter(name);
++        self.profile_tick();
++        let outcome = run(self);
++        self.profile_call_exit();
++        outcome
++    }
++
+     /// Records that `line` executed, if coverage is being collected.
+     fn record_line(&mut self, line: usize) {
+         if let Some(coverage) = self.coverage.as_mut() {
+@@ -3510,10 +3609,12 @@ impl Vm {
+         // `append` writes through a binding, so it needs the frame the free
+         // `runtime::builtin` does not have; every other builtin is asked first.
+         if name == "append" {
+-            let span = self.span();
+-            let target = runtime::append_target(span, args)?;
+-            runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
+-            return Ok(Value::Nothing());
++            return self.profile_builtin_scope("append", |vm| {
++                let span = vm.span();
++                let target = runtime::append_target(span, args)?;
++                runtime::append_through(span, target, vm.get_var_mut(target), args[1].clone())?;
++                Ok(Value::Nothing())
++            });
+         }
+         // `stdlib::builtin` is the one place a builtin name resolves, so a name
+         // answered here cannot be missing from the bytecode VM. `runtime::builtin`
+@@ -3525,15 +3626,15 @@ impl Vm {
+         // to *call* a Redblue function, which the shared resolver cannot do.
+         // Asking the resolver first would turn a working call into a refusal.
+         if let Some(operation) = stdlib::list_operation(name) {
+-            return match operation {
+-                "map" => self.map_builtin(args),
+-                "filter" => self.filter_builtin(args),
+-                "reduce" => self.reduce_builtin(args),
++            return self.profile_builtin_scope(operation, |vm| match operation {
++                "map" => vm.map_builtin(args),
++                "filter" => vm.filter_builtin(args),
++                "reduce" => vm.reduce_builtin(args),
+                 _ => Err(Error::Runtime(
+                     format!("Unknown function '{}'", name),
+-                    self.span(),
++                    vm.span(),
+                 )),
+-            };
++            });
+         }
+ 
+         if let Some(value) = stdlib::builtin_for_with_user_binding(
+@@ -3543,6 +3644,7 @@ impl Vm {
+             args,
+             self.get_var(name).is_some(),
+         )? {
++            self.profile_builtin(stdlib::resolve(name));
+             return Ok(value);
+         }
+         match (self.get_var(name)).kind() {
+@@ -3727,7 +3829,8 @@ impl Vm {
+                     if let ValueKind::List(items) = this.kind() {
+                         let function = stdlib::map_function(&args)
+                             .map_err(|message| Error::Runtime(message, self.span()))?;
+-                        return self.apply_map(items, function);
++                        return self
++                            .profile_builtin_scope("map", |vm| vm.apply_map(items, function));
+                     }
+                 }
+                 return Err(Error::Runtime(
+@@ -3807,7 +3910,8 @@ impl Vm {
+                         if let Some(ValueKind::List(items)) = (self.get_var(&name)).kind() {
+                             let function = stdlib::map_function(&args)
+                                 .map_err(|message| Error::Runtime(message, self.span()))?;
+-                            return self.apply_map(&items, function);
++                            return self
++                                .profile_builtin_scope("map", |vm| vm.apply_map(&items, function));
+                         }
+                     }
+                     return Err(Error::Runtime(
+@@ -3972,6 +4076,9 @@ impl Vm {
+         // The lookup is by function identity, so two same-named declarations
+         // never share a cache.
+         if let Some(value) = function.cached(args) {
++            if let Some(profiler) = self.profiler.as_mut() {
++                profiler.record_cached_call(name);
++            }
+             return Ok(value);
+         }
+         if self.call_depth >= self.max_call_depth {
+@@ -4007,6 +4114,7 @@ impl Vm {
+         // statement the body evaluates sees it, and the caller's statements
+         // before the call and after the return do not. Both lists pop on every
+         // path out of the call, including the failing one.
++        self.profile_call_enter(name);
+         self.call_stack.push(name.to_string());
+         self.frame_writes.push(HashSet::new());
+         self.call_depth += 1;
+@@ -4030,6 +4138,7 @@ impl Vm {
+         // builds statements itself, so reaching this is a caller mixing the two
+         // VMs rather than a program that did something.
+         let FunctionBody::Statements(body) = &function.body else {
++            self.profile_call_exit();
+             self.call_depth -= 1;
+             self.loop_depth = caller_loop_depth;
+             self.loop_control = caller_loop_control;
+@@ -4047,6 +4156,7 @@ impl Vm {
+             ));
+         };
+         let outcome = self.execute_statements(body);
++        self.profile_call_exit();
+         let returned = self.return_value.take();
+         self.call_depth -= 1;
+         self.loop_depth = caller_loop_depth;
+diff --git a/src/lib.rs b/src/lib.rs
+index 0f0ef30..e51ed98 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -25,6 +25,7 @@ mod matrix;
+ pub mod parser;
+ pub mod path;
+ mod pattern;
++pub mod profiler;
+ pub mod project;
+ pub mod repl;
+ mod runtime;
+@@ -195,6 +196,312 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
+     })
+ }
+ 
++/// `rb profile <file>`'s options.
++#[derive(Debug)]
++struct ProfileOptions {
++    file: String,
++    folded: bool,
++    sandbox: capability::Sandbox,
++    arguments: Vec<String>,
++    help: bool,
++}
++
++/// Parses `rb profile [--folded] [--allow-*...] <file> [args...]`.
++///
++/// Every flag has to come ahead of the file, exactly as `rb run` requires:
++/// once the path is reached the rest belongs to the program, and `sys.argv()`
++/// is how it reads it. `--folded` (or its alias `--flamegraph`) selects
++/// folded-stack export instead of the hotspot table, and the five capability
++/// flags are parsed into the same [`capability::Sandbox`] `rb run` builds, so a
++/// profiled program runs under exactly the authority it was granted. `--`
++/// introduces program arguments, and `-h` / `--help` ahead of the file asks for
++/// the CLI help rather than a profile.
++fn profile_args(rest: &[String]) -> std::result::Result<ProfileOptions, String> {
++    let mut folded = false;
++    let mut sandbox = capability::Sandbox::default();
++    let mut help = false;
++    let mut index = 0;
++    while index < rest.len() {
++        let token = &rest[index];
++        if token == "--" {
++            index += 1;
++            break;
++        }
++        if !token.starts_with('-') || token == "-" {
++            break;
++        }
++        if token == "-h" || token == "--help" {
++            help = true;
++            index += 1;
++            continue;
++        }
++        if token == "--folded" || token == "--flamegraph" {
++            folded = true;
++            index += 1;
++            continue;
++        }
++        if token.starts_with("--allow-") {
++            sandbox.grant(token)?;
++            index += 1;
++            continue;
++        }
++        return Err(format!("rb profile does not take {token}"));
++    }
++
++    // `--help` needs no file: it answers the same help every other command
++    // does instead of being refused as a flag `rb profile` does not take.
++    if help {
++        return Ok(ProfileOptions {
++            file: String::new(),
++            folded,
++            sandbox,
++            arguments: Vec::new(),
++            help,
++        });
++    }
++
++    if index >= rest.len() {
++        return Err("rb profile needs a file to profile".to_string());
++    }
++    let file = rest[index].clone();
++    let mut arguments: Vec<String> = rest[index + 1..].to_vec();
++    // A profile or capability flag written after the file is refused rather
++    // than silently handed to the program, exactly as `rb run` refuses
++    // `--profile` there. A program that really takes such an argument can
++    // still receive it after `--`.
++    let separator = arguments.iter().position(|argument| argument == "--");
++    let checked = separator.unwrap_or(arguments.len());
++    for argument in &arguments[..checked] {
++        if argument == "--folded" || argument == "--flamegraph" {
++            return Err("`--folded` must come before the file: \
++                 rb profile [--folded] <file> [args...]"
++                .to_string());
++        }
++        if let Some(flag) = capability_spelling(argument) {
++            return Err(format!(
++                "`{flag}` must come before the file: rb profile {flag} <file> [args...]"
++            ));
++        }
++    }
++    if let Some(position) = separator {
++        arguments.remove(position);
++    }
++    Ok(ProfileOptions {
++        file,
++        folded,
++        sandbox,
++        arguments,
++        help,
++    })
++}
++
++/// Renders the finished report in the requested format, or `None` when the
++/// profiler was never started.
++///
++/// A missing profiler is not a zero-work run: the two are distinct so a failed
++/// interpreter start cannot print a fabricated all-zero table in its place.
++fn render_profile(report: Option<&crate::profiler::ProfileReport>, folded: bool) -> Option<String> {
++    report.map(|report| {
++        if folded {
++            report.render_folded()
++        } else {
++            report.render_table()
++        }
++    })
++}
++
++/// Runs the program at `path` under deterministic profiling, always writes the
++/// requested profile output to stderr (even when the target fails part way), and
++/// returns the target's failure so the caller can report it and exit non-zero.
++///
++/// The report goes to stderr, never stdout. The profiled program owns stdout
++/// with its own `say` output, and a folded stack is only usable by a
++/// flamegraph tool if every line of the stream it is read from is
++/// `stack count` — mixing the program's text into that stream breaks the
++/// parser on any program that prints.
++fn profile_command(path: &str, folded: bool) -> std::result::Result<(), String> {
++    let source = match fs::read_to_string(path) {
++        Ok(source) => source,
++        Err(e) => return Err(Error::Io(e.to_string()).to_string()),
++    };
++
++    let root = root_of(path);
++    logging::reset();
++    let tokens = match Lexer::tokenize(&source) {
++        Ok(tokens) => tokens,
++        Err(e) => return Err(e.render(&source, Some(path))),
++    };
++    let program = match parser::parse(tokens) {
++        Ok(program) => program,
++        Err(e) => return Err(e.render(&source, Some(path))),
++    };
++    if let Err(e) = analyzer::analyze_in(&program, root) {
++        return Err(e.render(&source, Some(path)));
++    }
++
++    let (mut vm, result) = interpreter::run_isolated_in_with_profile_profiled(
++        &program,
++        root,
++        stdlib::StdlibProfile::Full,
++    );
++    // No profiler means the interpreter never started (the sized thread could
++    // not be reserved). Printing an all-zero report there would be a fabricated
++    // result indistinguishable from a genuine zero-work run, so say why the
++    // profile is missing instead.
++    match render_profile(vm.take_profile_report().as_ref(), folded) {
++        Some(text) => eprint!("{text}"),
++        None => eprintln!("Profiling unavailable: the interpreter did not start"),
++    }
++
++    match result {
++        Ok(_) => Ok(()),
++        Err(e) => Err(e.render(&source, Some(path))),
++    }
++}
++
++#[cfg(test)]
++mod profile_cli_tests {
++    use super::*;
++
++    #[test]
++    fn edge_profile_args_rejects_unknown_flag_and_missing_file() {
++        let unknown = vec!["--bogus".to_string(), "program.rb".to_string()];
++        let missing = Vec::new();
++        assert!(
++            profile_args(&unknown).is_err(),
++            "an unknown profile flag must be refused"
++        );
++        assert!(
++            profile_args(&missing).is_err(),
++            "rb profile without a file must be refused"
++        );
++    }
++
++    #[test]
++    fn profile_args_accepts_folded_before_the_file_and_refuses_it_after() {
++        let before = vec!["--folded".to_string(), "program.rb".to_string()];
++        let after = vec!["program.rb".to_string(), "--folded".to_string()];
++        let from_before = profile_args(&before).expect("folded before file should parse");
++        assert!(
++            from_before.folded,
++            "a leading --folded selects folded stacks"
++        );
++        assert_eq!(from_before.file, "program.rb");
++
++        let error = profile_args(&after)
++            .expect_err("a profile flag after the file must be refused, not read as an argument");
++        assert!(
++            error.contains("--folded") && error.contains("before the file"),
++            "the refusal must name the flag and where it belongs: {error}"
++        );
++    }
++
++    #[test]
++    fn edge_profile_args_parses_capability_flags_like_run() {
++        let tokens = vec![
++            "--allow-read".to_string(),
++            "--allow-write=data".to_string(),
++            "program.rb".to_string(),
++        ];
++        let options = profile_args(&tokens).expect("capability flags should parse");
++        assert!(
++            !options.sandbox.is_empty(),
++            "naming a capability must engage the sandbox"
++        );
++        assert_eq!(options.file, "program.rb");
++
++        let after = vec!["program.rb".to_string(), "--allow-read".to_string()];
++        let error =
++            profile_args(&after).expect_err("a capability flag after the file must be refused");
++        assert!(
++            error.contains("--allow-read") && error.contains("before the file"),
++            "the refusal must name the capability and where it belongs: {error}"
++        );
++    }
++
++    #[test]
++    fn edge_profile_args_keeps_help_after_the_file_for_the_program() {
++        for flag in ["--help", "-h"] {
++            let tokens = vec!["program.rb".to_string(), flag.to_string()];
++            let options = profile_args(&tokens)
++                .unwrap_or_else(|e| panic!("`program.rb {flag}` should parse, got {e}"));
++            assert!(
++                !options.help,
++                "a help flag after the file belongs to the program, not the CLI"
++            );
++            assert_eq!(
++                options.arguments,
++                vec![flag.to_string()],
++                "the program must receive {flag} in sys.argv()"
++            );
++        }
++    }
++
++    #[test]
++    fn profile_args_accepts_the_flamegraph_alias() {
++        let alias = vec!["--flamegraph".to_string(), "program.rb".to_string()];
++        let options = profile_args(&alias).expect("the documented alias should parse");
++        assert!(options.folded, "--flamegraph must select folded stacks");
++        assert_eq!(options.file, "program.rb");
++    }
++
++    #[test]
++    fn edge_profile_args_passes_program_arguments_with_and_without_separator() {
++        let separated = vec![
++            "program.rb".to_string(),
++            "--".to_string(),
++            "a".to_string(),
++            "--b".to_string(),
++        ];
++        let positional = vec!["program.rb".to_string(), "a".to_string(), "b".to_string()];
++        let separated = profile_args(&separated).expect("`file -- a --b` should parse");
++        let positional = profile_args(&positional).expect("`file a b` should parse");
++
++        assert_eq!(separated.file, "program.rb");
++        assert_eq!(
++            separated.arguments,
++            vec!["a".to_string(), "--b".to_string()],
++            "every token after `--` goes to the program, even flag-shaped ones"
++        );
++        assert_eq!(positional.file, "program.rb");
++        assert_eq!(
++            positional.arguments,
++            vec!["a".to_string(), "b".to_string()],
++            "tokens after the file are program arguments too"
++        );
++    }
++
++    #[test]
++    fn edge_profile_args_help_needs_no_file_and_is_not_an_error() {
++        for flag in ["--help", "-h"] {
++            let options = profile_args(&[flag.to_string()])
++                .unwrap_or_else(|e| panic!("{flag} should be accepted, got {e}"));
++            assert!(options.help, "{flag} must ask for the help text");
++        }
++    }
++
++    #[test]
++    fn edge_render_profile_does_not_fabricate_a_report_when_absent() {
++        assert_eq!(
++            render_profile(None, false),
++            None,
++            "a missing profiler must not become an all-zero hotspot table"
++        );
++        assert_eq!(
++            render_profile(None, true),
++            None,
++            "a missing profiler must not become empty folded output"
++        );
++
++        let zero = crate::profiler::Profiler::new().report();
++        let table = render_profile(Some(&zero), false).expect("a real zero-work report renders");
++        assert!(
++            table.starts_with("Profile:"),
++            "a genuine zero-work run still prints its header:\n{table}"
++        );
++    }
++}
++
+ /// The capability flag `argument` spells, if it is one `rb run` itself parses.
+ ///
+ /// Only the exact capability names are reserved after the file: an ordinary
+@@ -464,6 +771,32 @@ pub fn run_cli() {
+                 process::exit(1);
+             }
+         }
++        n if n >= 2 && args[1] == "profile" => match profile_args(&args[2..]) {
++            Ok(options) => {
++                if options.help {
++                    print_help();
++                } else {
++                    runtime::set_program_args(options.arguments);
++                    // `rb profile` grants the same authority `rb run` does:
++                    // install the parsed sandbox before the program starts and
++                    // put back whatever was there afterwards, so profiling a
++                    // program that reads a file behaves exactly like running it.
++                    let previous = capability::take();
++                    if !options.sandbox.is_empty() {
++                        capability::install(options.sandbox);
++                    }
++                    let outcome = profile_command(&options.file, options.folded);
++                    capability::restore(previous);
++                    if let Err(rendered) = outcome {
++                        report(&rendered);
++                    }
++                }
++            }
++            Err(message) => {
++                eprintln!("Error: {}", message);
++                process::exit(1);
++            }
++        },
+         2 => {
+             let cmd = &args[1];
+             match cmd.as_str() {
+@@ -1140,6 +1473,9 @@ fn print_help() {
+     println!(
+         "  rb run --profile <core|full> <file> [args...]  Run with a standard library profile"
+     );
++    println!(
++        "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"
++    );
+     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
+     println!("  rb test        Run the current project's tests");
+     println!("  rb test <file> Run specific test file");
+# Phase 196 — Implement Built-In Production Profiler & Flamegraph Exporter (`rb profile`)
+
+## Reproduction (before → after)
+
+Before the change, `rb profile` fell through to the CLI usage path:
+
+```
+$ target/debug/rb profile examples/hello.rb
+Redblue v0.25.0 - A programming language as readable as plain English
+Usage:
+  rb ...
+...
+exit status 1
+```
+
+After the change, `rb profile examples/hello.rb` writes an ordered hotspot
+table to stderr, and `rb profile --folded examples/hello.rb` writes folded
+stacks to stderr so every line of that stream is `stack count` even when the
+profiled program prints to stdout. `rb profile` accepts the same capability
+flags as `rb run` and requires every flag ahead of the file.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| src/profiler.rs | +343 (new) | New deterministic profiler: per-function call/self/inclusive tick totals, ordered hotspot table rendering, folded-stack rendering, recursion-safe frame aggregation, a `(root)` frame that cannot collide with a user `main`, one-tick accounting for cached calls, and a bounded folded-stack map |
+| src/interpreter.rs | +125 −15 | VM profiler state, `start_profiler` / `take_profile_report`, per-statement tick accounting, call-frame enter/exit on every path (including failures and cached calls), builtin and higher-order list frames (`profile_builtin`, `profile_builtin_scope`) so builtin-heavy work lands on its own row, and `run_isolated_in_with_profile_profiled` |
+| src/lib.rs | +336 −0 | Dispatches `rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]`, parses flags only ahead of the file (the boundary `rb run` uses), builds and installs a `capability::Sandbox` for the profile run, writes the report to stderr so the program owns stdout, runs lex/parse/analyze/VM, flushes partial profile output before returning a runtime failure, refuses to fabricate a report when the profiler never started, and documents the command in `rb help` |
+| tests/profile_cli_test.rs | +753 (new) | End-to-end CLI tests for hotspot ordering, determinism, folded stacks, recursion, a user function named `main`, cached calls, program arguments, the flamegraph alias, `--help`, after-file program arguments, stderr separation with a printing program, capability grants and denials, builtin rows, deep recursion at a large call depth, zero-work scripts, failing programs, and bad arguments |
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| profile_prints_ordered_hotspot_table_with_self_and_inclusive_totals | singleton/boundary; ordered hotspot table, exact self/inclusive totals, deterministic repeat output, empty program stdout |
+| profile_folded_flag_exports_folded_stacks | folded stack syntax and nested caller/callee paths, no table header on stderr, empty program stdout |
+| edge_folded_output_parses_when_the_program_prints | malformed_input/boundary; a printing program's `say` output stays on stdout and every stderr line parses as `stack count`, starting with the first line |
+| edge_recursive_calls_are_counted_and_keep_the_recursion_stack | nesting_recursion; recursive call count, repeated folded frames, folded sum equals root inclusive |
+| edge_user_function_named_main_stays_a_separate_row | duplicate_missing_keys; a user `to main()` stays distinct from the synthetic `(root)` frame in the table and folded stacks |
+| edge_cached_function_calls_are_counted_and_visible | boundary; a cache hit still counts as a call and is charged one work unit instead of appearing with zero self/inclusive ticks |
+| profile_passes_arguments_to_the_program | malformed_input/boundary; `file -- a b` and `file a` both reach `sys.argv()`, program output stays on stdout, report on stderr |
+| edge_after_file_help_is_a_program_argument_not_cli_help | malformed_input; `file --help` and `file -h` reach `sys.argv()` and still profile the file rather than printing CLI help |
+| edge_profile_honors_capability_flags_and_scoped_reads | malformed_input/type boundary; `--allow-read=<dir>` lets `files.exists` run and appear as a row, while a read outside the granted scope is refused with `PermissionError` naming the flag |
+| edge_builtin_work_gets_its_own_hotspot_row | singleton/boundary; `uppercase`, `join` and `length` each get a row with one call and one work unit, and appear on the caller's folded stack |
+| edge_flamegraph_alias_exports_folded_stacks | boundary; the documented `--flamegraph` alias selects folded stacks on stderr and not the table |
+| edge_profile_help_is_answered_without_a_file | malformed_input; `-h`/`--help` ahead of any file is answered rather than refused for lacking a file |
+| edge_deep_recursion_profiles_within_a_large_call_depth | resource_limit; a deep recursion under a large `REDBLUE_MAX_CALL_DEPTH` still profiles to completion with bounded folded stacks |
+| edge_zero_work_script_profiles_cleanly | empty/zero; zero-tick root row, empty folded output and empty stdout, clean exit |
+| failing_program_exits_non_zero_after_flushing_partial_profile | failure assertion; non-zero exit, error on stderr, partial hotspot flushed on stderr, stdout empty |
+| edge_profile_rejects_unknown_flag_and_missing_file | malformed_input; unknown flag and missing file refused |
+| edge_profile_args_rejects_unknown_flag_and_missing_file | failure assertion via `Result::is_err()` in `src/lib.rs` |
+| profile_args_accepts_folded_before_the_file_and_refuses_it_after | failure assertion via `expect_err`; a profile flag before the file parses, after the file is refused by name |
+| edge_profile_args_parses_capability_flags_like_run | failure assertion via `expect_err`; `--allow-*` parses before the file, is refused after it, and engages the sandbox |
+| edge_profile_args_keeps_help_after_the_file_for_the_program | malformed_input/boundary; `program.rb --help`/`-h` become program arguments, not CLI help |
+| profile_args_accepts_the_flamegraph_alias | boundary; alias sets folded export |
+| edge_profile_args_passes_program_arguments_with_and_without_separator | malformed_input; `--` forwards every remaining token, positional tokens after the file are arguments |
+| edge_profile_args_help_needs_no_file_and_is_not_an_error | failure assertion inverted; `-h`/`--help` parses without a file instead of erroring |
+| edge_render_profile_does_not_fabricate_a_report_when_absent | empty/zero; a missing profiler renders nothing, while a genuine zero-work report still renders its header |
+| edge_profiler_aggregates_recursion_and_keeps_folded_paths | nesting_recursion; profiler unit test for aggregated recursive frames |
+| edge_profiler_cached_calls_are_counted_and_charged_one_tick | boundary; profiler unit test for cache-hit call/tick accounting and folded visibility |
+| edge_profiler_bounds_folded_stacks_to_a_fixed_map | resource_limit; folded map stops growing past its cap and aggregates overflow ticks without losing the total |
+| edge_profiler_zero_work_has_root_only_and_no_folded_lines | empty/zero; profiler unit test for a zero-work run |
+
+## Test matrix
+
+| Row | Status |
+|---|---|
+| empty | covered — zero-work script/empty program has a `(root)` row with 0 ticks and no folded lines |
+| singleton | covered — one top-level statement / one call-frame path; builtin rows and calls |
+| boundary | covered — exact self/inclusive counts, cached-call accounting, folded flag/alias before and after the file, folded total equals root inclusive, stdout/stderr separation |
+| out_of_bounds | N/A — profiler does not index user collections; missing/unknown CLI arguments and out-of-scope file reads are covered under malformed_input |
+| type_mismatch | N/A — CLI arguments are text and the language VM performs its own type checking before profiler ticks |
+| numeric_boundary | N/A — ticks are non-negative saturating-by-construction counters; no arithmetic on user numbers is added |
+| unicode | N/A — new behavior only displays identifiers copied verbatim from source; no new text slicing or normalization |
+| nesting_recursion | covered — recursive `fib` call count, repeated folded frames, aggregated recursive profiler frames, deep recursion under a large call depth |
+| duplicate_missing_keys | covered — a user function named `main` is a distinct row from the synthetic `(root)` frame; no record keys are introduced |
+| malformed_input | covered — unknown profile flag, missing file, after-file flags refused or passed to the program, capability denials, lex/parse/analyze failure return clean errors |
+| resource_limit | covered — profiler only records frames/ticks during a run already bounded by VM step, loop, and call-depth limits; frames are closed on every error path and the folded map is capped |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 898 passed, 0 failed |
+| cargo test --test profile_cli_test | 16 passed, 0 failed |
+| cargo test --test version_surface_test | 5 passed, 0 failed |
+| cargo test --test stdlib_profile_test | 19 passed, 0 failed |
+| rbops/verify.sh phase-196 (preflight) | pass — preflight clean, 28 rust tests / 22 edge / 5 failure assertions |
+
+## Invariants touched
+
+- None. No language syntax, value variants, error variants, or existing CLI
+  command behavior changed. `rb profile` is an additive command; `rb run
+  --profile` continues to select the standard-library profile.
+
+## Known gaps / follow-ups
+
+- Profiling reports deterministic statement ticks rather than wall-clock time,
+  by design for reproducible output and tests. Bytecode VM profiling is not
+  included; `rb profile` uses the tree-walking interpreter that `rb run` uses.
+- Builtins are profiled as leaf frames charged one work unit per call; they do
+  not expose per-argument or Rust-internal sub-steps, and higher-order
+  `map`/`filter`/`reduce` nest the functions they apply under the builtin row.
+- A cached call is charged one work unit for the lookup so its row's `Calls`
+  and tick totals agree; it is not given the cost of the body it skipped.
+- The folded-stack map is capped at `profiler::MAX_FOLDED_STACKS` distinct
+  stacks; ticks past the cap aggregate into `(folded overflow)` rather than
+  growing memory without bound.
+- The profile report is written to stderr so stdout remains the program's own
+  output; redirect it explicitly (`2> stacks.folded`) when saving folded stacks.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '3600,3680p' src/interpreter.rs
+return Err(Error::Runtime(
+                format!(
+                    "{} does something outside the value it answers, and this is a question \
+                     about a value rather than a line to run",
+                    name
+                ),
+                self.span(),
+            ));
+        }
+        // `append` writes through a binding, so it needs the frame the free
+        // `runtime::builtin` does not have; every other builtin is asked first.
+        if name == "append" {
+            return self.profile_builtin_scope("append", |vm| {
+                let span = vm.span();
+                let target = runtime::append_target(span, args)?;
+                runtime::append_through(span, target, vm.get_var_mut(target), args[1].clone())?;
+                Ok(Value::Nothing())
+            });
+        }
+        // `stdlib::builtin` is the one place a builtin name resolves, so a name
+        // answered here cannot be missing from the bytecode VM. `runtime::builtin`
+        // alone answers only the names that need a `Result`; the rest are
+        // `stdlib::builtin_function`'s, and until this call existed they were
+        // registered in the global table and answered by nothing.
+        // The higher-order list calls (`map`, `filter`, `reduce`) are excluded
+        // here and answered below: each is registered as a builtin name but has
+        // to *call* a Redblue function, which the shared resolver cannot do.
+        // Asking the resolver first would turn a working call into a refusal.
+        if let Some(operation) = stdlib::list_operation(name) {
+            return self.profile_builtin_scope(operation, |vm| match operation {
+                "map" => vm.map_builtin(args),
+                "filter" => vm.filter_builtin(args),
+                "reduce" => vm.reduce_builtin(args),
+                _ => Err(Error::Runtime(
+                    format!("Unknown function '{}'", name),
+                    vm.span(),
+                )),
+            });
+        }
+
+        if let Some(value) = stdlib::builtin_for_with_user_binding(
+            self.profile,
+            self.span(),
+            stdlib::resolve(name),
+            args,
+            self.get_var(name).is_some(),
+        )? {
+            self.profile_builtin(stdlib::resolve(name));
+            return Ok(value);
+        }
+        match (self.get_var(name)).kind() {
+            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, args),
+            _ => Err(Error::Runtime(
+                format!("Unknown function '{}'", name),
+                self.span(),
+            )),
+        }
+    }
+
+    /// `map(list, function)` — the higher-order builtin, in the three spellings
+    /// `SPEC.md` uses: `map(xs, f)`, `list.map(xs, f)` and `[1, 2, 3].map(f)`.
+    /// The fourth, `xs.map(f)`, takes the list from the name rather than as an
+    /// argument and is answered by [`Vm::call_method`], which is where the
+    /// receiver is in hand.
+    ///
+    /// It lives here rather than in `runtime::builtin` because applying a
+    /// Redblue function needs this walker's captured scopes and its call-depth
+    /// budget. The function runs once per element in order and its result
+    /// becomes the mapped element; a failure inside it fails the whole call,
+    /// with the depth released as `call_user_function` releases it.
+    ///
+    /// The list is the receiver and is matched here; the function is the
+    /// argument and is left to [`stdlib::map_function`], which is also what the
+    /// method spelling asks. One operation has one wording: `map(xs, 5)` and
+    /// `xs.map(5)` both name the `5`, and `map(xs, f, extra)` says how many
+    /// arguments it was given instead of only that the shape was wrong. Only a
+    /// first argument that is not a list is refused here, because that is the
+    /// receiver and no argument check could describe it.
+    fn map_builtin(&mut self, args: &[Value]) -> Result<Value> {
+        let [first, rest @ ..] = args else {
+            return Err(Error::Runtime(
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "builtin_for_with_user_binding\|pub fn resolve\|fn resolve\|fn builtin(" -n src/stdlib.rs | head -50
+1458:pub fn builtin(
+1477:    builtin_for_with_user_binding(profile, span, name, args, false)
+1489:pub fn builtin_for_with_user_binding(
+2728:pub fn resolve(qualified: &str) -> &str {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1440,1560p' src/stdlib.rs && sed -n '2710,2750p' src/stdlib.rs
+))
+}
+
+/// The single place a builtin name is resolved.
+///
+/// `runtime::builtin` answers the builtins that can fail and need a span; this
+/// answers the rest, which is what [`builtin_function`] implements. It is called
+/// by both engines, so a builtin cannot answer in the tree-walker and be missing
+/// from the bytecode VM.
+///
+/// `Ok(None)` means "no builtin of that name", which is what lets the caller
+/// carry on to user functions and finally to `Unknown function`. A builtin that
+/// *ran* and refused is `Err`, and it is never downgraded to "no such name":
+/// `files.read` given a number it cannot read has to say so rather than claim
+/// the function does not exist. The higher-order list names (`map`, `filter`,
+/// `reduce`) are also `Ok(None)`: both engines answer them before reaching this
+/// resolver, so refusing them here would blame the caller's arguments for a
+/// call that works.
+pub fn builtin(
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    builtin_for(StdlibProfile::Full, span, name, args)
+}
+
+/// The single place a builtin name is resolved under `profile`.
+///
+/// The profile is checked before the name is dispatched: a call into a module
+/// the profile does not bind is refused by the module's name, rather than
+/// falling through to `Unknown function` for a name the language does publish.
+pub fn builtin_for(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    builtin_for_with_user_binding(profile, span, name, args, false)
+}
+
+/// [`builtin_for`] where a name the program binds itself may shadow a module
+/// the profile omits.
+///
+/// The profile decides which *standard-library* modules are bound, not which
+/// names a program may declare. An identifier that collides with an omitted
+/// module's member (`csv_parse`, `time_now`) is an ordinary name: when
+/// `user_binds_name` is true the profile refusal is skipped and `Ok(None)` is
+/// returned so the caller resolves the program's own function or binding. A
+/// name with nothing behind it is still refused by module and profile.
+pub fn builtin_for_with_user_binding(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+    user_binds_name: bool,
+) -> crate::error::Result<Option<Value>> {
+    if let Some(module) = builtin_module(name) {
+        if let Some(message) = profile_module_error(profile, module) {
+            if user_binds_name {
+                return Ok(None);
+            }
+            return Err(crate::error::Error::Runtime(message, span));
+        }
+    }
+    // A module member is answered under its bare builtin name, so `text.uppercase`
+    // and `uppercase` are one function rather than two.
+    let name = resolve(name);
+    if let Some(value) = crate::runtime::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::tui::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    if matches!(
+        name,
+        "regex_match" | "regex_is_match" | "regex_capture" | "regex_replace" | "regex_split"
+    ) {
+        return regex_builtin(span, name, args).map(Some);
+    }
+    if let Some(value) = text_utility_builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    // `pop` and `shift` answer the item at an end of any non-empty list. They
+    // are handled here rather than in `builtin_function` because a valid answer
+    // can itself be `Value::Nothing()`: `pop([nothing])` answers `nothing`, and
+    // the sentinel below would rewrite that valid answer as "has no answer".
+    // An empty list is not a type error — the list is exactly the kind these
+    // builtins accept, it simply has no item at the end being read. The generic
+    // argument refusal would tell the reader the type was wrong, which is false,
+    // so the empty list gets its own message naming the reason.
+    if matches!(name, "pop" | "shift") {
+        if let Some(ValueKind::List(items)) = (args.first()).kind() {
+            let item = if name == "pop" {
+                items.last()
+            } else {
+                items.first()
+            };
+            return match item {
+                Some(item) => Ok(Some(item.clone())),
+                None => Err(crate::error::Error::Runtime(
+                    format!("{name} has no item: the list is empty"),
+                    span,
+                )),
+            };
+        }
+    }
+    match (builtin_function(name, args.to_vec())).kind() {
+        // `Value::Nothing()` out of `builtin_function` means the builtin ran and
+        // has no answer to give — `sqrt` of a negative, `log` of zero, an
+        // overflowing `pow`. At the language boundary that is an error naming
+        // the function, never a number and never a silent `nothing`: the reason
+        // is that a `Value::Number` must never hold a value no comparison can
+        // settle, and a program that asked a question the language cannot answer
+        // is owed the name of what it asked.
+        Some(ValueKind::Nothing) => Err(crate::error::Error::Runtime(
+            format!("{name} has no answer for these arguments"),
+            span,
+        )),
+        Some(value) => Ok(Some(Value::from_kind(value))),
+        // The higher-order list calls are registered builtins whose driver lives
+        // in the engines, not in `builtin_function`. Handing them back as "no
+    }
+    let (module, member) = qualified.split_once('_')?;
+    // The bare name has to be a registered builtin as well. Enumerating the
+    // members says which spellings exist; it does not make them answer, and a
+    // member whose builtin is gone has to be refused by name rather than reach a
+    // dispatcher that will report a function nobody registered.
+    if module_has_member(module, member) && BUILTIN_NAMES.contains(&member) {
+        Some(member)
+    } else {
+        None
+    }
+}
+
+/// The one name a builtin is answerable under, given the name the VM holds.
+///
+/// A module member resolves to its bare builtin; anything else is itself. Both
+/// engines go through this, which is what keeps `text.uppercase` and
+/// `uppercase` from being two different functions.
+pub fn resolve(qualified: &str) -> &str {
+    module_member_name(qualified).unwrap_or(qualified)
+}
+
+/// The internal name a compiled `lru_cache(n) to ...` calls after binding the
+/// function.
+///
+/// It is not part of the language surface: the tree-walker records the cache
+/// when it executes the declaration, and the bytecode compiler emits this call
+/// so both engines end up with the same registry entry. The leading NUL is a
+/// character the lexer cannot put in an identifier, so no program can spell the
+/// name and intercept the declaration — a legal-looking name such as
+/// `__lru_cache_declare` would be callable and would mean different things to
+/// the two engines. It is not in [`BUILTIN_NAMES`].
+pub const LRU_CACHE_DECLARE: &str = "\u{0}lru_cache_declare";
+
+/// The internal name a compiled `lru_cache(n) to can ...` calls after the
+/// object that owns the method is registered.
+///
+/// A method is stored on its object type rather than bound to a name, so it
+/// needs a three-argument declaration — object, method and capacity — and the
+/// call is emitted after `DEF_OBJECT`/`STORE` has registered the type. Like
+/// [`LRU_CACHE_DECLARE`] the leading NUL keeps any program from spelling it.
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "builtin row\|profile_builtin\|failing_program\|edge_builtin" -n tests/profile_cli_test.rs
+284:fn failing_program_exits_non_zero_after_flushing_partial_profile() {
+716:fn edge_builtin_work_gets_its_own_hotspot_row() {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1560,1625p' src/stdlib.rs && sed -n '680,780p' tests/profile_cli_test.rs
+// in the engines, not in `builtin_function`. Handing them back as "no
+        // builtin of that name" lets the engine answer them; the argument
+        // refusal below is for a builtin that exists and really cannot use what
+        // it was given.
+        None if list_operation(name).is_some() => Ok(None),
+        // A builtin that recognised itself and could not use the arguments is
+        // also an error by name. `Unknown function` is the message for a name
+        // nothing implements, and applying it to a name the language documents
+        // is how `uppercase("hi")` came to answer `Unknown function
+        // 'uppercase'` for as long as it did.
+        None if is_builtin(name) => Err(crate::error::Error::Runtime(
+            format!("{name} was called with arguments it cannot use"),
+            span,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The text utilities that formatting, templates and diffs need.
+///
+/// They live in one dispatcher because they all fail by name: an unknown
+/// placeholder, a width that is not a whole number and a fill of no characters
+/// are all `RuntimeError`s a program can catch with `try`, not `Unknown
+/// function` messages about a name the language has.
+fn text_utility_builtin(
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    let answer = match name {
+        "text_wrap" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), _] = kinds.as_slice() else {
+                return Err(text_utility_error(span, "wrap", "needs text and a width"));
+            };
+            let width = text_utility_width(
+                span,
+                "wrap",
+                args.get(1)
+                    .ok_or_else(|| text_utility_error(span, "wrap", "needs text and a width"))?,
+            )?;
+            Value::list(
+                wrap_text(text, width)
+                    .into_iter()
+                    .map(Value::Text)
+                    .collect(),
+            )
+        }
+        "text_diff" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(old), ValueKind::Text(new)] = kinds.as_slice() else {
+                return Err(text_utility_error(span, "diff", "needs two texts"));
+            };
+            Value::Text(unified_diff(span, old, new)?)
+        }
+        "text_dedent" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text)] = kinds.as_slice() else {
+                return Err(text_utility_error(span, "dedent", "needs one text"));
+            };
+            Value::Text(dedent_text(text))
+        }
+        "text_template" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(template), ValueKind::Record(values)] = kinds.as_slice() else {
+                return Err(text_utility_error(
+        "the denial must name the missing capability and its flag:\n{refusal_stderr}"
+    );
+}
+
+#[test]
+fn edge_after_file_help_is_a_program_argument_not_cli_help() {
+    let dir = scratch_dir("after-file-help");
+    let source = "say sys.argv()[0]\n";
+    let path = write_program(&dir, "args.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    for flag in ["--help", "-h"] {
+        let out = run(&["profile", path, flag]);
+        assert!(
+            out.status.success(),
+            "rb profile {path} {flag} should profile the program: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("program output is text");
+        let stderr = String::from_utf8(out.stderr).expect("profile output is text");
+        assert!(
+            stdout.contains(&format!("{flag}\n")),
+            "{flag} after the file must reach the program's sys.argv:\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("Usage:"),
+            "a help flag after the file must not print CLI help:\n{stdout}"
+        );
+        assert!(
+            stderr.contains("Profile:"),
+            "the file must still be profiled:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn edge_builtin_work_gets_its_own_hotspot_row() {
+    let dir = scratch_dir("builtin-heavy");
+    let source = "\
+say uppercase(\"hello\")
+say join([\"a\", \"b\"], \"-\")
+say length([1, 2, 3])
+";
+    let path = write_program(&dir, "builtins.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let out = run(&["profile", path]);
+    assert!(
+        out.status.success(),
+        "rb profile failed on a builtin-heavy program: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).expect("profile output is text");
+    for builtin in ["uppercase", "join", "length"] {
+        let row = table_row(&stderr, builtin)
+            .unwrap_or_else(|| panic!("builtin {builtin} has no hotspot row:\n{stderr}"));
+        assert_eq!(row[1], "1", "{builtin} was called once: {row:?}");
+        assert_eq!(
+            row[2], "1",
+            "{builtin}'s work is attributed to its own row: {row:?}"
+        );
+        assert_eq!(row[3], "1", "{builtin} is a leaf with no callees: {row:?}");
+    }
+
+    let folded = run(&["profile", "--folded", path]);
+    assert!(folded.status.success());
+    let folded_out = String::from_utf8(folded.stderr).expect("folded output is text");
+    for builtin in ["uppercase", "join", "length"] {
+        assert!(
+            folded_out.contains(&format!("(root);{builtin} 1\n")),
+            "builtin {builtin} must appear on the caller's folded stack:\n{folded_out}"
+        );
+    }
+}
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '240,330p' tests/profile_cli_test.rs && grep -n "fn run_profile\|fn rb_bin\|Command::new\|REDBLUE_MAX_CALL_DEPTH" tests/profile_cli_test.rs | head -30
+#[test]
+fn edge_zero_work_script_profiles_cleanly() {
+    let dir = scratch_dir("zero");
+    let path = write_program(&dir, "empty.rb", "// nothing to do\n");
+    let path = path.to_str().expect("path is UTF-8");
+
+    let table = run(&["profile", path]);
+    assert!(
+        table.status.success(),
+        "rb profile must accept a zero-work script: {}",
+        String::from_utf8_lossy(&table.stderr)
+    );
+    let out = String::from_utf8(table.stderr).expect("profile output is text");
+    let main = table_row(&out, "(root)").unwrap_or_else(|| panic!("no (root) row:\n{out}"));
+    assert_eq!(main[1], "1", "the root is entered once: {main:?}");
+    assert_eq!(
+        main[2], "0",
+        "no statements ran so self work is zero: {main:?}"
+    );
+    assert_eq!(
+        main[3], "0",
+        "no statements ran so inclusive work is zero: {main:?}"
+    );
+
+    let folded = run(&["profile", "--folded", path]);
+    assert!(
+        folded.status.success(),
+        "folded export must accept a zero-work script: {}",
+        String::from_utf8_lossy(&folded.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&folded.stderr).trim().is_empty(),
+        "a zero-work run has no stacks to emit: {}",
+        String::from_utf8_lossy(&folded.stderr)
+    );
+    assert!(
+        folded.stdout.is_empty(),
+        "the program's stdout must stay empty: {}",
+        String::from_utf8_lossy(&folded.stdout)
+    );
+}
+
+#[test]
+fn failing_program_exits_non_zero_after_flushing_partial_profile() {
+    let dir = scratch_dir("failing");
+    let source = "\
+to boom()
+    set x to 1 / 0
+end
+boom()
+";
+    let path = write_program(&dir, "failing.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let out = run(&["profile", path]);
+    assert!(
+        !out.status.success(),
+        "rb profile must exit non-zero for a failing program"
+    );
+    let stdout = String::from_utf8(out.stdout).expect("program output is text");
+    let stderr = String::from_utf8(out.stderr).expect("profile output is text");
+
+    assert!(
+        stdout.is_empty(),
+        "a failed program that printed nothing must leave stdout empty:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("Profile:") && table_row(&stderr, "boom").is_some(),
+        "partial profile diagnostics must be flushed before exiting:\n{stderr}"
+    );
+    let boom = table_row(&stderr, "boom").expect("boom row");
+    assert_eq!(boom[1], "1", "the call that failed still counts: {boom:?}");
+    assert!(
+        stderr.contains("Error"),
+        "the program's failure must still be reported:\n{stderr}"
+    );
+}
+
+#[test]
+fn edge_profile_rejects_unknown_flag_and_missing_file() {
+    let dir = scratch_dir("bad-args");
+    let path = write_program(&dir, "ok.rb", "say 1\n");
+    let path = path.to_str().expect("path is UTF-8");
+
+    let unknown = run(&["profile", "--bogus", path]);
+    assert!(
+        !unknown.status.success(),
+        "an unknown profile flag must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+31:    Command::new(env!("CARGO_BIN_EXE_rb"))
+38:    Command::new(env!("CARGO_BIN_EXE_rb"))
+558:        "REDBLUE_MAX_CALL_DEPTH",
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,100p' tests/profile_cli_test.rs && grep -n "fn table_row" -A25 tests/profile_cli_test.rs
+//! `rb profile <file.rb>`: deterministic function call counts, self/inclusive
+//! work totals, ordered hotspot table and folded-stack export.
+//!
+//! The profiler reports ticks (statements executed) rather than wall-clock
+//! nanoseconds, so two runs of the same program always produce the same table.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn project_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn scratch_dir(name: &str) -> PathBuf {
+    let dir = project_root()
+        .join("target/tmp/profile-cli-test")
+        .join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("scratch dir should be creatable");
+    dir
+}
+
+fn write_program(dir: &Path, name: &str, source: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, source).expect("scratch source should be writable");
+    path
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rb"))
+        .args(args)
+        .output()
+        .expect("rb should be runnable")
+}
+
+fn run_with_env(args: &[&str], key: &str, value: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rb"))
+        .args(args)
+        .env(key, value)
+        .output()
+        .expect("rb should be runnable")
+}
+
+fn table_row<'a>(stdout: &'a str, function: &str) -> Option<Vec<&'a str>> {
+    stdout.lines().find_map(|line| {
+        let columns: Vec<&str> = line.split_whitespace().collect();
+        (columns.first() == Some(&function)).then_some(columns)
+    })
+}
+
+#[test]
+fn profile_prints_ordered_hotspot_table_with_self_and_inclusive_totals() {
+    let dir = scratch_dir("table");
+    let source = "\
+to inner()
+    set a to 1
+    set b to a + 1
+end
+to outer()
+    inner()
+    inner()
+end
+outer()
+";
+    let path = write_program(&dir, "simple.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let first = run(&["profile", path]);
+    assert!(
+        first.status.success(),
+        "rb profile refused a valid program: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stderr = first.stderr.clone();
+    let out = String::from_utf8(first.stderr).expect("profile output is text");
+    assert!(
+        first.stdout.is_empty(),
+        "the report must not pollute the program's stdout: {}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert!(
+        out.contains("Profile:")
+            && out.contains("Calls")
+            && out.contains("Self")
+            && out.contains("Inclusive"),
+        "the heading and column labels should be printed:\n{out}"
+    );
+
+    let main = table_row(&out, "(root)").unwrap_or_else(|| panic!("no (root) row:\n{out}"));
+    let outer = table_row(&out, "outer").unwrap_or_else(|| panic!("no outer row:\n{out}"));
+    let inner = table_row(&out, "inner").unwrap_or_else(|| panic!("no inner row:\n{out}"));
+
+    // Columns: name calls self inclusive
+    assert_eq!(outer[1], "1", "outer was called once: {outer:?}");
+    assert_eq!(inner[1], "2", "inner was called twice: {inner:?}");
+    assert_eq!(
+        main[2], "3",
+        "(root) self time is its three top-level statements"
+    );
+45:fn table_row<'a>(stdout: &'a str, function: &str) -> Option<Vec<&'a str>> {
+46-    stdout.lines().find_map(|line| {
+47-        let columns: Vec<&str> = line.split_whitespace().collect();
+48-        (columns.first() == Some(&function)).then_some(columns)
+49-    })
+50-}
+51-
+52-#[test]
+53-fn profile_prints_ordered_hotspot_table_with_self_and_inclusive_totals() {
+54-    let dir = scratch_dir("table");
+55-    let source = "\
+56-to inner()
+57-    set a to 1
+58-    set b to a + 1
+59-end
+60-to outer()
+61-    inner()
+62-    inner()
+63-end
+64-outer()
+65-";
+66-    let path = write_program(&dir, "simple.rb", source);
+67-    let path = path.to_str().expect("path is UTF-8");
+68-
+69-    let first = run(&["profile", path]);
+70-    assert!(
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn builtin_module\|fn is_builtin\|fn list_operation\|pub fn" src/stdlib.rs | head -60
+84:    pub fn parse(flag: &str) -> Result<Self, String> {
+97:    pub fn name(self) -> &'static str {
+105:    pub fn includes(self, module: &str) -> bool {
+414:pub fn module_has_member(module: &str, member: &str) -> bool {
+427:pub fn module_members(module: &str) -> Option<&'static [&'static str]> {
+467:pub fn dotted_call_reaches(
+498:pub fn map_function(args: &[Value]) -> Result<&FunctionValue, String> {
+516:pub fn list_function<'a>(operation: &str, args: &'a [Value]) -> Result<&'a FunctionValue, String> {
+541:pub fn reduce_parts(args: &[Value]) -> Result<(&FunctionValue, Option<&Value>), String> {
+564:pub fn list_operation(name: &str) -> Option<&'static str> {
+585:pub fn member_resolves(module: &str, member: &str) -> bool {
+596:pub fn members_without_functions() -> Vec<String> {
+609:pub fn is_module(name: &str) -> bool {
+624:pub fn modules_without_functions() -> Vec<&'static str> {
+642:pub fn builtins() -> HashMap<String, Value> {
+651:pub fn builtins_for(profile: StdlibProfile) -> HashMap<String, Value> {
+668:pub fn builtin_module(name: &str) -> Option<&'static str> {
+1135:pub fn is_global(name: &str) -> bool {
+1148:pub fn builtin_vocabulary() -> Vec<&'static str> {
+1163:pub fn module_vocabulary() -> Vec<&'static str> {
+1194:pub fn module_of_builtin(name: &str) -> Option<&'static str> {
+1228:pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
+1429:pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<String> {
+1458:pub fn builtin(
+1471:pub fn builtin_for(
+1489:pub fn builtin_for_with_user_binding(
+2606:pub fn is_builtin(name: &str) -> bool {
+2666:pub fn is_module_only_builtin(name: &str) -> bool {
+2698:pub fn module_member_name(qualified: &str) -> Option<&str> {
+2728:pub fn resolve(qualified: &str) -> &str {
+3732:pub fn builtin_signature(name: &str) -> Option<&'static str> {
+3748:pub fn signatures_covering_nothing() -> Vec<&'static str> {
+3760:pub fn builtins_without_signatures() -> Vec<&'static str> {
+3864:pub fn is_effectful(name: &str) -> bool {
+3877:pub fn effectful_names_that_are_not_builtins() -> Vec<&'static str> {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '660,710p' src/stdlib.rs && sed -n '2590,2640p' src/stdlib.rs && sed -n '1420,1440p' src/stdlib.rs
+globals
+}
+
+/// The module whose member `name` is, if it is a module member at all.
+///
+/// `name` is accepted in either spelling — `files.read` or `files_read` — and
+/// the answer is the module in [`MODULES`], not the member. A flat builtin that
+/// no module owns (`push`, `PI`) answers `None`.
+pub fn builtin_module(name: &str) -> Option<&'static str> {
+    let name = resolve(name);
+    for module in MODULES {
+        let Some(member) = name
+            .strip_prefix(module)
+            .and_then(|rest| rest.strip_prefix('_'))
+        else {
+            continue;
+        };
+        if module_has_member(module, member) {
+            return Some(module);
+        }
+    }
+    None
+}
+
+fn builtins_full() -> HashMap<String, Value> {
+    let mut globals = HashMap::new();
+
+    // Math constants
+    globals.insert("PI".to_string(), Value::Number(std::f64::consts::PI));
+    globals.insert("E".to_string(), Value::Number(std::f64::consts::E));
+
+    // Math functions
+    globals.insert("abs".to_string(), Value::Builtin("abs".to_string()));
+    globals.insert("floor".to_string(), Value::Builtin("floor".to_string()));
+    globals.insert("ceil".to_string(), Value::Builtin("ceil".to_string()));
+    globals.insert("round".to_string(), Value::Builtin("round".to_string()));
+    globals.insert("sqrt".to_string(), Value::Builtin("sqrt".to_string()));
+    globals.insert("pow".to_string(), Value::Builtin("pow".to_string()));
+    globals.insert("sin".to_string(), Value::Builtin("sin".to_string()));
+    globals.insert("cos".to_string(), Value::Builtin("cos".to_string()));
+    globals.insert("tan".to_string(), Value::Builtin("tan".to_string()));
+    globals.insert("log".to_string(), Value::Builtin("log".to_string()));
+    globals.insert("exp".to_string(), Value::Builtin("exp".to_string()));
+    for name in [
+        "mean",
+        "median",
+        "mode",
+        "variance",
+        "standard_deviation",
+        "percentile",
+        "correlation",
+            .capture_names()
+            .flatten()
+            .any(|capture| capture == name)
+    };
+    if known {
+        Ok(())
+    } else {
+        Err(crate::error::Error::Runtime(
+            format!("regex.replace: pattern {pattern:?} has no capture group named {name:?}"),
+            span,
+        ))
+    }
+}
+
+/// Whether `name` is a builtin this crate can answer, used to tell a missing
+/// builtin from a missing user function.
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.contains(&name)
+}
+
+/// Every builtin whose only spelling is as a member of a module.
+///
+/// The capability table and the module-documentation drift tests walk this
+/// beside [`BUILTIN_NAMES`], because a module-only builtin is not in the flat
+/// registry even though it is still a callable builtin.
+pub const MODULE_ONLY_BUILTINS: &[&str] = &[
+    "text_wrap",
+    "text_diff",
+    "text_dedent",
+    "text_template",
+    "text_pad",
+    "text_align",
+    "text_slice",
+    "text_index_of",
+    "text_last_index_of",
+    "text_count",
+    "text_graphemes",
+    "text_grapheme_count",
+    "files_create_exclusive",
+    "files_try_lock",
+    "ffi_open",
+    "ffi_symbol",
+    "ffi_call",
+    "ffi_close",
+    "path_realpath",
+    "path_readlink",
+    "path_same_file",
+    "path_lstat",
+    "sys_exit",
+    "sys_parse",
+    "logging_debug",
+        _ => None,
+    }
+}
+
+/// The message a call into `module` earns when `profile` does not bind it.
+///
+/// Shared by the call resolver and the dotted-call path in both engines, so a
+/// program reaches the same words whether it writes `regex_match(..)` or
+/// `regex.is_match(..)`.
+pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<String> {
+    // A receiver that is not a module is not this rule's to refuse; the caller
+    // has its own message for it (`random.seed` is a builtin name, not a
+    // namespace).
+    if !is_module(module) || profile.includes(module) {
+        return None;
+    }
+    Some(format!(
+        "The '{module}' module is not part of the '{}' standard library profile; \
+         run with --profile full to enable it",
+        profile.name()
+    ))
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "BUILTIN_NAMES\|MODULE_ONLY_BUILTINS" src/stdlib.rs | head -20
+587:    BUILTIN_NAMES.contains(&qualified.as_str()) || module_member_name(&qualified).is_some()
+1145:/// [`BUILTIN_NAMES`] and [`GLOBAL_CONSTANTS`] separately: a name added to the
+1149:    let mut names: Vec<&'static str> = BUILTIN_NAMES
+2607:    BUILTIN_NAMES.contains(&name)
+2613:/// beside [`BUILTIN_NAMES`], because a module-only builtin is not in the flat
+2615:pub const MODULE_ONLY_BUILTINS: &[&str] = &[
+2659:/// [`BUILTIN_NAMES`] and [`builtins`], so `is_builtin` does not advertise them
+2667:    MODULE_ONLY_BUILTINS.contains(&name)
+2699:    // The module-only builtins are not in `BUILTIN_NAMES`, so their dotted
+2708:    if BUILTIN_NAMES.contains(&qualified) {
+2716:    if module_has_member(module, member) && BUILTIN_NAMES.contains(&member) {
+2741:/// the two engines. It is not in [`BUILTIN_NAMES`].
+2758:pub const BUILTIN_NAMES: &[&str] = &[
+2961:/// Kept here, beside [`BUILTIN_NAMES`], so it is written down where the registry
+3746:/// names are not in [`BUILTIN_NAMES`] but do have shapes, because the dotted
+3752:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+3761:    BUILTIN_NAMES
+3881:        .filter(|name| !BUILTIN_NAMES.contains(name) && !is_module_only_builtin(name))
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "is_alphabetic\|is_alphanumeric\|char::" src/lexer.rs | head -20 && grep -n "unicode" Cargo.toml
+404:        // A half of a surrogate pair — `char::from_u32` refuses it because it
+408:        char::from_u32(value).ok_or_else(|| {
+429:            if c.is_alphanumeric() || c == '_' {
+558:            if c.is_alphabetic() || c == '_' {
+578:                    .is_some_and(|next| next.is_alphanumeric() || *next == '_')
+51:unicode-width = "0.2"
+52:unicode-segmentation = "1.13"
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -rn "unicode_width\|UnicodeWidth" src/ | head -20
+src/tui.rs:12:use unicode_width::UnicodeWidthChar;
+src/tui.rs:157:        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0))
+src/tui.rs:182:        let cells = UnicodeWidthChar::width(character).unwrap_or(0);
+src/error.rs:3:use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+src/error.rs:268:    c != '\t' && !c.is_control() && c != '\u{200D}' && UnicodeWidthChar::width(c) == Some(0)
+src/error.rs:317:        Some(_) => UnicodeWidthStr::width(cluster),
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '3560,3665p' src/interpreter.rs && grep -n "fn call_method\|profile_builtin_scope\|profile_builtin(" src/interpreter.rs
+self.current_span = previous_span;
+        result
+    }
+
+    fn binary_op(&self, op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
+        runtime::binary_op(self.span(), op, left, right)
+    }
+
+    fn unary_op(&self, op: &UnaryOp, value: Value) -> Result<Value> {
+        runtime::unary_op(self.span(), op, value)
+    }
+
+    fn call(&mut self, name: &str, args: &[Value], from_module: bool) -> Result<Value> {
+        // A function the program declared in a live scope is the meaning of
+        // this name, exactly as it is for a read of it. Asking the builtins
+        // first would let a standard-library function answer a call the
+        // program wrote — see [`Vm::local_function`].
+        if let Some(function) = self.local_function(name) {
+            return self.call_user_function(name, &function, args);
+        }
+        if !from_module && stdlib::is_module_only_builtin(name) {
+            // The internal module-only name is not part of the flat surface, but
+            // a program may still declare a function or binding of that exact
+            // spelling — these are ordinary identifiers. The declaration wins,
+            // as it did before the utilities were stored under this name; only a
+            // call with nothing declared behind it is refused.
+            if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
+                return self.call_user_function(name, &function, args);
+            }
+            return Err(Error::Runtime(
+                format!("Unknown function '{}'", name),
+                self.span(),
+            ));
+        }
+        // The one place a builtin is reached, so it is the one place a refusal
+        // has to be. See `Vm::refuse_effectful_builtins`: a question must not
+        // change the world, and this fires before the effect rather than after
+        // it. A name that is not effectful costs one table lookup and is the
+        // overwhelmingly common case.
+        if self.asking_a_question && stdlib::is_effectful(name) {
+            return Err(Error::Runtime(
+                format!(
+                    "{} does something outside the value it answers, and this is a question \
+                     about a value rather than a line to run",
+                    name
+                ),
+                self.span(),
+            ));
+        }
+        // `append` writes through a binding, so it needs the frame the free
+        // `runtime::builtin` does not have; every other builtin is asked first.
+        if name == "append" {
+            return self.profile_builtin_scope("append", |vm| {
+                let span = vm.span();
+                let target = runtime::append_target(span, args)?;
+                runtime::append_through(span, target, vm.get_var_mut(target), args[1].clone())?;
+                Ok(Value::Nothing())
+            });
+        }
+        // `stdlib::builtin` is the one place a builtin name resolves, so a name
+        // answered here cannot be missing from the bytecode VM. `runtime::builtin`
+        // alone answers only the names that need a `Result`; the rest are
+        // `stdlib::builtin_function`'s, and until this call existed they were
+        // registered in the global table and answered by nothing.
+        // The higher-order list calls (`map`, `filter`, `reduce`) are excluded
+        // here and answered below: each is registered as a builtin name but has
+        // to *call* a Redblue function, which the shared resolver cannot do.
+        // Asking the resolver first would turn a working call into a refusal.
+        if let Some(operation) = stdlib::list_operation(name) {
+            return self.profile_builtin_scope(operation, |vm| match operation {
+                "map" => vm.map_builtin(args),
+                "filter" => vm.filter_builtin(args),
+                "reduce" => vm.reduce_builtin(args),
+                _ => Err(Error::Runtime(
+                    format!("Unknown function '{}'", name),
+                    vm.span(),
+                )),
+            });
+        }
+
+        if let Some(value) = stdlib::builtin_for_with_user_binding(
+            self.profile,
+            self.span(),
+            stdlib::resolve(name),
+            args,
+            self.get_var(name).is_some(),
+        )? {
+            self.profile_builtin(stdlib::resolve(name));
+            return Ok(value);
+        }
+        match (self.get_var(name)).kind() {
+            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, args),
+            _ => Err(Error::Runtime(
+                format!("Unknown function '{}'", name),
+                self.span(),
+            )),
+        }
+    }
+
+    /// `map(list, function)` — the higher-order builtin, in the three spellings
+    /// `SPEC.md` uses: `map(xs, f)`, `list.map(xs, f)` and `[1, 2, 3].map(f)`.
+    /// The fourth, `xs.map(f)`, takes the list from the name rather than as an
+    /// argument and is answered by [`Vm::call_method`], which is where the
+    /// receiver is in hand.
+    ///
+    /// It lives here rather than in `runtime::builtin` because applying a
+2608:    fn profile_builtin(&mut self, name: &str) {
+2617:    fn profile_builtin_scope(
+3612:            return self.profile_builtin_scope("append", |vm| {
+3629:            return self.profile_builtin_scope(operation, |vm| match operation {
+3647:            self.profile_builtin(stdlib::resolve(name));
+3811:    fn call_method(&mut self, receiver: &Expr, method: &str, args: &[Expr]) -> Result<Value> {
+3833:                            .profile_builtin_scope("map", |vm| vm.apply_map(items, function));
+3914:                                .profile_builtin_scope("map", |vm| vm.apply_map(&items, function));
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '500,620p' tests/profile_cli_test.rs
+let path = path.to_str().expect("path is UTF-8");
+
+    let out = run(&["profile", "--flamegraph", path]);
+    assert!(
+        out.status.success(),
+        "rb profile --flamegraph failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).expect("folded output is text");
+    assert!(
+        out.stdout.is_empty(),
+        "the alias must not write stacks to stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("(root);outer "),
+        "the alias must select folded stacks:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("Profile:"),
+        "the alias must not print the hotspot table:\n{stderr}"
+    );
+}
+
+#[test]
+fn edge_profile_help_is_answered_without_a_file() {
+    for flag in ["--help", "-h"] {
+        let out = run(&["profile", flag]);
+        assert!(
+            out.status.success(),
+            "rb profile {flag} should succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("help output is text");
+        assert!(
+            stdout.contains("rb profile"),
+            "rb profile {flag} should print the usage line:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn edge_deep_recursion_profiles_within_a_large_call_depth() {
+    let dir = scratch_dir("deep-recursion");
+    let source = "\
+to down(n)
+    if n is greater than 0 then
+        down(n - 1)
+    end
+    give back n
+end
+down(400)
+";
+    let path = write_program(&dir, "deep.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let out = run_with_env(
+        &["profile", "--folded", path],
+        "REDBLUE_MAX_CALL_DEPTH",
+        "2000",
+    );
+    assert!(
+        out.status.success(),
+        "profiling a deep recursion failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let folded_out = String::from_utf8(out.stderr).expect("folded output is text");
+    assert!(
+        folded_out.contains("(root);down;down "),
+        "the recursion must still produce nested folded stacks:\n{folded_out}"
+    );
+    assert!(
+        folded_out.lines().count() > 100,
+        "deep recursion should emit many distinct stacks, got {} lines",
+        folded_out.lines().count()
+    );
+}
+
+/// A folded line is exactly `stack count`, the format flamegraph parsers read.
+fn assert_folded_line(line: &str) -> Result<u64, String> {
+    let Some((stack, count)) = line.rsplit_once(' ') else {
+        return Err(format!("folded line has no count: {line:?}"));
+    };
+    if stack.is_empty() || stack.split(';').any(|frame| frame.is_empty()) {
+        return Err(format!("folded line has an empty frame: {line:?}"));
+    }
+    count
+        .parse::<u64>()
+        .map_err(|_| format!("folded line count is not a number: {line:?}"))
+}
+
+#[test]
+fn edge_folded_output_parses_when_the_program_prints() {
+    let dir = scratch_dir("folded-printing");
+    let source = "\
+to greet(name)
+    say \"Hello, \" + name
+end
+greet(\"world\")
+";
+    let path = write_program(&dir, "greet.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let out = run(&["profile", "--folded", path]);
+    assert!(
+        out.status.success(),
+        "rb profile --folded failed on a printing program: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("program output is text");
+    let stderr = String::from_utf8(out.stderr).expect("folded output is text");
+
+    assert_eq!(
+        stdout, "Hello, world\n",
+        "the program's own say output stays on stdout untouched"
+    );
+    assert!(
+        !stderr.contains("Hello"),
+        "program output must not leak into the folded stack stream:\n{stderr}"
+    );
+    let first = stderr
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && head -30 Cargo.toml && grep -rn "use redblue" tests/ | head -10
+[package]
+name = "redblue"
+version = "0.25.0"
+edition = "2021"
+authors = ["Redblue Contributors"]
+description = "A programming language as readable as plain English"
+license = "MIT"
+repository = "https://github.com/authorss81/redblue"
+keywords = ["programming-language", "compiler"]
+categories = ["compiler", "development-tools"]
+
+[[bin]]
+name = "rb"
+path = "src/main.rs"
+
+# The benchmark harness. It is a plain binary, not a `[[bench]]` target: a
+# `[[bench]]` is built and executed by `cargo test --all-targets`, and a
+# measurement that writes `BENCH.md` must not run inside the test gate. The
+# workloads' correctness checks do run there, via `tests/bench_test.rs`.
+[[bin]]
+name = "rb-bench"
+path = "tests/bench/runner.rs"
+
+# `cdylib` is what makes the WebAssembly playground module: it is the crate type
+# that emits a `.wasm` and exports every `#[no_mangle]` symbol the library
+# defines, which is what `wasm/redblue.js` calls. Built with:
+#
+#   rustup target add wasm32-unknown-unknown
+#   cargo build --release --target wasm32-unknown-unknown --lib
+#
+tests/tooling_grammar_test.rs:8:use redblue::lexer::Lexer;
+tests/tooling_grammar_test.rs:9:use redblue::lsp::{
+tests/tooling_grammar_test.rs:14:use redblue::run_source;
+tests/module_system_test.rs:28:use redblue::{Error, Value, ValueKind};
+tests/linter_test.rs:9:use redblue::linter::{lint, LintError, LintWarning};
+tests/random_builtin_test.rs:22:use redblue::{Error, Value, ValueKind};
+tests/phase_173_unicode_collections_test.rs:13:use redblue::bytecode::compile_source;
+tests/phase_173_unicode_collections_test.rs:14:use redblue::bytecode::vm::BytecodeVm;
+tests/phase_173_unicode_collections_test.rs:15:use redblue::{run_source_value, Value};
+tests/bigint_test.rs:8:use redblue::bytecode::vm::BytecodeVm;
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,70p' src/profiler.rs && sed -n '70,220p' src/profiler.rs
+//! Deterministic function profiler for `rb profile`.
+//!
+//! The profiler measures *work units* (statements executed) rather than wall
+//! clock nanoseconds. That makes two runs of the same program produce the exact
+//! same hotspot table and folded stacks, while still showing which functions
+//! dominate a run and how calls nest.
+//!
+//! A synthetic root frame wraps the whole program. Every user function call
+//! pushes a frame named after the function, so recursion appears as repeated
+//! frames in folded stacks and is aggregated by name in the table.
+//!
+//! The root is named `(root)` rather than `main` because `main` is an ordinary
+//! Redblue identifier: a program may define `to main()` and call it, and a root
+//! also called `main` would merge the two frames into one table row and make
+//! folded paths such as `main;main` ambiguous. Parentheses cannot appear in an
+//! identifier, so the root name can never collide with a user function.
+
+use std::collections::BTreeMap;
+
+/// The root frame that wraps a profiled program's top-level statements.
+///
+/// Deliberately not a valid Redblue identifier, so a user function named `main`
+/// stays a separate row and a separate folded frame.
+pub const ROOT_FRAME: &str = "(root)";
+
+/// The most distinct folded stacks one profile keeps.
+///
+/// A folded stack is keyed by its full `;`-joined call path, so a deeply
+/// recursive program would otherwise hold O(depth²) path text and copy the
+/// whole path on every executed statement. Past this many distinct stacks,
+/// further ticks are aggregated into [`FOLDED_OVERFLOW`], keeping memory
+/// bounded while the report still sums to the root inclusive total.
+pub const MAX_FOLDED_STACKS: usize = 10_000;
+
+/// The stack that absorbs ticks once [`MAX_FOLDED_STACKS`] distinct stacks exist.
+pub const FOLDED_OVERFLOW: &str = "(folded overflow)";
+
+/// Totals for one function name, aggregated across all of its calls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionStats {
+    pub calls: u64,
+    pub self_ticks: u64,
+    pub inclusive_ticks: u64,
+}
+
+/// One active call frame.
+#[derive(Debug)]
+struct Frame {
+    name: String,
+    self_ticks: u64,
+    inclusive_ticks: u64,
+}
+
+/// The finished profile, in deterministic sorted order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileReport {
+    /// Rows of `(function name, stats)`, hottest inclusive first.
+    pub functions: Vec<(String, FunctionStats)>,
+    /// Folded stacks `(stack, ticks)`, sorted by stack text.
+    pub folded: Vec<(String, u64)>,
+    /// Total statement ticks recorded in the run.
+    pub total_ticks: u64,
+    /// Total function call entries recorded (including the root frame).
+    pub total_calls: u64,
+}
+
+impl ProfileReport {
+    /// Renders the ordered hotspot table.
+    pub fn render_table(&self) -> String {
+        let mut out = String::new();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "Profile: {} function(s), {} call(s), {} tick(s)\n",
+            self.functions.len(),
+            self.total_calls,
+            self.total_ticks
+        ));
+        let width = self
+            .functions
+            .iter()
+            .map(|(name, _)| name.len())
+            .max()
+            .unwrap_or(0)
+            .max("Function".len());
+        out.push_str(&format!(
+            "{:<width$} {:>8} {:>10} {:>12}\n",
+            "Function",
+            "Calls",
+            "Self",
+            "Inclusive",
+            width = width
+        ));
+        for (name, stats) in &self.functions {
+            out.push_str(&format!(
+                "{:<width$} {:>8} {:>10} {:>12}\n",
+                name,
+                stats.calls,
+                stats.self_ticks,
+                stats.inclusive_ticks,
+                width = width
+            ));
+        }
+        out
+    }
+
+    /// Renders standard folded flamegraph stacks, one `stack;frames count` per
+    /// line. A run that executed no work emits no lines.
+    pub fn render_folded(&self) -> String {
+        let mut out = String::new();
+        for (stack, ticks) in &self.folded {
+            out.push_str(stack);
+            out.push(' ');
+            out.push_str(&ticks.to_string());
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Live profiling state held by a VM while `rb profile` runs a program.
+#[derive(Debug, Default)]
+pub struct Profiler {
+    frames: Vec<Frame>,
+    functions: BTreeMap<String, FunctionStats>,
+    folded: BTreeMap<String, u64>,
+    path: String,
+    total_ticks: u64,
+}
+
+impl Profiler {
+    /// Starts a profile with the synthetic root frame open.
+    pub fn new() -> Self {
+        let mut profiler = Self::default();
+        profiler.enter(ROOT_FRAME);
+        profiler
+    }
+
+    /// Enters a call to `name`, pushing a frame and counting the call.
+    pub fn enter(&mut self, name: &str) {
+        if self.path.is_empty() {
+            self.path.push_str(name);
+        } else {
+            self.path.push(';');
+            self.path.push_str(name);
+        }
+        self.functions.entry(name.to_string()).or_default().calls += 1;
+        self.frames.push(Frame {
+            name: name.to_string(),
+            self_ticks: 0,
+            inclusive_ticks: 0,
+        });
+    }
+
+    /// Records a call answered from a cache without entering the body.
+    ///
+    /// A cache hit is still a call the program made, and the lookup is still
+    /// work, so it is charged one tick to a leaf frame named after the
+    /// function. That keeps the row's `Calls` column and its `Self`/`Inclusive`
+    /// totals consistent instead of showing many calls with no measured work.
+    pub fn record_cached_call(&mut self, name: &str) {
+        self.enter(name);
+        self.tick();
+        self.exit();
+    }
+
+    /// Charges one executed statement to the innermost open frame and to its
+    /// folded stack path.
+    pub fn tick(&mut self) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        frame.self_ticks += 1;
+        frame.inclusive_ticks += 1;
+        self.total_ticks += 1;
+        // Looking the existing key up borrowed avoids cloning the whole path on
+        // every tick; only a path seen for the first time allocates its key.
+        if let Some(count) = self.folded.get_mut(&self.path) {
+            *count += 1;
+        } else if self.folded.len() < MAX_FOLDED_STACKS {
+            self.folded.insert(self.path.clone(), 1);
+        } else {
+            *self.folded.entry(FOLDED_OVERFLOW.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    /// Leaves the innermost frame, folding its inclusive ticks into its parent
+    /// and its totals into the table.
+    pub fn exit(&mut self) {
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        if let Some(stats) = self.functions.get_mut(&frame.name) {
+            stats.self_ticks += frame.self_ticks;
+            stats.inclusive_ticks += frame.inclusive_ticks;
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            parent.inclusive_ticks += frame.inclusive_ticks;
+        }
+        if let Some(position) = self.path.rfind(';') {
+            self.path.truncate(position);
+        } else {
+            self.path.clear();
+        }
+    }
+
+    /// Closes any frames still open (for example after a runtime failure) so a
+    /// partial profile is still a balanced report.
+    pub fn finish(&mut self) {
+        while !self.frames.is_empty() {
+            self.exit();
+        }
+    }
+
+    /// Consumes the live state into a deterministic report.
+    pub fn report(mut self) -> ProfileReport {
+        self.finish();
+        let total_calls: u64 = self.functions.values().map(|stats| stats.calls).sum();
+        let mut functions: Vec<(String, FunctionStats)> = self.functions.into_iter().collect();
+        functions.sort_by(|(left_name, left), (right_name, right)| {
+            right
+                .inclusive_ticks
+> build · deepseek-v4.1-flash-free
+[91m[1mError: [0mFree usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
