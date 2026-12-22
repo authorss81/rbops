@@ -3,17 +3,18 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/bytecode/sra.rs | +626 | New bytecode escape-analysis and plan builder: finds single-literal record bindings, pairs field reads/writes with finite existing-field checks, rejects escaping uses and unknown fields, rejects closure/other-block mentions even in untaken conditional branches, and emits per-instruction actions without changing `.rbc` encoding |
-| src/bytecode/vm.rs | +280 −16 | Adds per-frame SRA state and scalar slots, intercepts literal key pushes/build/store and field reads/writes, falls back to dynamic access before activation, materializes active records into globals when a frame unwinds/aborts, and disables SRA for module frames |
+| src/bytecode/sra.rs | +656 | New bytecode escape-analysis and plan builder: finds single-literal record bindings, pairs field reads/writes with finite existing-field checks, rejects escaping uses and unknown fields, rejects closure/other-block mentions even in untaken conditional branches, rejects multiple-assignment store runs, rejects jumps into the literal region or any planned action offset, and emits per-instruction actions without changing `.rbc` encoding |
+| src/bytecode/vm.rs | +380 −19 | Adds per-frame SRA state and scalar slots, caches `Arc<SraPlan>` per `(chunk, path)` across frames, activates candidates only at the skipped `STORE` when the resolved target is global (falling back to a heap record in a later local scope such as a `for each` turn variable), intercepts literal key pushes/build/store and field reads/writes, falls back to dynamic access before activation, materializes active records through their resolved target when a frame unwinds/aborts, disables SRA for module frames, and leaves scalar-replaced reads uncounted by the heap inline cache |
 | src/bytecode/mod.rs | +1 | Declares the `sra` module |
-| tests/phase_187_escape_test.rs | +353 | Allocation-counting tests and semantic/escape/failure regression tests for SRA |
-| docs/PERFORMANCE_HISTORY.md | +27 | Records measured allocation control, hardware profile, and SRA invariants |
+| tests/phase_187_escape_test.rs | +918 | Allocation-counting tests (against forced-heap same-loop baselines, including active field-write interception) and semantic/escape/failure regression tests for SRA, plus Function/Test/Method frames, inactive fallback, multiple-assignment rollback, empty-record materialization, inline-cache accounting, and boundary regression coverage |
+| docs/PERFORMANCE_HISTORY.md | +30 | Records measured allocation control, hardware profile, and SRA invariants |
 
 ## Tests added
 | Test | Edge class covered |
 |---|---|
 | sra_eliminates_temporary_record_allocations | allocation elimination for non-escaping loop temporary |
 | sra_preserves_field_writes_and_duplicate_keys | duplicate-key last-wins and field mutation |
+| sra_eliminates_field_write_loop_allocations | allocation elimination proves active `WriteLoad`/`WriteProperty` interception for a field-writing loop |
 | sra_materializes_the_final_record_into_the_global_binding | materialization at frame end preserves record shape |
 | returned_record_escapes_and_keeps_record_semantics | return escape fallback |
 | listed_record_escapes_and_keeps_record_semantics | list-store escape fallback |
@@ -23,6 +24,20 @@
 | sra_preserves_nested_record_field_values | nested record value preservation |
 | sra_empty_record_loop_eliminates_allocations | empty record literal allocation elimination |
 | missing_or_added_fields_fall_back_to_a_heap_record | missing key read and dynamic field addition fallback |
+| edge_sra_inline_cache_accounting_matches_record_reads | scalar-replaced property reads keep per-site cache hit/miss accounting |
+| edge_sra_empty_singleton_and_boundary_fields_keep_values | empty, singleton, and boundary field reads preserve values |
+| edge_sra_property_on_nested_scalar_number_fails_cleanly | type mismatch failure assertion on scalar field chain |
+| edge_sra_duplicate_keys_and_reinitialization_keep_last_wins | duplicate-key last-wins across scalar-replacement reinitialization |
+| edge_sra_repeated_function_calls_share_inline_cache_sites | persistent per-site inline-cache accounting across repeated Function calls |
+| edge_sra_active_in_function_frame_failure | active Function frame materializes on failure unwind |
+| edge_sra_active_plan_in_test_frame_materializes | active Test frame scalar replacement and materialization |
+| edge_sra_inactive_write_before_literal_falls_back | read/write before an untaken literal branch keeps heap behavior |
+| edge_sra_multiple_assignment_tail_falls_back | multiple-assignment tail/head refusal rolls back without SRA publication |
+| edge_sra_empty_record_materializes | active empty record materializes with empty-record shape |
+| edge_sra_active_plan_in_method_frame_materializes | active Method frame scalar replacement and materialization |
+| edge_sra_mixed_inactive_active_reads_only_count_heap_accesses | inactive heap read and active scalar-replaced read at one site keep counters honest |
+| edge_sra_loop_variable_binding_is_not_promoted_to_global | `for each` turn variable named like a candidate stays local and never leaks to globals |
+| edge_sra_loop_variable_shadowing_preserves_global_binding | per-turn loop variable shadowing preserves an outer global record |
 
 ## Test requirements matrix
 - empty — covered by `sra_empty_record_loop_eliminates_allocations`
@@ -34,7 +49,7 @@
 - unicode — covered by `sra_preserves_unicode_field_values`
 - nesting_recursion — covered by `sra_preserves_nested_record_field_values`
 - duplicate_missing_keys — covered by `sra_preserves_field_writes_and_duplicate_keys` and `missing_or_added_fields_fall_back_to_a_heap_record`
-- malformed_input — N/A: analysis runs only on validated compiler-produced/host-constructed chunks; malformed bytecode remains rejected by existing decoder tests
+- malformed_input — covered by rejecting jumps into the literal region or any planned action offset in `sra.rs`; malformed bytecode remains rejected by existing decoder tests
 - resource_limit — N/A: no new runtime limit is added; materialization is bounded by the compile-time finite field list and SRA removes allocations
 
 ## Gates
@@ -43,8 +58,9 @@
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 994 passed, 0 failed |
-| cargo test --test phase_187_escape_test | 11 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-187" | pass |
+| cargo test --test phase_187_escape_test | 26 passed, 0 failed |
+| cargo test --test phase_151_inline_cache_test | 8 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-187" | pass (preflight clean; full gate runs after completion) |
 
 ## Invariants touched
 - No language surface, `.rb`/`.rbl` extension, grammar, value variants, or public error variants changed.
@@ -52,5 +68,7 @@
 - Escaping records (return, list storage, closure capture, unknown/added fields, aliases) fall back to ordinary heap records with existing semantics.
 
 ## Known gaps / follow-ups
-- Analysis is intentionally conservative and per-block: cross-block references, calls, try/match regions, runtime constants, and local-scope bindings disable SRA rather than attempting interprocedural or local-escape analysis.
+- Analysis is intentionally conservative and per-block: cross-block references, calls, try/match regions, runtime constants, and local-scope bindings at frame entry disable SRA; a candidate shadowed later by a `for each` turn variable falls back to heap records for that execution rather than promoting to globals.
 - Only bindings initialized by one record literal with known existing fields are candidates; records gaining fields later stay on the heap.
+- Property access inside a loop that does not also contain the candidate's literal stays on the heap so long-lived records keep their inline-cache fast path.
+- The `BuildRecord` stale-target publication branch was removed: activation only happens in `SkipStore` when the resolved target is `Global`, so an active candidate always targets `Global`; a literal under an iteration-scope shadow is materialized locally and never activates.
