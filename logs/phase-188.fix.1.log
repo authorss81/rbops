@@ -1,0 +1,3165 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1,120p' docs/BYTECODE.md
+# The Redblue bytecode format (`.rbc`)
+
+**Format version: 9.** This document is the normative description of the file
+`rb compile` writes and `rb dis` reads. The encoder and decoder that implement
+it are `src/bytecode/format.rs`; the instruction set is
+`src/bytecode/opcode.rs`.
+
+Stage **S1a** defines the format and the two tools; stage **S1b** implements
+the bytecode VM, so `rb vm file.rbc` runs it. This is both the description of
+the file and the contract the interpreter executes.
+
+## Reading this document
+
+Every number in a byte offset column is a byte count. Multi-byte integers are
+**little-endian, unsigned, two's complement-free**: `u16` for the version,
+`u32` for everything else. There is no padding anywhere and no alignment
+requirement: a `.rbc` is a packed byte stream and is read in exactly the order
+it is written.
+
+Two rules govern every change to this format:
+
+1. **A byte value already written into a file never changes.** An opcode, a
+   block kind and a constant tag keep their numbers forever. A retired one is
+   reserved, not reused.
+2. **Any change an earlier reader would refuse, or would decode differently,
+   bumps `FORMAT_VERSION`.** That includes an instruction added at a byte value
+   no earlier version used: every earlier file still means what it meant, but a
+   reader older than the addition has no instruction for the new byte and
+   refuses the file, so the file must say a version that reader does not know
+   rather than one it claims to support. A reader refuses a version it does not
+   know rather than guessing. Versions 3, 4, 6 and 7 all bumped the version for
+   an added instruction.
+
+## File layout
+
+```
++----------------------------------+
+| magic          4 bytes  "RED\x1a"|
++----------------------------------+
+| format version 2 bytes  u16      |
++----------------------------------+
+| constant count  4 bytes  u32      |
++----------------------------------+
+| constant pool   variable          |
++----------------------------------+
+| main block      variable          |
++----------------------------------+
+```
+
+### Magic
+
+`52 45 44 1a` — `RED` followed by `0x1A`, the "end of text" control character.
+The control byte means a file whose line endings some tool converted is
+detected rather than half-read.
+
+A file that does not begin with the magic is refused with
+`not a Redblue bytecode file`.
+
+### Format version
+
+A `u16`. This build reads and writes `8`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 9`.
+
+#### What each version changed
+
+Versions 1 and 2 changed no byte value and no record layout — only what an
+operand means, and one refusal. Versions 3, 4, 6, 7, 8 and 9 each added
+instructions, constant tags or record fields at byte values no earlier version
+used, so the numbers written into a file still mean what they meant; the
+version word moved with each addition, under rule 2. Version 5 changed no byte
+value: it gave the `NOP` a second marker operand, which is an operand a `NOP`
+had no use for.
+
+| Version | Change |
+|---|---|
+| 1 | The original format. |
+| 2 | `DEF_OBJECT`'s secondary operand became the constant index of the object it extends — `NO_CONST` when it extends nothing — where version 1 wrote a flag that discarded the parent's name. `DEF_FIELD` became the consumer of the value pushed immediately before it, so a field's `default` is compiled instead of dropped. The decoder refuses a constant pool that reaches the reserved index `NO_CONST`. |
+| 3 | Added `DECLARE_CONST`, which `constant NAME to <expr>` compiles to. Versions 1 and 2 compiled the same declaration to `STORE`, which does not say the name is read-only, so the file could not be told apart from a `set`. A version-2 file is refused rather than read as a program whose constants could be rebound. |
+| 4 | `IMPORT`'s secondary operand became the name it binds — the alias the source wrote, or the module's own name when it wrote none — where version 3 wrote the filler `0`. Read as version 4, a version-3 file's `IMPORT` would bind `constants[0]`, which is whichever name happened to be first in the pool rather than the one the source named. Added `MODULE` and `EXPORT`, which a `module NAME … end` declaration compiles to; version 3 compiled such a declaration's body inline and the declaration itself to nothing, so a file written then says nothing about where the module begins or what it publishes. A version-3 file is refused rather than half-read. |
+| 5 | Every statement a program *runs* begins with a `NOP` whose operand is `STATEMENT_MARKER`, and that marker is where the step budget is charged. A version-4 file has no marker, so a VM read it would charge that program nothing at all and the budget would silently not apply to it. A version-4 file is refused rather than run unbounded. |
+| 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
+| 7 | Added `MATCH`, `END_MATCH` and `MATCH_FAIL` at bytes 50–52, which `when … matches` compiles to, and added constant tag 4 `Pattern`, which `MATCH` reads. A version-6 file is refused rather than half-read as a program with pattern instructions it cannot run or pattern constants it cannot decode. |
+| 8 | Added `DROP` at byte 53, which releases a local binding after its last use: a loop turn, a parameter path or a catch body gives its value back then rather than waiting for teardown. No earlier version assigned byte 53, so every earlier file still means what it meant; a version-7 build, though, has no instruction for that byte, and the version word moves with the addition so a reader older than it refuses the version rather than reaching an instruction it cannot read. A version-7 file is refused by this build for the same reason: one version word names one instruction set. |
+| 9 | Added `ADD_INT` and `ADD_NUM` at bytes 54 and 55, the type-specialized numeric addition fast paths the VM installs at monomorphic loop sites. Each guards its own operands and falls back to `ADD` on a type switch or overflow, so they add no new result or failure of their own. No earlier version assigned bytes 54 or 55; a version-8 build has no instruction for them and the version word moves so it refuses the file rather than reaching an unknown byte. |
+
+An earlier file is refused rather than half-read: the same bytes would mean
+two different things, and rule 2 above is what makes that a new version rather
+than an edit.
+
+### Constant pool
+
+The pool is **one per file**, shared by every block, so a name used inside a
+function body is the same entry as the same name used outside it.
+
+Each entry starts with a one-byte tag:
+
+| Tag | Constant | Payload |
+|---|---|---|
+| 0 | `nothing` | — |
+| 1 | number | 8 bytes, IEEE-754 `f64` |
+| 2 | `yes` / `no` | 1 byte: `0` is no, `1` is yes, anything else is refused |
+| 3 | text | `u32` byte length, then that many bytes of UTF-8 |
+| 4 | pattern | one-byte form tag and its payload, described below |
+
+A pattern entry begins with a one-byte form tag. Tag `0` is a number (8 bytes,
+IEEE-754 `f64`); `1` is text (length-prefixed UTF-8); `2` is `yes` or `no` (1
+byte, `0` or `1`, anything else refused); `3` is `nothing`; `4` is a binding
+name (length-prefixed UTF-8); `5` is a list — a `u32` item count, that many
+nested patterns, then a rest marker (`0` for none, `1` followed by a
+length-prefixed binding name); `6` is a record — a `u32` field count, then for
+each field a length-prefixed key and a nested pattern. A pattern nested more
+than `MAX_PATTERN_DEPTH` (64) levels below the root is refused while decoding,
+before recursing past it.
+
+Text that is not valid UTF-8 is refused. A length longer than the bytes left in
+the file is refused before anything is allocated.
+
+Text entries are interned by the compiler: a name used a hundred times is one
+entry. Number and `yes`/`no` entries are not interned.
+[0m$ [0msed -n '1,240p' tests/phase_188_numeric_specialization_test.rs
+//! Phase 188: type-specialized numeric fast paths (`ADD_INT` / `ADD_NUM`).
+//!
+//! A hot loop that adds numbers used to dispatch the full dynamic
+//! `runtime::binary_op` match on every iteration. These tests pin the
+//! observable behaviour of the specialized opcodes: a monomorphic numeric loop
+//! takes the fast path, a mid-loop type switch or integer overflow falls back
+//! to the generic operation without a wrong answer, and a hand-built chunk
+//! containing either opcode keeps the generic failure messages.
+
+use redblue::bytecode::vm::BytecodeVm;
+use redblue::bytecode::{disassemble, Chunk, Instruction, Opcode};
+use redblue::{compile_source, Error, Value};
+
+fn compile(source: &str) -> Chunk {
+    compile_source(source).unwrap_or_else(|error| panic!("{source:?} must compile: {error}"))
+}
+
+fn run_chunk(chunk: &Chunk) -> (BytecodeVm, Result<Value, Error>) {
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let result = vm.run(chunk);
+    (vm, result)
+}
+
+fn run(source: &str) -> BytecodeVm {
+    let chunk = compile(source);
+    let (vm, result) = run_chunk(&chunk);
+    result.unwrap_or_else(|error| panic!("{source:?} must run: {error}"));
+    vm
+}
+
+/// Replaces the first generic `ADD` in `main` with `opcode`.
+fn replace_first_add(chunk: &mut Chunk, opcode: Opcode) {
+    let instruction = chunk
+        .main
+        .code
+        .iter_mut()
+        .find(|instruction| instruction.opcode == Opcode::Add)
+        .unwrap_or_else(|| panic!("the program must contain an ADD to replace"));
+    instruction.opcode = opcode;
+}
+
+#[test]
+fn hot_numeric_loop_uses_the_specialized_add_fast_path() {
+    let mut vm = run("set total to 0\n\
+         for each i from 1 to 1000\n\
+             set total to total + i\n\
+         end\n\
+         say total\n");
+
+    assert_eq!(vm.take_output(), vec!["500500".to_string()]);
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "a monomorphic integer loop must specialize its ADD site: hits={} fallbacks={}",
+        vm.numeric_fast_path_hits(),
+        vm.numeric_fast_path_fallbacks()
+    );
+}
+
+#[test]
+fn edge_mid_loop_type_switch_from_int_to_float_falls_back_safely() {
+    let source = "set total to 0\n\
+         set value to 1\n\
+         set turn to 0\n\
+         repeat 100 times\n\
+             set turn to turn + 1\n\
+             set total to total + value\n\
+             if turn is 20 then\n\
+                 set value to 0.5\n\
+             end\n\
+         end\n\
+         say total\n";
+    let mut vm = run(source);
+
+    assert_eq!(vm.take_output(), vec!["60".to_string()]);
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the integer turns must have specialized the site"
+    );
+    assert!(
+        vm.numeric_fast_path_fallbacks() >= 1,
+        "the mid-loop switch to a float must trip the ADD_INT guard: hits={} fallbacks={}",
+        vm.numeric_fast_path_hits(),
+        vm.numeric_fast_path_fallbacks()
+    );
+}
+
+#[test]
+fn edge_mid_loop_type_switch_from_int_to_text_falls_back_safely() {
+    let source = "set a to 1\n\
+         set b to 2\n\
+         set out to 0\n\
+         set turn to 0\n\
+         repeat 100 times\n\
+             set turn to turn + 1\n\
+             set out to a + b\n\
+             if turn is 20 then\n\
+                 set a to \"x\"\n\
+                 set b to \"y\"\n\
+             end\n\
+         end\n\
+         say out\n";
+    let mut vm = run(source);
+
+    assert_eq!(vm.take_output(), vec!["xy".to_string()]);
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the numeric turns must have specialized the site"
+    );
+    assert!(
+        vm.numeric_fast_path_fallbacks() >= 1,
+        "the mid-loop switch to text must trip the ADD_INT guard: hits={} fallbacks={}",
+        vm.numeric_fast_path_hits(),
+        vm.numeric_fast_path_fallbacks()
+    );
+}
+
+#[test]
+fn edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer() {
+    let source = "set x to 0\n\
+         set step to 1\n\
+         set turn to 0\n\
+         repeat 40 times\n\
+             set turn to turn + 1\n\
+             if turn is 20 then\n\
+                 set x to 4611686018427387904\n\
+                 set step to 4611686018427387904\n\
+             end\n\
+             set x to x + step\n\
+         end\n\
+         x\n";
+    let chunk = compile(source);
+    let (vm, result) = run_chunk(&chunk);
+    let value = result.expect("the loop must finish with the finite f64 sum");
+    let expected = redblue::run_source_value(source).expect("the tree-walking VM must agree");
+
+    assert_eq!(
+        value.to_string(),
+        expected.to_string(),
+        "the overflow fallback must give the exact generic f64 result"
+    );
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the small-integer prefix must specialize the ADD site"
+    );
+    assert!(
+        vm.numeric_fast_path_fallbacks() >= 1,
+        "crossing i64::MAX must fall back to the generic path: hits={} fallbacks={}",
+        vm.numeric_fast_path_hits(),
+        vm.numeric_fast_path_fallbacks()
+    );
+}
+
+#[test]
+fn edge_non_finite_float_sum_falls_back_to_the_generic_error() {
+    let source = "set x to 1e308\n\
+         set step to 5e306\n\
+         repeat 20 times\n\
+             set x to x + step\n\
+         end\n\
+         x\n";
+    let chunk = compile(source);
+    let (vm, result) = run_chunk(&chunk);
+
+    let error = result.expect_err("a sum past f64::MAX must fail, not become infinity");
+    assert!(
+        matches!(error, Error::Runtime(_, _)),
+        "the failure kind must stay Runtime: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("infinity is not a finite number"),
+        "the generic number refusal must be preserved, got: {error}"
+    );
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the finite prefix must take the ADD_NUM fast path"
+    );
+    assert!(
+        vm.numeric_fast_path_fallbacks() >= 1,
+        "the overflowing sum must fall back before refusing: hits={} fallbacks={}",
+        vm.numeric_fast_path_hits(),
+        vm.numeric_fast_path_fallbacks()
+    );
+}
+
+#[test]
+fn edge_singleton_and_empty_loops_stay_generic_and_correct() {
+    for (turns, expected) in [("0", "0"), ("1", "1"), ("8", "8")] {
+        let source = format!(
+            "set total to 0\nrepeat {turns} times\n    set total to total + 1\nend\nsay total\n"
+        );
+        let mut vm = run(&source);
+        assert_eq!(vm.take_output(), vec![expected.to_string()]);
+        assert_eq!(
+            vm.numeric_fast_path_hits(),
+            0,
+            "a loop of {turns} turns is not hot enough to specialize"
+        );
+    }
+
+    let mut vm = run("set total to 0\n\
+         repeat 9 times\n\
+             set total to total + 1\n\
+         end\n\
+         say total\n");
+    assert_eq!(vm.take_output(), vec!["9".to_string()]);
+    assert_eq!(
+        vm.numeric_fast_path_hits(),
+        1,
+        "the ninth turn is the first specialized execution"
+    );
+}
+
+#[test]
+fn edge_nested_numeric_loops_specialize_without_drifting() {
+    let source = "set total to 0\n\
+         for each i from 1 to 100\n\
+             for each j from 1 to 10\n\
+                 set total to total + i + j\n\
+             end\n\
+         end\n\
+         say total\n";
+    let mut vm = run(source);
+
+    assert_eq!(vm.take_output(), vec!["56000".to_string()]);
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the inner loop's additions must specialize"
+    );
+}
+
+#[test]
+fn edge_add_int_and_add_num_round_trip_and_use_fast_paths() {
+    for (source, opcode, mnemonic, expected) in [
+        (
+            "set a to 2\nset b to 3\nsay a + b\n",
+            Opcode::AddInt,
+            "ADD_INT",
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '240,520p' tests/phase_188_numeric_specialization_test.rs
+"ADD_INT",
+            "5",
+        ),
+        (
+            "set a to 2.5\nset b to 1.25\nsay a + b\n",
+            Opcode::AddNum,
+            "ADD_NUM",
+            "3.75",
+        ),
+    ] {
+        let mut chunk = compile(source);
+        replace_first_add(&mut chunk, opcode);
+        let bytes = chunk.encode();
+        let decoded = Chunk::decode(&bytes).expect("the specialized opcode must decode");
+        assert_eq!(decoded, chunk);
+        assert!(
+            disassemble(&decoded).contains(mnemonic),
+            "the disassembly must name {mnemonic}:\n{}",
+            disassemble(&decoded)
+        );
+
+        let (mut vm, result) = run_chunk(&decoded);
+        result.expect("the specialized opcode must run");
+        assert_eq!(vm.take_output(), vec![expected.to_string()]);
+        assert_eq!(vm.numeric_fast_path_hits(), 1);
+        assert_eq!(vm.numeric_fast_path_fallbacks(), 0);
+    }
+}
+
+#[test]
+fn edge_add_int_falls_back_on_unicode_text_and_type_mismatch() {
+    for opcode in [Opcode::AddInt, Opcode::AddNum] {
+        let mut chunk = compile(
+            "set a to \"héllo \"\n\
+             set b to \"世界\"\n\
+             say a + b\n",
+        );
+        replace_first_add(&mut chunk, opcode);
+        let decoded = Chunk::decode(&chunk.encode()).expect("chunk must decode");
+        let (mut vm, result) = run_chunk(&decoded);
+        result.unwrap_or_else(|error| panic!("{opcode:?} must fall back to text +: {error}"));
+
+        assert_eq!(vm.take_output(), vec!["héllo 世界".to_string()]);
+        assert_eq!(vm.numeric_fast_path_hits(), 0);
+        assert_eq!(vm.numeric_fast_path_fallbacks(), 1);
+    }
+}
+
+#[test]
+fn edge_add_num_on_mixed_types_preserves_the_runtime_error() {
+    for opcode in [Opcode::AddInt, Opcode::AddNum] {
+        let mut chunk = compile("set a to \"x\"\nset b to 1\nsay a + b\n");
+        replace_first_add(&mut chunk, opcode);
+        let (vm, result) = run_chunk(&chunk);
+
+        let error = result.expect_err("text + number must still fail");
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "the failure kind must stay Runtime: {error:?}"
+        );
+        assert_eq!(error.message(), "Cannot add non-numbers");
+        assert_eq!(vm.numeric_fast_path_fallbacks(), 1);
+    }
+}
+
+#[test]
+fn edge_specialized_opcode_with_empty_stack_is_a_clean_error() {
+    for opcode in [Opcode::AddInt, Opcode::AddNum] {
+        let mut chunk = compile("set a to 1\n");
+        chunk.main.code = vec![Instruction {
+            opcode,
+            arg: 0,
+            aux: 0,
+            line: 1,
+        }];
+        let (_, result) = run_chunk(&chunk);
+
+        let error = result.expect_err("a specialized ADD with no operands must fail");
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "the failure kind must stay Runtime: {error:?}"
+        );
+        assert_eq!(
+            error.message(),
+            "bytecode left the operand stack empty where a value was needed"
+        );
+    }
+}
+
+#[test]
+fn edge_specialized_fast_path_still_charges_the_step_budget() {
+    let source = "set total to 0\n\
+         set value to 1\n\
+         repeat 1000 times\n\
+             set total to total + value\n\
+         end\n\
+         total\n";
+    let chunk = compile(source);
+    let mut vm = BytecodeVm::with_max_steps(80);
+    vm.set_echo(false);
+
+    let error = vm
+        .run(&chunk)
+        .expect_err("the step budget must stop the loop even on the fast path");
+    assert!(
+        matches!(error, Error::Limit(_, _)),
+        "the failure kind must stay Limit: {error:?}"
+    );
+    assert!(
+        vm.numeric_fast_path_hits() > 0,
+        "the fast path must have run before the budget ran out"
+    );
+}
+[0m$ [0msed -n '700,880p' src/bytecode/vm.rs
+} else {
+            (top as usize..index)
+                .find(|at| {
+                    block.code[*at].opcode == Opcode::JumpIfFalse && block.code[*at].arg > back_edge
+                })
+                .map(|at| block.code[at].arg)
+                // A `while` whose body cannot leave of its own accord — an empty
+                // body — has no exit jump, so the end of the loop is the
+                // instruction after the backward jump.
+                .unwrap_or(back_edge + 1)
+        };
+        sites.push(LoopSite {
+            top,
+            back_edge,
+            exit,
+            iterator,
+            kind,
+        });
+    }
+    sites
+}
+
+/// The `Span` a failure at `line` is reported against. A `0` is a synthetic
+/// instruction the compiler inserted, and has no line to name.
+fn line_span(line: u32) -> Span {
+    Span::new(line as usize, 1)
+}
+
+/// The `BinaryOp` an arithmetic opcode stands for.
+///
+/// The operators are the parser's own enum rather than a second copy, which is
+/// what makes a bytecode `ADD` and a tree-walked `+` the same operation instead
+/// of two that agree today.
+fn binary_operator(opcode: Opcode) -> &'static BinaryOp {
+    static ADD: BinaryOp = BinaryOp::Add;
+    static SUB: BinaryOp = BinaryOp::Sub;
+    static MUL: BinaryOp = BinaryOp::Mul;
+    static DIV: BinaryOp = BinaryOp::Div;
+    static MOD: BinaryOp = BinaryOp::Mod;
+    static EQUAL: BinaryOp = BinaryOp::Equal;
+    static NOT_EQUAL: BinaryOp = BinaryOp::NotEqual;
+    static LESS: BinaryOp = BinaryOp::Less;
+    static LESS_EQUAL: BinaryOp = BinaryOp::LessEqual;
+    static GREATER: BinaryOp = BinaryOp::Greater;
+    static GREATER_EQUAL: BinaryOp = BinaryOp::GreaterEqual;
+    static AND: BinaryOp = BinaryOp::And;
+    static OR: BinaryOp = BinaryOp::Or;
+    static IN: BinaryOp = BinaryOp::In;
+    match opcode {
+        Opcode::Add => &ADD,
+        Opcode::Sub => &SUB,
+        Opcode::Mul => &MUL,
+        Opcode::Div => &DIV,
+        Opcode::Mod => &MOD,
+        Opcode::Equal => &EQUAL,
+        Opcode::NotEqual => &NOT_EQUAL,
+        Opcode::Less => &LESS,
+        Opcode::LessEqual => &LESS_EQUAL,
+        Opcode::Greater => &GREATER,
+        Opcode::GreaterEqual => &GREATER_EQUAL,
+        Opcode::And => &AND,
+        Opcode::Or => &OR,
+        _ => &IN,
+    }
+}
+
+/// The exact `i64` a `number` holds, when it is a whole number in range.
+///
+/// Redblue numbers are `f64`, so only whole numbers inside `i64`'s range can
+/// take the integer fast path. Negative zero is excluded because adding it
+/// through `i64` would lose the sign bit that IEEE-754 addition preserves.
+fn exact_i64(value: &Value) -> Option<i64> {
+    let ValueKind::Number(number) = value.kind() else {
+        return None;
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return None;
+    }
+    if *number == 0.0 && number.is_sign_negative() {
+        return None;
+    }
+    // -2^63 is exactly representable and is `i64::MIN`; 2^63 is one past
+    // `i64::MAX`, so the upper bound is exclusive.
+    if *number < -9_223_372_036_854_775_808.0 || *number >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(*number as i64)
+}
+
+/// The numeric kind an `ADD` site's operands are worth specializing for.
+fn numeric_kind(left: &Value, right: &Value) -> Option<NumericKind> {
+    match (left.kind(), right.kind()) {
+        (ValueKind::Number(_), ValueKind::Number(_)) => {
+            if exact_i64(left).is_some() && exact_i64(right).is_some() {
+                Some(NumericKind::Int)
+            } else {
+                Some(NumericKind::Float)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The result of `ADD_INT`, or `None` when the operands need the generic path.
+fn add_int_fast(left: &Value, right: &Value) -> Option<Value> {
+    let left = exact_i64(left)?;
+    let right = exact_i64(right)?;
+    let sum = left.checked_add(right)?;
+    Some(Value::Number(sum as f64))
+}
+
+/// The result of `ADD_NUM`, or `None` when the operands need the generic path.
+fn add_num_fast(left: &Value, right: &Value) -> Option<Value> {
+    let (ValueKind::Number(left), ValueKind::Number(right)) = (left.kind(), right.kind()) else {
+        return None;
+    };
+    let sum = *left + *right;
+    if sum.is_finite() {
+        Some(Value::Number(sum))
+    } else {
+        None
+    }
+}
+
+/// The `UnaryOp` a unary opcode stands for.
+fn unary_operator(opcode: Opcode) -> &'static UnaryOp {
+    static NEG: UnaryOp = UnaryOp::Neg;
+    static NOT: UnaryOp = UnaryOp::Not;
+    match opcode {
+        Opcode::Neg => &NEG,
+        _ => &NOT,
+    }
+}
+
+/// The paths an `import` of `name` is looked for under `root`, in order — the
+/// version the manifest there pins it to first, then the same candidates, in the
+/// same order, as the tree-walking VM uses. That includes the package's own
+/// `src/` directory: it is where a package's `main` module lives, and a test
+/// run from the package root imports it by name.
+///
+/// `pinned` is handed in rather than looked up. A program is answered from one
+/// manifest, so this VM resolves it once — [`BytecodeVm::pins`] — and every
+/// `IMPORT` it runs is answered from that one resolution, as the analyzer's are
+/// and as the tree-walking VM's are. Asked per import, this was a manifest read
+/// and a `modules/*/*` directory scan per `IMPORT` instruction, against the same
+/// answer each time.
+///
+/// The paths it returns are **rooted** — already joined to `root` — because that
+/// is the text a filesystem is asked about. On `wasm32-unknown-unknown` the
+/// filesystem is a map from path text to bytes, so a `std::fs` probe here would
+/// compile, pass every native test, and find no module there at all.
+fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    if let Some(pinned) = pinned {
+        paths.push(pinned.to_string());
+    }
+    paths.extend([
+        format!("modules/{name}.rbl"),
+        format!("modules/{name}.redblue"),
+        format!("modules/{name}.rb"),
+        format!("src/{name}.rbl"),
+        format!("src/{name}.redblue"),
+        format!("src/{name}.rb"),
+        format!("./modules/{name}"),
+        name.to_string(),
+    ]);
+
+    paths
+        .into_iter()
+        .map(|path| crate::vfs::rooted(root, &path))
+        .collect()
+}
+
+/// Where the `try` name a file wrote splits into the two names it carries.
+///
+/// `CALL_METHOD` carries `receiver.method` and `SET_PROPERTY` carries
+/// `object.property`. A name with no dot in it is the one shape the language
+/// does not have: a method call whose receiver was an expression rather than a
+/// name.
+fn split_dotted(name: &str) -> Option<(&str, &str)> {
+    name.find('.').map(|dot| (&name[..dot], &name[dot + 1..]))
+[0m$ [0mcat phases/phase-188/REPORT.md 2>/dev/null || find . -path '*phase-188*' -maxdepth 4 -type f
+# Phase 188 — Whole-Program Type Specialization & Monomorphic Unboxing
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| `src/bytecode/opcode.rs` | +19 −0 | Added `ADD_INT` (byte 54) and `ADD_NUM` (byte 55), with names and operand metadata; both pop two operands from the stack and carry no operand bytes. |
+| `src/bytecode/vm.rs` | +219 −2 | Added per-frame, per-instruction numeric feedback for `ADD` sites inside loops. After 8 consecutive observations of one numeric kind, an `ADD` site runs the guarded `ADD_INT` (exact-`i64`) or `ADD_NUM` (finite-`f64`) fast path; a type switch, non-finite sum, or `i64` overflow falls back to `runtime::binary_op(Add)` and resets the site to learn again. `ADD_INT`/`ADD_NUM` decoded directly from a `.rbc` are also guarded and fall back to generic `ADD`. Added `numeric_fast_path_hits()` / `numeric_fast_path_fallbacks()` counters. |
+| `src/bytecode/format.rs` | +6 −1 | Bumped `FORMAT_VERSION` 8 → 9 and documented version 9's two opcodes. |
+| `bootstrap/compiler.rb` | +1 −1 | The self-hosted compiler now writes format version word 9, keeping the stage1/stage2 fixed point byte-identical. |
+| `tests/phase_188_numeric_specialization_test.rs` | +352 | 12 new phase tests covering specialization, mid-loop type switches, overflow, non-finite sums, direct opcode guards, malformed stack, step budget, and nested loops. |
+| `tests/bytecode_test.rs` | +20 −1 | Pinned `ADD_INT` at byte 54 and `ADD_NUM` at byte 55, the opcode table ending at `ADD_NUM`, and their no-operand metadata. |
+| `tests/typed_catch_test.rs` | +5 −5 | Advanced the format-version snapshot from 8 to 9 and explained the new opcodes. |
+| `docs/BYTECODE.md` | +7 −4 | Documented format version 9, the two opcode rows, the version-history entry, and the v9 disassembly banner. |
+| `NATIVE.md` | +23 −22 | Updated the documented `.rbc` version to 9 and followed the shifted `format.rs`, `opcode.rs`, and `vm.rs` citations. |
+| `README.md` | +1 −1 | Bytecode format named v9. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| `hot_numeric_loop_uses_the_specialized_add_fast_path` | happy path: monomorphic integer loop specializes and returns the exact sum |
+| `edge_mid_loop_type_switch_from_int_to_float_falls_back_safely` | mid-loop dynamic type switch from integer to float trips the `ADD_INT` guard and preserves the exact result |
+| `edge_mid_loop_type_switch_from_int_to_text_falls_back_safely` | mid-loop dynamic type switch from numbers to text falls back to generic `ADD` and preserves string concatenation |
+| `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` | numeric boundary: crossing `i64::MAX` falls back to the generic `f64` path and matches the tree-walking VM |
+| `edge_non_finite_float_sum_falls_back_to_the_generic_error` | numeric boundary / failure: a sum past `f64::MAX` falls back and keeps the exact `RuntimeError` |
+| `edge_singleton_and_empty_loops_stay_generic_and_correct` | empty / singleton / boundary: 0, 1, and 8 turns stay generic; the 9th turn is the first specialized execution |
+| `edge_nested_numeric_loops_specialize_without_drifting` | nesting: nested loops specialize without changing the result |
+| `edge_add_int_and_add_num_round_trip_and_use_fast_paths` | round-trip: hand-built `ADD_INT`/`ADD_NUM` decode, disassemble, run, and report fast-path hits |
+| `edge_add_int_falls_back_on_unicode_text_and_type_mismatch` | Unicode / type mismatch: specialized opcodes fall back on multi-byte text concatenation |
+| `edge_add_num_on_mixed_types_preserves_the_runtime_error` | malformed input / failure: mixed text and number still produces `Cannot add non-numbers` |
+| `edge_specialized_opcode_with_empty_stack_is_a_clean_error` | out of bounds / failure: a specialized opcode with no operands is a clean `Runtime` error, not a panic |
+| `edge_specialized_fast_path_still_charges_the_step_budget` | resource limit: the step budget stops the loop even after specialization |
+
+## Edge-case matrix
+| Row | Covered / N/A + why |
+|---|---|
+| empty | covered by `edge_singleton_and_empty_loops_stay_generic_and_correct` (0 turns) and `edge_specialized_opcode_with_empty_stack_is_a_clean_error` (empty operand stack). |
+| singleton | covered by `edge_singleton_and_empty_loops_stay_generic_and_correct` (1 turn and the 9th-turn threshold boundary). |
+| boundary | covered by the threshold test (8 vs 9 turns) and `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` (`i64` overflow boundary). |
+| out_of_bounds | covered by `edge_specialized_opcode_with_empty_stack_is_a_clean_error`: popping from an empty stack is a `Runtime` error, not an index panic. |
+| type_mismatch | covered by `edge_mid_loop_type_switch_from_int_to_float_falls_back_safely`, `edge_mid_loop_type_switch_from_int_to_text_falls_back_safely`, `edge_add_int_falls_back_on_unicode_text_and_type_mismatch`, and `edge_add_num_on_mixed_types_preserves_the_runtime_error`. |
+| numeric_boundary | covered by `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` and `edge_non_finite_float_sum_falls_back_to_the_generic_error`; `-0.0` and values beyond `i64` are guarded out of `ADD_INT` by `exact_i64`. |
+| unicode | covered by `edge_add_int_falls_back_on_unicode_text_and_type_mismatch` (multi-byte text fallback). |
+| nesting_recursion | covered by `edge_nested_numeric_loops_specialize_without_drifting`. |
+| duplicate_missing_keys | N/A: arithmetic operands are values, not records or maps; no keyed access is added. |
+| malformed_input | covered by `edge_specialized_opcode_with_empty_stack_is_a_clean_error` and `edge_add_num_on_mixed_types_preserves_the_runtime_error`. |
+| resource_limit | covered by `edge_specialized_fast_path_still_charges_the_step_budget`. |
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 994 passed, 0 failed, 0 ignored |
+| cargo test --test phase_188_numeric_specialization_test | 12 passed, 0 failed, 0 ignored |
+| cargo test --test bytecode_test | 53 passed, 0 failed, 0 ignored |
+| cargo test --test bytecode_docs_test | 21 passed, 0 failed, 0 ignored |
+| cargo test --test typed_catch_test | 19 passed, 0 failed, 0 ignored |
+| cargo test --test disasm_cli_test | 11 passed, 0 failed, 0 ignored |
+| cargo test --lib native_study | 8 passed, 0 failed, 0 ignored |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-188" | pass (PREFLIGHT CLEAN; diff-based checks only) |
+
+## Invariants touched
+- Bytecode instruction set gained `ADD_INT` (byte 54) and `ADD_NUM` (byte 55); `FORMAT_VERSION` moved 8 → 9. No previously assigned byte value changed meaning, and the self-hosted compiler writes the matching version word 9.
+- Language syntax, `Value` variants, and `Error` variants are unchanged. The fast paths preserve generic `ADD` results and error wording by falling back on non-integer/non-number operands, `i64` overflow, and non-finite sums.
+- `ADD` outside a loop remains on the generic path; specialization state is per frame and per instruction site, and direct `ADD_INT`/`ADD_NUM` instructions guard every execution.
+
+## Known gaps / follow-ups
+- Specialization is runtime-only feedback inside the bytecode VM; the compiler still emits generic `ADD`. A future phase can lower observed loop sites to `ADD_INT`/`ADD_NUM` in the instruction stream and extend the same guarded fast paths to `SUB`, `MUL`, and comparisons.
+- Feedback is per frame instance, so each invocation of a function retrains its loop sites. A chunk-wide feedback table could share the profile across calls without changing semantics.
+[0m$ [0mgrep -rn "stated_format_version\|reads and writes" tests/ src/ | head -50
+tests/bytecode_docs_test.rs:86:fn stated_format_version(document: &str) -> Result<u16, String> {
+tests/bytecode_docs_test.rs:145:    let stated = stated_format_version(document)?;
+tests/bytecode_docs_test.rs:184:    assert_eq!(stated_format_version(&stale), Ok(4));
+src/runtime.rs:6632:        // Struct packing: the fixed-width, endian-explicit reads and writes a
+src/bytecode/format.rs:25:/// The format version this build reads and writes.
+src/bytecode/format.rs:903:            ("docs/BYTECODE.md", "reads and writes"),
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1,220p' tests/bytecode_docs_test.rs
+//! Guards that `docs/BYTECODE.md` describes the bytecode this build actually
+//! implements.
+//!
+//! The document calls itself normative, so a stale opening tells a reader to
+//! write a different format than the encoder writes. These tests read the
+//! document exactly as a reader would and compare it against
+//! `redblue::bytecode::FORMAT_VERSION`.
+
+use std::fs;
+use std::path::Path;
+
+use redblue::bytecode::FORMAT_VERSION;
+
+fn document() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/BYTECODE.md");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("docs/BYTECODE.md should be readable: {error}"))
+}
+
+fn native_study() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("NATIVE.md");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("NATIVE.md should be readable: {error}"))
+}
+
+/// Collapse every whitespace run (including Markdown line wraps) so a harmless
+/// reflow cannot change what the prose says.
+fn normalized_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn companion_docs() -> (String, String) {
+    let bootstrap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/BOOTSTRAP.md");
+    let readme_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let bootstrap = fs::read_to_string(&bootstrap_path)
+        .unwrap_or_else(|error| panic!("docs/BOOTSTRAP.md should be readable: {error}"));
+    let readme = fs::read_to_string(&readme_path)
+        .unwrap_or_else(|error| panic!("README.md should be readable: {error}"));
+    (bootstrap, readme)
+}
+
+/// Whether the prose claims that nothing runs a `.rbc`.
+///
+/// Markdown emphasis and inline code are invisible to a reader, so a guard
+/// that matches only the plain spelling cannot catch the historical
+/// `Nothing *runs* a \`.rbc\` yet` sentence it was added to prevent. Strip the
+/// markup, fold case and collapse whitespace before matching so any spelling
+/// of the claim is rejected.
+fn claims_nothing_runs_a_rbc(text: &str) -> bool {
+    let unmarked: String = text
+        .chars()
+        .filter(|character| !matches!(character, '*' | '`' | '_'))
+        .collect();
+    let normalized = unmarked
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    normalized.contains("nothing runs a .rbc")
+}
+
+/// The companion documents must agree with `docs/BYTECODE.md`: they may not
+/// repeat the stale "nothing runs a `.rbc`" claim and must name the VM.
+fn validate_companion_docs(bootstrap: &str, readme: &str) -> Result<(), String> {
+    for (name, text) in [("docs/BOOTSTRAP.md", bootstrap), ("README.md", readme)] {
+        if claims_nothing_runs_a_rbc(text) {
+            return Err(format!(
+                "{name} still claims `Nothing runs a .rbc`; `rb vm` runs one"
+            ));
+        }
+        if !text.contains("rb vm") {
+            return Err(format!(
+                "{name} does not name `rb vm` as the tool that runs a `.rbc`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The version the document states in its opening `**Format version: N.**`.
+///
+/// Every `**Format version: N.**` marker must agree: a document that opens with
+/// the current version but repeats an older one later still tells a reader that
+/// the older version is in play, so it has drifted just as surely as a stale
+/// opening.
+fn stated_format_version(document: &str) -> Result<u16, String> {
+    let marker = "**Format version: ";
+    let mut versions = Vec::new();
+    let mut rest = document;
+    let mut first_marker = true;
+    while let Some(start) = rest.find(marker) {
+        if first_marker {
+            let prefix = &rest[..start];
+            if let Some(offset) = prefix.to_lowercase().find("format version") {
+                let earlier: String = prefix[offset..].chars().take(32).collect();
+                return Err(format!(
+                    "a format version statement appears before the opening marker: {earlier:?}"
+                ));
+            }
+            first_marker = false;
+        }
+        let after = &rest[start + marker.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return Err(format!(
+                "the format version statement has no number: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
+        let suffix = &after[digits.len()..];
+        if !suffix.starts_with(".**") {
+            return Err(format!(
+                "the format version statement must end with `.**`: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
+        let version = digits.parse::<u16>().map_err(|error| {
+            format!("the stated format version {digits:?} is not a u16: {error}")
+        })?;
+        versions.push(version);
+        rest = &suffix[3..];
+    }
+    let Some(&first) = versions.first() else {
+        return Err(
+            "docs/BYTECODE.md no longer states its format version as `**Format version: N.**`"
+                .to_string(),
+        );
+    };
+    if versions.iter().any(|version| *version != first) {
+        return Err(format!(
+            "docs/BYTECODE.md states more than one format version: {versions:?}"
+        ));
+    }
+    Ok(first)
+}
+
+/// Checks every drift the normative document must not have. Returns the
+/// version it stated so callers can see what was compared.
+fn validate(document: &str) -> Result<u16, String> {
+    if claims_nothing_runs_a_rbc(document) {
+        return Err(
+            "docs/BYTECODE.md still claims `Nothing runs a .rbc`; `rb vm` runs one".to_string(),
+        );
+    }
+    let stated = stated_format_version(document)?;
+    if stated != FORMAT_VERSION {
+        return Err(format!(
+            "docs/BYTECODE.md states format version {stated}, but \
+             src/bytecode/format.rs declares FORMAT_VERSION = {FORMAT_VERSION}"
+        ));
+    }
+    Ok(stated)
+}
+
+#[test]
+fn documented_format_version_matches_the_encoder() {
+    let document = document();
+    let documented = validate(&document).expect("the document should not have drifted");
+    assert_eq!(documented, FORMAT_VERSION);
+}
+
+#[test]
+fn document_names_the_bytecode_vm_as_implemented() {
+    let document = document();
+    assert!(
+        document.contains("`rb vm file.rbc`"),
+        "docs/BYTECODE.md should say `rb vm file.rbc` runs bytecode"
+    );
+    assert!(
+        document.contains("**S1b** implements"),
+        "docs/BYTECODE.md should describe stage S1b as implemented"
+    );
+}
+
+#[test]
+fn edge_stale_documented_version_is_rejected() {
+    let original = document();
+    let current = format!("**Format version: {FORMAT_VERSION}.**");
+    let stale = original.replacen(&current, "**Format version: 4.**", 1);
+    assert_ne!(
+        original, stale,
+        "the document should open with version {FORMAT_VERSION}"
+    );
+    assert_eq!(stated_format_version(&stale), Ok(4));
+
+    let error = validate(&stale).expect_err("a copy that says version 4 must be rejected");
+    assert!(
+        error.contains("format version 4")
+            && error.contains(&format!("FORMAT_VERSION = {FORMAT_VERSION}")),
+        "the rejection should name both versions, got: {error}"
+    );
+}
+
+#[test]
+fn edge_missing_or_malformed_version_is_rejected() {
+    for malformed in [
+        "",
+        "# The Redblue bytecode format\n",
+        "**Format version: **\n",
+        "**Format version: six.**\n",
+    ] {
+        let error =
+            validate(malformed).expect_err("a document without a numeric version must be rejected");
+        assert!(
+            error.contains("format version"),
+            "the rejection should explain the missing or malformed version, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn edge_version_marker_with_trailing_garbage_is_rejected() {
+    let malformed = format!("**Format version: {FORMAT_VERSION}beta.**\n");
+    let error =
+        validate(&malformed).expect_err("trailing garbage after the digits must be rejected");
+    assert!(
+        error.contains("must end with `.**`"),
+        "the rejection should name the required closer, got: {error}"
+    );
+}
+[0m$ [0msed -n '840,980p' src/bytecode/format.rs
+let start = document
+            .find("## Recommendation")
+            .expect("NATIVE.md has no Recommendation section");
+        let end = document
+            .find("## What already exists")
+            .expect("NATIVE.md has no section after Recommendation");
+        assert!(
+            start < end,
+            "the Recommendation section should precede What already exists"
+        );
+        assert_eq!(
+            document[start..end].trim_end(),
+            RECOMMENDATION,
+            "NATIVE.md's Recommendation section changed; update the study and this test together"
+        );
+
+        for (path, symbol) in [
+            ("src/lib.rs", "run_source_in"),
+            ("src/bytecode/format.rs", "compile"),
+            ("src/bytecode/codegen.rs", "compile"),
+            ("src/bytecode/codegen.rs", "Names"),
+            ("src/bytecode/opcode.rs", "Opcode"),
+            ("src/bytecode/opcode.rs", "from_byte"),
+            ("src/bytecode/opcode.rs", "name"),
+            ("src/bytecode/format.rs", "Chunk"),
+            ("src/bytecode/format.rs", "Block"),
+            ("src/bytecode/format.rs", "Instruction"),
+            ("src/bytecode/format.rs", "Constant"),
+            ("src/bytecode/format.rs", "encode"),
+            ("src/bytecode/format.rs", "decode"),
+            ("src/bytecode/format.rs", "FORMAT_VERSION"),
+            ("src/bytecode/disasm.rs", "render"),
+            ("src/bytecode/disasm.rs", "render_compact"),
+            ("src/bytecode/disasm.rs", "redblue bytecode"),
+            ("src/bytecode/vm.rs", "BytecodeVm"),
+            ("src/bytecode/vm.rs", "run"),
+            ("src/bytecode/vm.rs", "charge_step"),
+            ("src/bytecode/vm.rs", "call_function"),
+            ("src/interpreter.rs", "Vm"),
+            ("src/interpreter.rs", "run"),
+            ("src/interpreter.rs", "captured"),
+            ("src/runtime.rs", "binary_op"),
+            ("src/runtime.rs", "index"),
+            ("src/runtime.rs", "property"),
+            ("src/runtime.rs", "builtin"),
+            ("src/value.rs", "Value"),
+            ("src/value.rs", "Fields"),
+            ("src/value.rs", "Captured"),
+            ("src/value.rs", "FunctionBody"),
+            ("src/value.rs", "FunctionValue"),
+            ("src/value.rs", "Shared"),
+            ("src/stdlib.rs", "builtins"),
+            ("docs/BOOTSTRAP.md", "S3"),
+            ("docs/BOOTSTRAP.md", "S4"),
+            ("docs/BOOTSTRAP.md", "Rust fast path"),
+            ("src/lib.rs", "compile"),
+            ("src/lib.rs", "dis"),
+            ("src/lib.rs", "vm"),
+            ("src/lib.rs", "compile_command"),
+            ("src/lib.rs", "dis_command"),
+            ("src/lib.rs", "vm_command"),
+            ("docs/BYTECODE.md", "A byte value already written"),
+            ("docs/BYTECODE.md", "reads and writes"),
+            ("Cargo.toml", "[dependencies]"),
+            ("docs/PERFORMANCE_HISTORY.md", "Cranelift"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", "Rust"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", "LuaJIT"),
+            ("LIBRARIES.md", "readability"),
+            ("LIBRARIES.md", "The rule"),
+            ("LIBRARIES.md", "native backend"),
+        ] {
+            let prefix = format!("{path}:");
+            assert!(
+                document.contains(prefix.as_str()),
+                "NATIVE.md does not cite {path}"
+            );
+            let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
+                panic!(
+                    "the cited file should be readable at {}: {error}",
+                    source_path.display()
+                )
+            });
+            let line_count = source.lines().count();
+            for segment in document.split(prefix.as_str()).skip(1) {
+                let digits: String = segment.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(line) = digits.parse::<usize>() {
+                    assert!(
+                        line >= 1 && line <= line_count,
+                        "NATIVE.md cites {path}:{line}, past the end of {path} ({line_count} lines)"
+                    );
+                }
+            }
+            assert!(
+                source.lines().any(|line| line.contains(symbol)),
+                "NATIVE.md cites {path} for `{symbol}`, which is missing from {path}"
+            );
+        }
+
+        let value_source =
+            fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/value.rs"))
+                .expect("src/value.rs should be readable");
+        let enum_start = value_source
+            .find("pub enum ValueKind {")
+            .expect("src/value.rs should define the ValueKind enum");
+        let enum_body = &value_source[enum_start..];
+        let enum_body = &enum_body[..enum_body
+            .find("\n}")
+            .expect("the Value enum should close at column zero")];
+        let variant_count = enum_body
+            .lines()
+            .skip(1)
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("///")
+                    && !trimmed.starts_with("#[")
+                    && line.starts_with("    ")
+                    && !line.starts_with("     ")
+                    && trimmed
+                        .chars()
+                        .next()
+                        .is_some_and(|character| character.is_ascii_uppercase())
+            })
+            .count();
+        assert_eq!(
+            variant_count, 13,
+            "the ValueKind enum should have exactly thirteen variants"
+        );
+        assert!(
+            document.contains("`ValueKind` is a Rust enum with thirteen variants"),
+            "NATIVE.md should say ValueKind has thirteen variants"
+        );
+        assert!(
+            document.contains("`ValueKind` is an enum of thirteen\n  variants"),
+            "NATIVE.md should repeat the thirteen-variant count in its speedup analysis"
+        );
+    }
+
+    #[test]
+[0m$ [0mgrep -n "Version 3, 4, 6\|Versions 3, 4, 6" docs/BYTECODE.md; grep -rn "reads and writes" docs/ tests/ src/
+31:   know rather than guessing. Versions 3, 4, 6 and 7 all bumped the version for
+67:operand means, and one refusal. Versions 3, 4, 6, 7, 8 and 9 each added
+docs/BYTECODE.md:61:A `u16`. This build reads and writes `8`. Any other value is refused with
+docs/FUTURE_ROADMAP_AND_DEFERRED.md:786:- **Speedup**: Up to $12\times$ faster property reads and writes, identical to native C struct member access.
+src/runtime.rs:6632:        // Struct packing: the fixed-width, endian-explicit reads and writes a
+src/bytecode/format.rs:25:/// The format version this build reads and writes.
+src/bytecode/format.rs:903:            ("docs/BYTECODE.md", "reads and writes"),
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "fn number\|Number(left)\|BinaryOp::Add" src/runtime.rs src/value.rs | head -40
+src/runtime.rs:400:        BinaryOp::Add => match ((left).into_kind(), (right).into_kind()) {
+src/value.rs:999:        (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+src/value.rs:4684:    pub fn number(n: f64, span: Span) -> Result<Value> {
+[0m$ [0msed -n '370,430p' src/runtime.rs; grep -n "fn run_source_value\|pub fn run_source" src/lib.rs | head
+// converted rather than cast: a negative offset cast to `usize` wraps to a
+    // huge value and would name a different element than the program asked for.
+    let element = if n < 0.0 {
+        (items.len() as i64).checked_add(n as i64)
+    } else {
+        Some(n as i64)
+    }
+    .and_then(|offset| usize::try_from(offset).ok())
+    .and_then(|offset| items.get(offset))
+    .cloned();
+    element.ok_or_else(|| {
+        Error::Runtime(
+            format!(
+                "Index {} is out of bounds: length is {}, {}",
+                Value::Number(n),
+                items.len(),
+                if items.is_empty() {
+                    "the list is empty, so it has no valid index".to_string()
+                } else {
+                    format!("valid indexes are 0 to {}", items.len() - 1)
+                }
+            ),
+            span,
+        )
+    })
+}
+
+/// The value of a binary operator, and the failure for the wrong types.
+pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value> {
+    match op {
+        BinaryOp::Add => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a + b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.add(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "add", b)?;
+                bigint_limited(span, a.add(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "add", a)?;
+                bigint_limited(span, promoted.add(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "add", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "add", other.type_name(), "bigint"))
+            }
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .sum_with(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::Decimal(_), other) => {
+                Err(decimal_mixed(span, "add", "a decimal", other.type_name()))
+            }
+            (other, ValueKind::Decimal(_)) => {
+                Err(decimal_mixed(span, "add", other.type_name(), "a decimal"))
+            }
+            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(
+                crate::value::SmallString::concat(a.as_str(), b.as_str()),
+            )),
+            (ValueKind::Date(date), ValueKind::Duration(delta)) => date_add(span, *date, *delta),
+616:pub fn run_source(source: &str) -> Result<(), Error> {
+626:pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+637:pub fn run_source_in_with_profile(
+658:pub fn run_source_value(source: &str) -> Result<Value, Error> {
+663:pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+672:pub fn run_source_value_in_with_profile(
+[0m$ [0mgrep -n "numeric_fast_path\|ADD_INT\|AddInt\|add_num_fast\|numeric_kind" src/bytecode/vm.rs
+790:fn numeric_kind(left: &Value, right: &Value) -> Option<NumericKind> {
+803:/// The result of `ADD_INT`, or `None` when the operands need the generic path.
+812:fn add_num_fast(left: &Value, right: &Value) -> Option<Value> {
+1181:    numeric_fast_path_hits: usize,
+1183:    numeric_fast_path_fallbacks: usize,
+1302:            numeric_fast_path_hits: 0,
+1303:            numeric_fast_path_fallbacks: 0,
+1488:        self.numeric_fast_path_hits = 0;
+1489:        self.numeric_fast_path_fallbacks = 0;
+1561:    /// How many numeric additions a specialized `ADD_INT` or `ADD_NUM` fast path
+1563:    pub fn numeric_fast_path_hits(&self) -> usize {
+1564:        self.numeric_fast_path_hits
+1569:    pub fn numeric_fast_path_fallbacks(&self) -> usize {
+1570:        self.numeric_fast_path_fallbacks
+2822:            Opcode::AddInt => self.add_specialized(frame, NumericKind::Int),
+3084:                    NumericKind::Float => add_num_fast(&left, &right),
+3087:                    self.numeric_fast_path_hits += 1;
+3092:                self.numeric_fast_path_fallbacks += 1;
+3096:                let next = match (spec, numeric_kind(&left, &right)) {
+3121:    /// `ADD_INT` / `ADD_NUM`: runs the specialized fast path and guards its
+3129:            NumericKind::Float => add_num_fast(&left, &right),
+3132:            self.numeric_fast_path_hits += 1;
+3137:        self.numeric_fast_path_fallbacks += 1;
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '4660,4710p' src/value.rs; sed -n '3050,3155p' src/bytecode/vm.rs
+push(days, "day");
+    push(hours, "hour");
+    push(minutes, "minute");
+    push(seconds, "second");
+    if nanos != 0 {
+        parts.push(format!(
+            "{} nanosecond{}",
+            nanos,
+            if nanos == 1 { "" } else { "s" }
+        ));
+    }
+    format!("{}{}", if negative { "-" } else { "" }, parts.join(", "))
+}
+
+impl Value {
+    /// Wraps `n` as a `Value::Number`, refusing the values that are not finite.
+    ///
+    /// This is the guarded door every computed number goes through, so `NaN`,
+    /// `infinity` and `-infinity` cannot enter a value silently: `5 % 0` and
+    /// `1e308 * 1e308` are `Runtime` errors rather than values that print as
+    /// `not a number` and compare false against everything. [`Value::Number`] is
+    /// the raw variant constructor and does not re-check, which is what lets a
+    /// Rust caller or a boundary test round-trip a non-finite float; a program's
+    /// computed numbers never take that path.
+    pub fn number(n: f64, span: Span) -> Result<Value> {
+        finite_number(n, span).map(Value::Number)
+    }
+
+    /// The name `type_of` reports, and the name a `Runtime` error quotes when
+    /// it has to say what it was handed instead of the type it wanted.
+    pub fn type_name(&self) -> &'static str {
+        self.kind().type_name()
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        self.kind().is_truthy()
+    }
+}
+
+#[allow(non_snake_case)]
+impl ValueKind {
+    /// The name `type_of` reports for a variant.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            ValueKind::Nothing => "nothing",
+            ValueKind::Number(_) => "number",
+            ValueKind::Text(_) => "text",
+            ValueKind::YesNo(_) => "yes/no",
+            ValueKind::List(_) => "list",
+            ValueKind::Record(_) => "record",
+            ValueKind::Object(object) if crate::matrix::is_matrix(&object.name, &object.fields) => {
+        let Some(entry) = self.frames.get_mut(frame) else {
+            return;
+        };
+        if entry.numeric_specs.len() < len {
+            entry.numeric_specs.resize(len, NumericSpec::Unseen);
+        }
+        if let Some(slot) = entry.numeric_specs.get_mut(ip) {
+            *slot = spec;
+        }
+    }
+
+    /// `ADD`: the generic operation, with a monomorphic loop site promoted to a
+    /// specialized fast path once it has seen enough same-kind numeric operands.
+    ///
+    /// Outside a loop there is no site to learn, so the generic operation runs
+    /// directly. Inside one the operands are observed before the generic call
+    /// consumes them; once the threshold is reached the next execution runs the
+    /// specialized fast path, and a guard failure there falls back to the
+    /// generic operation and resets the site to learn again.
+    fn add(&mut self, frame: usize) -> Result<()> {
+        let ip = self.frames[frame].ip;
+        let in_loop = self.loop_around(frame, ip as u32).is_some();
+        let right = self.pop()?;
+        let left = self.pop()?;
+        if !in_loop {
+            let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+            self.push(value);
+            self.advance(frame);
+            return Ok(());
+        }
+        match self.numeric_spec_at(frame, ip) {
+            NumericSpec::Specialized(kind) => {
+                let fast = match kind {
+                    NumericKind::Int => add_int_fast(&left, &right),
+                    NumericKind::Float => add_num_fast(&left, &right),
+                };
+                if let Some(value) = fast {
+                    self.numeric_fast_path_hits += 1;
+                    self.push(value);
+                    self.advance(frame);
+                    return Ok(());
+                }
+                self.numeric_fast_path_fallbacks += 1;
+                self.set_numeric_spec(frame, ip, NumericSpec::Unseen);
+            }
+            spec => {
+                let next = match (spec, numeric_kind(&left, &right)) {
+                    (_, None) => NumericSpec::Unseen,
+                    (NumericSpec::Monomorphic { kind, count }, Some(observed))
+                        if kind == observed =>
+                    {
+                        if count.saturating_add(1) >= NUMERIC_SPECIALIZATION_THRESHOLD {
+                            NumericSpec::Specialized(kind)
+                        } else {
+                            NumericSpec::Monomorphic {
+                                kind,
+                                count: count + 1,
+                            }
+                        }
+                    }
+                    (_, Some(kind)) => NumericSpec::Monomorphic { kind, count: 1 },
+                };
+                self.set_numeric_spec(frame, ip, next);
+            }
+        }
+        let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    /// `ADD_INT` / `ADD_NUM`: runs the specialized fast path and guards its
+    /// operands, falling back to the generic `ADD` operation when the guard does
+    /// not hold.
+    fn add_specialized(&mut self, frame: usize, kind: NumericKind) -> Result<()> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        let fast = match kind {
+            NumericKind::Int => add_int_fast(&left, &right),
+            NumericKind::Float => add_num_fast(&left, &right),
+        };
+        if let Some(value) = fast {
+            self.numeric_fast_path_hits += 1;
+            self.push(value);
+            self.advance(frame);
+            return Ok(());
+        }
+        self.numeric_fast_path_fallbacks += 1;
+        let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    // -- loops --------------------------------------------------------------
+
+    /// `GET_ITER`, and `GET_RANGE` after it has built its sequence.
+    ///
+    /// Both pop the sequence they were given and keep it in the loop entry, so
+    /// the loop body runs at the operand-stack height that was left behind and
+    /// the `STORE` at the loop's `top` draws from the entry rather than the stack.
+    fn start_loop(&mut self, sequence: Option<Sequence>, frame: usize) -> Result<()> {
+        let value = self.pop()?;
+        let sequence = match sequence {
+            Some(sequence) => Some(sequence),
+            None => {
+[0m$ [0mgrep -n "\-0.0\|negative_zero\|4503599627370497\|2\^53" tests/*.rs | head -40
+tests/assertions_test.rs:249:    // 2^53 and 2^53 + 2 are the neighbouring doubles at that magnitude, and
+tests/assertions_test.rs:250:    // 2^53 + 1 is not representable at all, so equality is exact about the
+tests/bench_test.rs:468:    assert_eq!(max, 78, "fib(78) is the last value below 2^53");
+tests/bigint_test.rs:3://! A `number` is an `f64` and stops being exact past 2^53. `bigint` is the
+tests/bootstrap_selfhost_test.rs:340:        "say 0\nsay -0.0\nsay 1\nsay 0.1\nsay 0.2\nsay 0.3\nsay 1e308\nsay 5e-324\nsay 2.2250738585072014e-308\nsay 9007199254740993\nsay 123456789012345678\nsay 1e-300\nsay 3.14159265358979\n",
+tests/bootstrap_selfhost_test.rs:745:/// uses a mixed assignment delimiter and `text-ops-0006.rb` has an unterminated
+tests/bootstrap_selfhost_test.rs:761:        Some("corpus/nesting-0015.rb" | "corpus/text-ops-0006.rb")
+tests/bootstrap_selfhost_test.rs:1727:/// `-0001` is the first member of every family — the corpus counts from 1, so a
+tests/bootstrap_selfhost_test.rs:1728:/// `-0000` name names nothing. The assertion below is what says so: a sample
+tests/bootstrap_selfhost_test.rs:1732:    ("arithmetic", "corpus/arithmetic-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1733:    ("control-flow", "corpus/control-flow-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1734:    ("functions", "corpus/functions-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1735:    ("lists", "corpus/lists-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1736:    ("loop-forms", "corpus/loop-forms-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1737:    ("nesting", "corpus/nesting-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1738:    ("numeric-boundary", "corpus/numeric-boundary-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1739:    ("objects", "corpus/objects-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1740:    ("records", "corpus/records-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1741:    ("stdlib", "corpus/stdlib-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1742:    ("text-ops", "corpus/text-ops-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1743:    ("unicode", "corpus/unicode-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1744:    ("value-tails", "corpus/value-tails-0001.rb"),
+tests/bootstrap_selfhost_test.rs:1847:            "say 0\nsay -0.0\nsay 1e308\nsay 5e-324\nsay 9007199254740993\nsay 123456789012345678\n",
+tests/bytecode_test.rs:1367:    for literal in ["0", "-0.0", "9007199254740993", "1e308", "3.14159", "0.1"] {
+tests/bytes_pack_test.rs:377:/// survive the round trip through an `f64`. Exact words above 2^53, such as
+tests/bytes_pack_test.rs:381:    // 2^53 exactly: representable, so it answers.
+tests/bytes_pack_test.rs:388:    // 2^53 + 1: the first whole number an f64 cannot hold — it rounds down to
+tests/bytes_pack_test.rs:389:    // 2^53, so answering it would be a silent corruption.
+tests/bytes_pack_test.rs:401:/// `2^53` like `2^60` and `2^53 + 2`.
+tests/closure_capture_test.rs:442:/// Numeric boundaries inside a closure body: a whole number at `2^53`, and the
+tests/collections_test.rs:886:fn edge_counter_treats_zero_and_negative_zero_as_the_same_key() {
+tests/collections_test.rs:888:        "set c to collections.counter([0, -0.0, 0.0, 0])\n\
+tests/collections_test.rs:889:         [collections.count(c, 0), collections.count(c, -0.0), collections.most_common(c)]",
+tests/comparison_lex_test.rs:551:/// past `2^53` where a double stops being exact, and the extremes of `i64`.
+tests/comparison_lex_test.rs:560:    assert_eq!(eval("-0.0 == 0.0"), yes_no(true));
+tests/comparison_lex_test.rs:561:    assert_eq!(eval("-0.0 < 0.0"), yes_no(false));
+tests/comparison_lex_test.rs:562:    assert_eq!(eval("-0.0 <= 0.0"), yes_no(true));
+tests/comparison_lex_test.rs:563:    assert_eq!(eval("0.0 >= -0.0"), yes_no(true));
+tests/comparison_lex_test.rs:564:    assert_eq!(eval("-0.0 >= 0.0"), yes_no(true));
+tests/comparison_lex_test.rs:565:    assert_eq!(eval("-0.0 > 0.0"), yes_no(false));
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '54,70p' docs/BYTECODE.md
+detected rather than half-read.
+
+A file that does not begin with the magic is refused with
+`not a Redblue bytecode file`.
+
+### Format version
+
+A `u16`. This build reads and writes `8`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 9`.
+
+#### What each version changed
+
+Versions 1 and 2 changed no byte value and no record layout — only what an
+operand means, and one refusal. Versions 3, 4, 6, 7, 8 and 9 each added
+instructions, constant tags or record fields at byte values no earlier version
+used, so the numbers written into a file still mean what they meant; the
+version word moved with each addition, under rule 2. Version 5 changed no byte
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit docs/BYTECODE.md
+Index: docs/BYTECODE.md
+===================================================================
+--- docs/BYTECODE.md
++++ docs/BYTECODE.md
+@@ -27,10 +27,10 @@
+    no earlier version used: every earlier file still means what it meant, but a
+    reader older than the addition has no instruction for the new byte and
+    refuses the file, so the file must say a version that reader does not know
+    rather than one it claims to support. A reader refuses a version it does not
+-   know rather than guessing. Versions 3, 4, 6 and 7 all bumped the version for
+-   an added instruction.
++   know rather than guessing. Versions 3, 4, 6, 7, 8 and 9 all bumped the
++   version for an added instruction.
+ 
+ ## File layout
+ 
+ ```
+
+[0m← [0mEdit docs/BYTECODE.md
+Index: docs/BYTECODE.md
+===================================================================
+--- docs/BYTECODE.md
++++ docs/BYTECODE.md
+@@ -57,9 +57,9 @@
+ `not a Redblue bytecode file`.
+ 
+ ### Format version
+ 
+-A `u16`. This build reads and writes `8`. Any other value is refused with
++A `u16`. This build reads and writes `9`. Any other value is refused with
+ `unknown bytecode format version <n>: this build reads version 9`.
+ 
+ #### What each version changed
+ 
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/bytecode_docs_test.rs
+Index: tests/bytecode_docs_test.rs
+===================================================================
+--- tests/bytecode_docs_test.rs
++++ tests/bytecode_docs_test.rs
+@@ -133,8 +133,52 @@
+     }
+     Ok(first)
+ }
+ 
++/// The version the document says "This build reads and writes `N`" for.
++///
++/// The opening marker is not the only place the version is stated: the prose
++/// under `### Format version` names it again, and a document that updates one
++/// while leaving the other stale tells a reader two different formats.
++fn reads_and_writes_version(document: &str) -> Result<u16, String> {
++    let marker = "reads and writes `";
++    let mut versions = Vec::new();
++    let mut rest = document;
++    while let Some(start) = rest.find(marker) {
++        let after = &rest[start + marker.len()..];
++        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
++        if digits.is_empty() {
++            return Err(format!(
++                "the `reads and writes` statement has no number: {:?}",
++                after.chars().take(24).collect::<String>()
++            ));
++        }
++        let suffix = &after[digits.len()..];
++        if !suffix.starts_with('`') {
++            return Err(format!(
++                "the `reads and writes` statement must close its number with a backtick: {:?}",
++                after.chars().take(24).collect::<String>()
++            ));
++        }
++        let version = digits.parse::<u16>().map_err(|error| {
++            format!("the `reads and writes` version {digits:?} is not a u16: {error}")
++        })?;
++        versions.push(version);
++        rest = &suffix[1..];
++    }
++    let Some(&first) = versions.first() else {
++        return Err(
++            "docs/BYTECODE.md no longer says `This build reads and writes `N``".to_string(),
++        );
++    };
++    if versions.iter().any(|version| *version != first) {
++        return Err(format!(
++            "docs/BYTECODE.md says `reads and writes` more than one version: {versions:?}"
++        ));
++    }
++    Ok(first)
++}
++
+ /// Checks every drift the normative document must not have. Returns the
+ /// version it stated so callers can see what was compared.
+ fn validate(document: &str) -> Result<u16, String> {
+     if claims_nothing_runs_a_rbc(document) {
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/bytecode_docs_test.rs
+Index: tests/bytecode_docs_test.rs
+===================================================================
+--- tests/bytecode_docs_test.rs
++++ tests/bytecode_docs_test.rs
+@@ -192,8 +192,15 @@
+             "docs/BYTECODE.md states format version {stated}, but \
+              src/bytecode/format.rs declares FORMAT_VERSION = {FORMAT_VERSION}"
+         ));
+     }
++    let writes = reads_and_writes_version(document)?;
++    if writes != FORMAT_VERSION {
++        return Err(format!(
++            "docs/BYTECODE.md says this build reads and writes `{writes}`, but \
++             src/bytecode/format.rs declares FORMAT_VERSION = {FORMAT_VERSION}"
++        ));
++    }
+     Ok(stated)
+ }
+ 
+ #[test]
+
+[0m← [0mEdit tests/bytecode_docs_test.rs
+Index: tests/bytecode_docs_test.rs
+===================================================================
+--- tests/bytecode_docs_test.rs
++++ tests/bytecode_docs_test.rs
+@@ -242,8 +242,27 @@
+     );
+ }
+ 
+ #[test]
++fn edge_stale_reads_and_writes_version_is_rejected() {
++    let original = document();
++    let current = format!("This build reads and writes `{FORMAT_VERSION}`.");
++    let stale = original.replacen(&current, "This build reads and writes `4`.", 1);
++    assert_ne!(
++        original, stale,
++        "the document should say this build reads and writes `{FORMAT_VERSION}`"
++    );
++
++    let error = validate(&stale)
++        .expect_err("a copy whose prose still says reads and writes `4` must be rejected");
++    assert!(
++        error.contains("reads and writes `4`")
++            && error.contains(&format!("FORMAT_VERSION = {FORMAT_VERSION}")),
++        "the rejection should name both versions, got: {error}"
++    );
++}
++
++#[test]
+ fn edge_missing_or_malformed_version_is_rejected() {
+     for malformed in [
+         "",
+         "# The Redblue bytecode format\n",
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_188_numeric_specialization_test.rs
+Index: tests/phase_188_numeric_specialization_test.rs
+===================================================================
+--- tests/phase_188_numeric_specialization_test.rs
++++ tests/phase_188_numeric_specialization_test.rs
+@@ -151,8 +151,45 @@
+     );
+ }
+ 
+ #[test]
++fn edge_negative_zero_and_precision_boundary_add() {
++    for (literal, turns) in [("-0.0", 12), ("4503599627370497", 10)] {
++        let source = format!(
++            "set x to {literal}\n\
++             repeat {turns} times\n\
++                 set x to x + x\n\
++             end\n\
++             x\n"
++        );
++        let chunk = compile(&source);
++        let (vm, result) = run_chunk(&chunk);
++        let value = result.unwrap_or_else(|error| panic!("{literal} loop must run: {error}"));
++        let expected =
++            redblue::run_source_value(&source).expect("the tree-walking VM must agree");
++
++        assert_eq!(
++            value.to_string(),
++            expected.to_string(),
++            "{literal}: the specialized loop must preserve the exact numeric result"
++        );
++        if literal == "-0.0" {
++            assert_eq!(
++                value.to_string(),
++                "-0",
++                "negative zero must keep its sign through the specialized addition"
++            );
++        }
++        assert!(
++            vm.numeric_fast_path_hits() > 0,
++            "{literal}: a >=9-turn numeric loop must execute a specialized ADD: hits={} fallbacks={}",
++            vm.numeric_fast_path_hits(),
++            vm.numeric_fast_path_fallbacks()
++        );
++    }
++}
++
++#[test]
+ fn edge_non_finite_float_sum_falls_back_to_the_generic_error() {
+     let source = "set x to 1e308\n\
+          set step to 5e306\n\
+          repeat 20 times\n\
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --stat
+NATIVE.md                                      |  45 +--
+ README.md                                      |   2 +-
+ bootstrap/compiler.rb                          |   2 +-
+ docs/BYTECODE.md                               |  17 +-
+ phases/phase-188/REPORT.md                     |  69 +++++
+ src/bytecode/format.rs                         |   7 +-
+ src/bytecode/opcode.rs                         |  19 ++
+ src/bytecode/vm.rs                             | 221 +++++++++++++-
+ tests/bytecode_docs_test.rs                    |  70 +++++
+ tests/bytecode_test.rs                         |  21 +-
+ tests/phase_188_numeric_specialization_test.rs | 389 +++++++++++++++++++++++++
+ tests/typed_catch_test.rs                      |  10 +-
+ 12 files changed, 832 insertions(+), 40 deletions(-)
+[0m$ [0mcargo fmt --all -- --check
+Diff in /home/runner/work/rbops/rbops/redblue/tests/phase_188_numeric_specialization_test.rs:164:
+         let chunk = compile(&source);
+         let (vm, result) = run_chunk(&chunk);
+         let value = result.unwrap_or_else(|error| panic!("{literal} loop must run: {error}"));
+-        let expected =
+-            redblue::run_source_value(&source).expect("the tree-walking VM must agree");
++        let expected = redblue::run_source_value(&source).expect("the tree-walking VM must agree");
+ 
+         assert_eq!(
+             value.to_string(),
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_188_numeric_specialization_test.rs
+Index: tests/phase_188_numeric_specialization_test.rs
+===================================================================
+--- tests/phase_188_numeric_specialization_test.rs
++++ tests/phase_188_numeric_specialization_test.rs
+@@ -163,10 +163,9 @@
+         );
+         let chunk = compile(&source);
+         let (vm, result) = run_chunk(&chunk);
+         let value = result.unwrap_or_else(|error| panic!("{literal} loop must run: {error}"));
+-        let expected =
+-            redblue::run_source_value(&source).expect("the tree-walking VM must agree");
++        let expected = redblue::run_source_value(&source).expect("the tree-walking VM must agree");
+ 
+         assert_eq!(
+             value.to_string(),
+             expected.to_string(),
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mwc -l tests/phase_188_numeric_specialization_test.rs tests/bytecode_docs_test.rs; grep -n "phase_188_numeric_specialization_test.rs\|12 new\|Tests added\|numeric_boundary\|cargo test --test phase_188\|cargo test --test bytecode_docs" phases/phase-188/REPORT.md
+388 tests/phase_188_numeric_specialization_test.rs
+  498 tests/bytecode_docs_test.rs
+  886 total
+10:| `tests/phase_188_numeric_specialization_test.rs` | +352 | 12 new phase tests covering specialization, mid-loop type switches, overflow, non-finite sums, direct opcode guards, malformed stack, step budget, and nested loops. |
+17:## Tests added
+41:| numeric_boundary | covered by `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` and `edge_non_finite_float_sum_falls_back_to_the_generic_error`; `-0.0` and values beyond `i64` are guarded out of `ADD_INT` by `exact_i64`. |
+54:| cargo test --test phase_188_numeric_specialization_test | 12 passed, 0 failed, 0 ignored |
+56:| cargo test --test bytecode_docs_test | 21 passed, 0 failed, 0 ignored |
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --numstat tests/bytecode_docs_test.rs tests/phase_188_numeric_specialization_test.rs docs/BYTECODE.md
+10	7	docs/BYTECODE.md
+70	0	tests/bytecode_docs_test.rs
+388	0	tests/phase_188_numeric_specialization_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all -- --check
+(no output, exit code 0)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 10.68s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --lib
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 9.66s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/395578fa7eec5219/out/redblue-395578fa7eec5219)
+
+running 994 tests
+test analyzer::tests::a_bound_name_is_readable_by_the_next_program ... ok
+test analyzer::tests::edge_a_name_the_session_bound_can_be_assigned_again ... ok
+test analyzer::tests::edge_a_session_refuses_underscore_even_before_it_is_bound ... ok
+test analyzer::tests::edge_a_standalone_program_may_still_bind_underscore ... ok
+test analyzer::tests::edge_a_name_the_session_never_bound_is_still_unknown ... ok
+test analyzer::tests::edge_object_metadata_does_not_leak_between_programs ... ok
+test analyzer::tests::edge_the_underscore_binding_cannot_be_assigned ... ok
+test analyzer::tests::two_programs_of_one_session_both_pass ... ok
+test bigint::tests::arithmetic_and_division_match_hand_computed_values ... ok
+test bigint::tests::edge_division_and_modulo_by_zero_are_refused ... ok
+test bigint::tests::edge_parse_and_display_round_trip_boundaries ... ok
+test analyzer::tests::edge_an_in_memory_program_is_not_refused_by_the_import_directory_language ... ok
+test bigint::tests::edge_results_past_the_limb_cap_are_refused ... ok
+test bootstrap::tests::a_stage_two_refusal_keeps_its_kind_and_position ... ok
+test bootstrap::tests::an_empty_compiler_is_refused_by_the_rollback_path_too ... ok
+test bootstrap::tests::a_stage_two_that_is_not_the_fixed_point_ships_nothing ... ok
+test bootstrap::tests::edge_the_fixed_point_comparison_names_the_offset_that_differs ... ok
+test build::tests::artifact_metadata_names_the_container_format_it_is_written_in ... ok
+test build::tests::edge_artifact_metadata_marks_a_host_artifact_as_a_native_executable ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_root_with_control_characters ... ok
+test bootstrap::tests::a_stage_two_that_is_the_fixed_point_is_written ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_source_with_control_characters ... ok
+test build::tests::edge_default_output_path_keeps_the_source_directory_and_its_own_extension ... ok
+test build::tests::edge_embedded_trailer_rejects_truncated_or_corrupted_tails ... ok
+test build::tests::edge_host_triple_for_names_every_platform_env_segment ... ok
+test build::tests::edge_host_triple_names_the_c_library_this_binary_was_linked_against ... ok
+test bootstrap::tests::a_stage_two_run_restores_the_arguments_it_published ... ok
+test build::tests::edge_make_executable_adds_execute_bits_without_widening_the_mode ... ok
+test build::tests::edge_parse_build_args_refuses_a_dash_leading_target_value ... ok
+test build::tests::edge_parse_build_args_refuses_a_missing_or_empty_output_value ... ok
+test build::tests::edge_parse_build_args_refuses_a_second_positional ... ok
+test build::tests::edge_parse_build_args_refuses_an_unknown_flag ... ok
+test build::tests::edge_parse_build_args_refuses_conflicting_and_repeated_flags ... ok
+test build::tests::edge_resolve_target_accepts_a_platform_alias_on_a_differently_hosted_platform ... ok
+test build::tests::edge_resolve_target_produces_the_aliased_target_when_it_is_the_host ... ok
+test build::tests::edge_resolve_target_is_case_insensitive_for_canonical_triples ... ok
+test build::tests::edge_resolve_target_refuses_an_unknown_triple_listing_the_supported_targets ... ok
+test build::tests::edge_resolve_target_refuses_wasm_and_names_the_missing_backend ... ok
+test build::tests::embedded_trailer_round_trips_and_keeps_the_executable_image ... ok
+test build::tests::host_triples_puts_the_current_host_first_and_lists_every_known_triple ... ok
+test build::tests::parse_build_args_honours_the_option_terminator ... ok
+test build::tests::resolve_target_maps_every_platform_alias_to_its_canonical_triple ... ok
+test build::tests::resolve_target_accepts_the_host_and_every_alias_for_it ... ok
+test bootstrap::tests::edge_a_stage_two_run_that_writes_no_bytecode_is_refused ... ok
+test bundle::tests::edge_bundle_missing_module_is_an_error ... ok
+test bundle::tests::edge_bundle_circular_import_is_an_error ... ok
+test bytecode::format::native_study_tests::edge_native_study_empty_source_compiles_to_an_empty_chunk ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_foreign_magic ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_truncated_chunk ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_an_unknown_future_bytecode_version ... ok
+test bundle::tests::edge_bundle_module_declared_after_import_is_an_ordering_error ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_nested_past_limit_is_refused ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_unknown_tags_are_refused ... ok
+test bytecode::format::native_study_tests::native_study_pins_the_bytecode_surface_a_backend_would_consume ... ok
+done
+test bytecode::vm::cycle_collector_tests::a_run_reclaims_a_cycle_after_its_binding_is_reassigned ... ok
+done
+test bytecode::vm::cycle_collector_tests::edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end ... ok
+test bytecode::vm::cycle_collector_tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence ... ok
+test bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_closure_captures_the_turn ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_variable_write_stays_in_the_turn_scope ... ok
+test bytecode::vm::globals_only_loop_tests::core_user_bindings_keep_a_name_that_full_treats_as_a_builtin ... ok
+test capability::tests::edge_a_bare_flag_grants_every_path ... ok
+test capability::tests::edge_a_granted_root_is_the_root_itself_and_its_children ... ok
+test capability::tests::edge_allow_env_alone_engages_a_deny_by_default_sandbox ... ok
+test capability::tests::edge_an_unknown_capability_flag_is_refused ... ok
+test capability::tests::edge_builtin_registry_has_no_duplicate_or_overlapping_names ... ok
+test capability::tests::edge_empty_sandbox_denies_every_capability ... ok
+test capability::tests::edge_every_effectful_builtin_is_guarded_or_allowlisted ... ok
+test capability::tests::edge_logging_destination_needs_write_under_a_read_only_sandbox ... ok
+test capability::tests::edge_lone_net_grant_leaves_files_denied_and_allows_net ... ok
+test capability::tests::edge_path_same_file_checks_both_arguments_under_a_scoped_read ... ok
+test capability::tests::edge_scoped_read_rejects_a_parent_dir_escape ... ok
+test capability::tests::edge_scoped_root_refuses_a_symlink_that_leaves_it ... ok
+test capability::tests::edge_unresolvable_real_path_denial_names_the_capability ... ok
+test debugger::tests::hidden_this_type_binding_is_not_a_frame_binding ... ok
+test decimal::tests::addition_is_exact_where_f64_is_not ... ok
+test decimal::tests::compare_is_exact_across_scales ... ok
+test decimal::tests::display_keeps_the_written_scale ... ok
+test bundle::tests::edge_bundle_deep_import_chain_is_an_error ... ok
+test decimal::tests::edge_compare_does_not_overflow_when_scales_differ_widely ... ok
+test decimal::tests::edge_arithmetic_refuses_overflow_and_scale_overflow ... ok
+test decimal::tests::edge_cross_scale_arithmetic_cancels_before_alignment_overflow ... ok
+test decimal::tests::edge_division_of_large_representable_quotients_does_not_overflow ... ok
+test decimal::tests::edge_division_rounds_half_away_from_zero_and_refuses_zero ... ok
+test decimal::tests::edge_negative_minimum_is_representable_as_text_and_quotient ... ok
+test decimal::tests::edge_parse_rejects_empty_pointless_and_too_long_text ... ok
+test decimal::tests::edge_product_normalizes_before_refusing_the_scale ... ok
+test decimal::tests::edge_remainder_is_exact_and_handles_the_minimum ... ok
+test decimal::tests::edge_sum_all_cancels_before_checking_the_mantissa_range ... ok
+test decimal::tests::parsing_normalizes_trailing_zeros ... ok
+test dialect::tests::edge_every_dialect_is_named_once_and_parses_back_to_itself ... ok
+test dialect::tests::edge_every_keyword_has_a_spelling_in_every_dialect ... ok
+test bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites ... ok
+test bundle::tests::edge_bundle_max_depth_chain_to_a_stdlib_tail_bundles ... ok
+test doc_link_tests::edge_private_intra_doc_link_is_rejected ... ok
+test doc_link_tests::edge_document_with_no_links_is_accepted ... ok
+test doc_link_tests::edge_unresolved_intra_doc_link_is_rejected ... ok
+test doc_server::tests::edge_answer_read_error_names_a_transport_failure ... ok
+test doc_server::tests::edge_answer_read_error_omits_the_body_for_a_head_request ... ok
+test doc_server::tests::edge_doc_files_reports_an_unreadable_directory ... ok
+test doc_link_tests::edge_single_public_intra_doc_link_is_accepted ... ok
+test doc_link_tests::edge_private_item_link_requires_document_private_items ... ok
+test doc_server::tests::edge_doc_tree_does_not_mark_a_doc_free_deep_directory_as_truncated ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_file_cap ... ok
+test doc_server::tests::edge_excluded_paths_are_not_listed_documentation ... ok
+test doc_server::tests::edge_open_doc_example_refuses_a_non_regular_file ... ok
+test doc_server::tests::edge_open_doc_example_rejects_a_fifo_swapped_after_the_walk ... ok
+test doc_server::tests::edge_read_line_capped_bounds_an_overlong_invalid_utf8_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_of_an_overlong_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_when_a_timeout_interrupts_the_line ... ok
+test doc_server::tests::edge_read_line_capped_refuses_an_expired_request_deadline ... ok
+test doc_server::tests::edge_read_request_head_refuses_an_overlong_header_line ... ok
+test doc_server::tests::edge_read_request_head_refuses_more_headers_than_the_cap ... ok
+test doc_server::tests::edge_request_timeout_is_answered_with_a_408 ... ok
+test doc_server::tests::edge_skipped_deep_directory_budget_exhaustion_is_truncated ... ok
+test doc_server::tests::edge_skipped_deep_directory_that_cannot_be_read_is_truncated ... ok
+test doc_server::tests::edge_unreadable_request_line_is_answered_with_a_400 ... ok
+test doc_server::tests::read_line_capped_accepts_a_line_before_the_deadline ... ok
+test ffi::tests::edge_a_non_finite_number_is_refused_for_float_and_accepted_for_double ... ok
+test ffi::tests::edge_a_refusal_quotes_at_most_a_short_prefix_of_a_long_signature ... ok
+test ffi::tests::edge_a_signature_parses_and_normalises_its_spelling ... ok
+test ffi::tests::edge_a_signature_with_too_many_parameters_is_refused ... ok
+test ffi::tests::edge_a_thousand_parameter_signature_is_refused_at_the_bound ... ok
+test ffi::tests::edge_a_void_parameter_is_refused ... ok
+test ffi::tests::edge_an_empty_signature_is_refused_with_a_shape_to_write ... ok
+test ffi::tests::edge_an_identifier_rule_matches_c ... ok
+test ffi::tests::edge_the_handle_registry_is_bounded_and_reuses_closed_slots ... ok
+test ffi::tests::edge_the_quote_of_a_non_ascii_signature_stays_valid_text ... ok
+test formats::tests::edge_archive_refuses_an_entry_name_with_a_nul ... ok
+test formats::tests::edge_archive_round_trips_a_non_utf8_entry_as_bytes ... ok
+test formats::tests::edge_csv_refuses_a_row_with_no_cells ... ok
+test formats::tests::edge_tar_refuses_a_non_utf8_entry_name ... ok
+test formats::tests::edge_tar_refuses_a_truncated_archive ... ok
+test formats::tests::edge_tar_refuses_an_entry_larger_than_its_size_field ... ok
+test formats::tests::edge_toml_refuses_a_table_defined_twice ... ok
+test formats::tests::edge_toml_refuses_an_array_of_tables_over_a_value_array ... ok
+test formats::tests::edge_toml_refuses_an_integer_a_number_cannot_hold_exactly ... ok
+test formats::tests::edge_toml_refuses_time_only_and_single_digit_dates_as_dates ... ok
+test formats::tests::edge_zip_reads_a_cp437_name_when_utf8_is_unset ... ok
+test formats::tests::edge_zip_refuses_a_corrupted_stored_entry ... ok
+test formats::tests::edge_zip_refuses_a_local_offset_past_the_archive ... ok
+test formats::tests::edge_zip_refuses_an_entry_name_longer_than_its_field ... ok
+test formats::tests::edge_zip_refuses_an_unsupported_compression_method_by_name ... ok
+test interpreter::tests::edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end ... ok
+test interpreter::tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence ... ok
+test doc_server::tests::edge_doc_tree_shares_one_probe_budget_across_deep_directories ... ok
+test interpreter::tests::edge_a_give_back_inside_two_loops_returns_the_outer_answer ... ok
+test interpreter::tests::edge_a_give_back_with_a_failing_expression_is_reported_at_the_call ... ok
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok
+test interpreter::tests::edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked ... ok
+test interpreter::tests::edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function ... ok
+test interpreter::tests::edge_a_return_with_a_failing_expression_inside_a_loop_is_reported ... ok
+test interpreter::tests::edge_a_return_in_either_branch_leaves_the_trailing_return_unreached ... ok
+test interpreter::tests::edge_a_valueless_return_from_a_repeat_loop_answers_nothing ... ok
+test interpreter::tests::edge_observing_bindings_restarts_the_frame_base ... ok
+test intrusive::tests::edge_empty_payload_still_has_a_header ... ok
+test intrusive::tests::edge_make_mut_copies_when_an_external_weak_handle_exists ... ok
+test intrusive::tests::edge_weak_handle_does_not_keep_the_payload_alive ... ok
+test intrusive::tests::make_mut_copies_when_shared_and_writes_in_place_when_unique ... ok
+test lexer::tests::test_bare_dollar_is_still_a_lexer_error ... ok
+test lexer::tests::test_hello_world ... ok
+test lexer::tests::test_keywords ... ok
+test lexer::tests::test_last_value_is_one_identifier ... ok
+test lexer::tests::test_last_value_name_does_not_swallow_a_suffix ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_entry_scan_budget ... ok
+test lexer::tests::test_numbers ... ok
+test logging::tests::edge_a_pre_epoch_host_clock_reaches_the_timestamp_formatter ... ok
+test logging::tests::a_known_instant_is_formatted_in_utc_to_the_millisecond ... ok
+test logging::tests::edge_a_pre_epoch_instant_keeps_its_timestamp ... ok
+test logging::tests::edge_an_instant_past_chronos_range_means_no_timestamp ... ok
+test logging::tests::edge_no_clock_means_a_record_without_a_timestamp ... ok
+test manifest::tests::a_lock_digest_that_cannot_be_verified_is_refused ... ok
+test manifest::tests::an_empty_lockfile_path_is_refused_as_missing_not_escaping ... ok
+test matrix::tests::edge_matmul_work_limit_allows_the_exact_threshold ... ok
+test matrix::tests::edge_matmul_work_limit_refuses_one_step_over ... ok
+test parser::tests::a_literal_parses_in_both_forms_with_the_body_it_was_written_with ... ok
+test parser::tests::edge_a_duplicate_multiple_assignment_name_points_at_the_repeat ... ok
+test parser::tests::edge_a_post_test_loop_is_closed_by_its_until_and_not_by_an_end ... ok
+test parser::tests::edge_a_second_identifier_on_the_next_line_is_the_body_not_a_binder ... ok
+test parser::tests::edge_a_block_whole_on_one_line_is_already_closed ... ok
+test parser::tests::edge_dotted_import_is_a_parser_error ... ok
+test parser::tests::edge_every_statement_start_opener_is_a_block_to_the_parser_too ... ok
+test parser::tests::edge_give_back_is_one_statement_but_a_newline_separates_two ... ok
+test parser::tests::edge_blocks_deeper_than_the_budget_are_reported_whatever_their_form ... ok
+{"five"}"
+test parser::tests::edge_multiple_assignment_arity_mismatch_is_a_parser_error ... ok
+test parser::tests::edge_interpolation_nests_through_an_escaped_text_literal ... ok
+test parser::tests::edge_open_block_depth_counts_a_when_block_once_for_all_its_arms ... ok
+test parser::tests::edge_source_with_no_block_at_all_is_zero ... ok
+test parser::tests::edge_terse_ret_reads_an_operand_only_from_its_own_line ... ok
+test parser::tests::edge_the_handler_word_is_matched_exactly_and_not_by_case ... ok
+test parser::tests::edge_the_interpolation_budget_is_shared_and_bounds_the_chain ... ok
+test parser::tests::edge_the_one_line_literal_body_agrees_with_parse_statement_about_starts ... ok
+test parser::tests::edge_unmatched_opens_are_marked_in_one_backward_pass ... ok
+test parser::tests::multiple_assignment_parses_into_one_statement ... ok
+test parser::tests::open_block_depth_counts_every_block_form ... ok
+test parser::tests::open_block_depth_counts_nested_blocks ... ok
+test parser::tests::open_block_depth_ignores_a_to_that_is_not_a_declaration ... ok
+test parser::tests::open_block_depth_reads_tokens_not_text ... ok
+test parser::tests::open_block_depth_treats_an_else_if_arm_as_the_same_block ... ok
+test parser::tests::test_a_catch_binds_the_word_after_it ... ok
+test parser::tests::test_catch_error_name_binds_the_name_after_the_keyword ... ok
+test parser::tests::test_parse_say ... ok
+test parser::tests::test_parse_set ... ok
+test path::tests::edge_a_drive_relative_part_replaces_the_path_before_it ... ok
+test path::tests::edge_a_drive_without_a_root_is_a_prefix_without_a_root ... ok
+test path::tests::edge_a_forward_slash_drive_root_is_not_a_prefix_without_a_root ... ok
+test path::tests::edge_a_unc_share_without_a_root_is_a_prefix_without_a_root ... ok
+test path::tests::edge_join_keeps_the_drive_for_a_root_relative_part ... ok
+test path::tests::edge_join_with_each_separator_is_distinct ... ok
+test path::tests::edge_joining_a_drive_root_keeps_it_absolute ... ok
+test path::tests::edge_joining_a_unc_share_root_keeps_it_absolute ... ok
+test path::tests::edge_normalize_collapses_separators_and_dot_segments ... ok
+test path::tests::edge_normalize_keeps_a_relative_path_relative ... ok
+test path::tests::edge_resolve_removes_dot_segments ... ok
+test path::tests::edge_the_playground_refuses_resolve_without_a_working_directory ... ok
+test profile_cli_tests::edge_profile_args_help_needs_no_file_and_is_not_an_error ... ok
+test profile_cli_tests::edge_profile_args_keeps_help_after_the_file_for_the_program ... ok
+test profile_cli_tests::edge_profile_args_parses_capability_flags_like_run ... ok
+test profile_cli_tests::edge_profile_args_passes_program_arguments_with_and_without_separator ... ok
+test profile_cli_tests::edge_profile_args_rejects_unknown_flag_and_missing_file ... ok
+test profile_cli_tests::edge_render_profile_does_not_fabricate_a_report_when_absent ... ok
+test profile_cli_tests::profile_args_accepts_folded_before_the_file_and_refuses_it_after ... ok
+test profile_cli_tests::profile_args_accepts_the_flamegraph_alias ... ok
+test profiler::tests::edge_profiler_aggregates_recursion_and_keeps_folded_paths ... ok
+test profiler::tests::edge_profiler_cached_calls_are_counted_and_charged_one_tick ... ok
+test profiler::tests::edge_profiler_zero_work_has_root_only_and_no_folded_lines ... ok
+test project::tests::cleanup_scaffold_leaves_a_pre_existing_directory_empty ... ok
+test project::tests::cleanup_scaffold_removes_a_root_created_by_the_failed_attempt ... ok
+test repl::bytecode_view::tests::asm_is_longer_than_the_listing_on_the_same_input ... ok
+test repl::bytecode_view::tests::asm_says_byte_for_byte_what_the_disassembler_says ... ok
+test repl::bytecode_view::tests::bytecode_lists_the_blocks_nested_inside_the_program ... ok
+test repl::bytecode_view::tests::bytecode_names_the_format_version_and_the_constant_load ... ok
+test profiler::tests::edge_profiler_bounds_folded_stacks_to_a_fixed_map ... ok
+test repl::bytecode_view::tests::edge_an_expression_that_does_not_compile_is_reported_rather_than_listed ... ok
+test repl::bytecode_view::tests::edge_nothing_to_compile_is_a_refusal_and_not_an_empty_listing ... ok
+test repl::bytecode_view::tests::edge_text_a_terminal_would_mangle_is_escaped_rather_than_written_out ... ok
+test repl::commands::tests::a_line_is_recorded_verbatim_only_for_a_display_text_argument ... ok
+test repl::commands::tests::edge_bare_sigil_is_reported_not_executed ... ok
+test repl::commands::tests::edge_both_sigils_reach_the_same_command_with_the_same_argument ... ok
+test repl::commands::tests::edge_empty_and_whitespace_input_is_not_a_command ... ok
+test repl::commands::tests::edge_every_command_in_the_table_names_itself ... ok
+test repl::commands::tests::edge_export_is_a_command_whose_path_may_be_left_out ... ok
+test repl::commands::tests::edge_help_has_one_line_per_command ... ok
+test repl::commands::tests::edge_help_lists_every_alias_of_every_command ... ok
+test repl::commands::tests::edge_internal_spacing_in_an_argument_is_kept ... ok
+test repl::commands::tests::edge_more_than_one_sigil_names_no_command ... ok
+test repl::commands::tests::edge_no_command_word_is_claimed_by_two_commands ... ok
+test repl::commands::tests::edge_only_the_commands_that_take_a_path_take_a_path ... ok
+test repl::commands::tests::edge_session_memory_commands_parse ... ok
+test repl::commands::tests::edge_shell_and_directory_commands_parse ... ok
+test repl::commands::tests::edge_the_offered_names_are_the_table_s_words_and_nothing_else ... ok
+test repl::commands::tests::edge_theme_commands_parse ... ok
+test repl::commands::tests::mem_and_profile_are_commands ... ok
+test repl::commands::tests::names_offers_every_alias_the_table_accepts ... ok
+test repl::commands::tests::parse_answers_questions_about_code ... ok
+test repl::commands::tests::parse_of_a_command_with_no_argument_says_what_is_missing ... ok
+test repl::commands::tests::parse_of_plain_source_is_not_a_command ... ok
+test repl::commands::tests::parse_reads_a_prompt_as_display_text_or_as_no_argument ... ok
+test repl::commands::tests::parse_reads_a_quoted_empty_or_whitespace_prompt_as_the_prompt ... ok
+test repl::commands::tests::parse_reads_builtins_and_modules_as_commands ... ok
+test repl::bytecode_view::tests::edge_a_two_thousand_line_program_renders_without_hanging ... ok
+test repl::commands::tests::parse_reads_the_argument_a_command_was_given ... ok
+test repl::commands::tests::search_is_a_command_and_not_a_typo ... ok
+test repl::commands::tests::parse_reads_the_whole_alias_table ... ok
+test repl::commands::tests::the_debug_sub_repl_commands_parse ... ok
+test repl::completer::tests::a_file_command_completes_the_paths_it_could_load ... ok
+test repl::completer::tests::a_path_is_offered_only_in_the_argument_of_a_command_that_takes_one ... ok
+test repl::commands::tests::the_three_printing_commands_parse ... ok
+test repl::completer::tests::a_symlink_to_a_directory_is_offered_as_a_directory ... ok
+test repl::completer::tests::complete_matches_a_builtin ... ok
+test repl::completer::tests::complete_matches_a_function_the_session_defined ... ok
+test repl::completer::tests::complete_matches_a_keyword ... ok
+test repl::completer::tests::complete_matches_a_module_the_session_imported ... ok
+test repl::completer::tests::complete_matches_a_repl_command ... ok
+test repl::completer::tests::complete_matches_a_variable_the_session_bound ... ok
+test repl::completer::tests::an_empty_fragment_offers_the_directory_and_replaces_only_the_argument ... ok
+test repl::completer::tests::complete_merges_every_vocabulary_into_one_sorted_list ... ok
+test repl::completer::tests::complete_of_a_prefix_that_matches_nothing_is_empty ... ok
+test repl::completer::tests::edge_a_dot_entry_is_not_offered ... ok
+test repl::completer::tests::edge_a_filename_with_a_space_in_it_is_offered_quoted ... ok
+test interpreter::tests::profile_keeps_a_user_function_body_at_its_call_site ... ok
+test repl::completer::tests::edge_a_module_that_is_not_one_offers_nothing_and_does_not_error ... ok
+test repl::completer::tests::edge_a_session_name_that_duplicates_a_builtin_appears_once ... ok
+test repl::completer::tests::edge_completion_answers_to_the_sigil_the_user_typed ... ok
+test repl::completer::tests::edge_completion_ignores_the_case_of_the_prefix ... ok
+test repl::completer::tests::edge_a_word_that_is_not_a_command_word_is_not_offered_one ... ok
+test repl::completer::tests::edge_empty_prefix_offers_the_whole_vocabulary_sorted ... ok
+test repl::completer::tests::edge_every_module_member_offered_is_bound_and_every_bound_one_is_offered ... ok
+test repl::completer::tests::edge_every_module_the_language_has_is_offered ... ok
+test repl::completer::tests::edge_nothing_to_offer_is_no_candidates_rather_than_a_failure ... ok
+test repl::completer::tests::edge_no_table_of_the_vocabulary_holds_a_word_twice ... ok
+test repl::completer::tests::edge_the_command_vocabulary_is_the_parsers_own_table ... ok
+test repl::completer::tests::edge_the_repl_offers_no_builtin_a_program_cannot_call ... ok
+test repl::completer::tests::json_dot_offers_the_members_the_registry_holds ... ok
+test repl::completer::tests::edge_a_long_listing_is_capped_and_the_order_does_not_depend_on_the_disk ... ok
+test repl::debug_repl::tests::the_parents_last_value_alias_does_not_leak_into_the_sub_repl ... ok
+test repl::debug_repl::tests::a_sub_repl_last_value_is_named_by_the_same_alias_as_the_parent ... ok
+test repl::debug_repl::tests::the_parents_last_value_binding_does_not_leak_into_the_sub_repl ... ok
+test repl::debug_repl::tests::the_watch_scratch_and_the_program_share_one_root ... ok
+test repl::editor::tests::a_plain_source_has_no_history_file_and_never_fails_to_flush ... ok
+test repl::editor::tests::a_shipped_theme_has_an_opinion_about_every_class_it_lists ... ok
+test repl::editor::tests::a_typed_prefix_shows_the_rest_of_the_newest_matching_history_line ... ok
+
+[lines 311-760 of 1079 cut (100 KB); full output saved to /home/runner/.local/share/opencode/shell/56acabdc982f04b491d8911805f6806e1fa12cbc/sh_2a00ba12a001OHCrbOKmu1D9vB.out]
+
+test repl::tests::measure::edge_time_with_no_argument_is_refused_before_anything_runs ... ok
+test repl::tests::measure::edge_timing_rejects_an_unknown_argument ... ok
+test repl::tests::measure::time_reports_a_wall_time_total_and_a_mean_over_ten_runs ... ok
+test repl::tests::measure::edge_a_failing_expression_reports_its_error_once_and_runs_once ... ok
+test repl::tests::measure::timing_annotates_results_only_while_it_is_on ... ok
+hi
+test repl::tests::measure::timing_stands_alone_for_a_line_that_produces_no_value ... ok
+test repl::tests::measure::timed_code_runs_in_the_session_it_was_typed_in ... ok
+test repl::tests::onboarding::a_hint_outside_the_tour_names_the_tour ... ok
+test repl::tests::onboarding::a_tutorial_is_a_numbered_tour_that_ends_at_examples ... ok
+World
+test repl::tests::onboarding::a_hint_in_the_tour_names_the_step_it_is_for ... ok
+test repl::tests::onboarding::edge_a_failed_edit_leaves_no_copy_of_the_buffer_behind ... ok
+test repl::tests::onboarding::edge_a_painted_hint_keeps_the_hint_readable ... ok
+test repl::tests::onboarding::edge_a_reset_forgets_the_tour_it_was_walked_through ... ok
+test repl::tests::onboarding::edge_a_save_that_is_not_text_is_refused_rather_than_parsed ... ok
+test repl::tests::onboarding::edge_a_scratch_directory_is_named_for_the_process_that_made_it ... ok
+test repl::tests::onboarding::edge_a_scratch_directory_is_taken_with_it_however_the_edit_ended ... ok
+test repl::tests::onboarding::edge_a_scratch_path_already_taken_is_refused_rather_than_followed ... ok
+test repl::tests::onboarding::edge_an_edit_that_does_not_run_gives_the_block_back ... ok
+test repl::tests::onboarding::edge_a_block_the_editor_saved_past_the_session_limit_is_refused ... ok
+test repl::tests::onboarding::edge_an_editor_that_names_nothing_is_refused_rather_than_spawned ... ok
+test repl::tests::onboarding::edge_edit_without_an_editor_names_the_variable_and_keeps_the_buffer ... ok
+test repl::tests::onboarding::edge_an_editor_that_cannot_be_used_is_reported_rather_than_run ... ok
+test repl::tests::onboarding::edge_every_scratch_name_taken_is_reported_as_the_range_it_tried ... ok
+something else
+World
+30
+Adult
+Hello!
+Hello!
+Hello!
+test repl::tests::onboarding::edge_only_the_step_its_own_snippet_moves_the_tour_on ... ok
+{a: 1}
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::edge_every_step_of_the_tour_can_be_walked_by_typing_it ... ok
+test repl::tests::onboarding::edge_the_last_step_taken_is_the_end_of_the_tour ... ok
+test repl::tests::onboarding::edge_the_onboarding_commands_are_reachable_every_way ... ok
+test repl::tests::onboarding::edge_tutorial_with_colour_off_numbers_its_steps_and_emits_no_escapes ... ok
+test repl::tests::onboarding::edit_runs_what_the_editor_left_behind ... ok
+test repl::tests::onboarding::edge_the_scratch_file_is_readable_by_its_owner_and_nobody_else ... ok
+World
+30
+Adult
+Hello!
+Hello!
+Hello!
+Hello, World!
+{a: 1}
+test repl::tests::onboarding::every_tutorial_snippet_is_a_program_the_session_runs ... ok
+test repl::tests::printing::edge_a_printing_command_of_a_line_that_does_not_parse_is_refused ... ok
+test repl::tests::printing::edge_a_printing_command_refuses_a_program_and_the_session_never_knows_it_happened ... ok
+test repl::tests::printing::edge_a_printing_command_does_not_change_the_session ... ok
+test repl::tests::printing::edge_a_table_of_one_record_names_its_keys_once ... ok
+test repl::tests::printing::edge_help_names_the_three_printing_commands ... ok
+test repl::tests::printing::pretty_output_reads_back_as_the_value_it_came_from ... ok
+test repl::tests::printing::the_three_printing_commands_answer_about_an_expression ... ok
+saved
+saved
+test repl::tests::printing::the_three_printing_commands_are_dispatched_and_not_run_as_source ... ok
+1
+test repl::tests::save_and_restore_round_trip_the_session_through_the_repl ... ok
+counter
+test repl::tests::search::edge_search_is_case_insensitive_and_carries_unicode ... ok
+test repl::tests::search::edge_search_refuses_a_one_character_keyword_and_bare_search ... ok
+test repl::tests::search::edge_search_leaves_the_session_exactly_as_it_was ... ok
+test repl::tests::search::edge_search_with_no_matches_names_each_empty_source ... ok
+split
+test repl::tests::search::edge_search_treats_regex_characters_literally ... ok
+test repl::tests::search::search_finds_each_source_and_labels_it ... ok
+test repl::tests::search::search_finds_the_help_text_too ... ok
+alpha
+test repl::tests::search::search_ranks_an_exact_name_above_a_substring ... ok
+test repl::tests::search::search_history_hits_show_the_number_that_recalls_them ... ok
+test repl::tests::session_memory::edge_a_leading_tilde_expands_to_the_home_directory ... ok
+test repl::tests::session_memory::checkpoint_restore_brings_back_bindings_last_result_and_history_position ... ok
+test repl::tests::session_memory::edge_checkpoint_history_is_bounded_and_drops_the_oldest_checkpoint ... ok
+test repl::tests::session_memory::edge_help_states_the_file_and_memory_restore_split ... ok
+test repl::tests::session_memory::edge_duplicate_checkpoint_name_is_refused_and_the_old_one_is_kept ... ok
+test repl::tests::session_memory::edge_redo_after_a_new_change_is_cleared ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_session_directory ... ok
+test repl::tests::session_memory::edge_reset_returns_the_session_directory_to_the_process_directory ... ok
+test repl::tests::session_memory::edge_restore_of_an_unknown_checkpoint_is_an_error_and_changes_nothing ... ok
+test repl::tests::session_memory::edge_restore_brings_back_the_whole_session_state ... ok
+test repl::tests::session_memory::edge_sessions_lists_creation_order_and_marks_the_current_checkpoint ... ok
+test repl::tests::session_memory::edge_undo_after_one_set_removes_exactly_it_and_redo_brings_it_back ... ok
+test repl::tests::session_memory::edge_undo_after_restore_marks_the_checkpoint_whose_bindings_are_current ... ok
+test repl::tests::shell::edge_change_directory_accepts_a_relative_path_from_the_session_directory ... ok
+test repl::tests::shell::edge_change_directory_keeps_the_symlink_path_the_user_entered ... ok
+test repl::tests::shell::edge_change_directory_makes_load_resolve_there_and_pwd_is_distinct ... ok
+test repl::tests::shell::edge_change_directory_refuses_a_regular_file_and_names_it ... ok
+test repl::tests::shell::edge_change_directory_to_a_missing_path_names_it_and_leaves_the_directory_alone ... ok
+test repl::tests::shell::edge_listing_marks_directories_with_the_completion_separator ... ok
+test repl::tests::shell::edge_path_completion_follows_the_session_directory_after_cd ... ok
+test repl::tests::shell::edge_path_completion_in_a_missing_directory_offers_nothing ... ok
+test repl::tests::shell::edge_pipe_command_with_no_output_is_empty_and_succeeds ... ok
+test repl::tests::session_memory::edge_undo_history_is_bounded_and_drops_the_oldest_step ... ok
+test repl::tests::shell::edge_pipe_streams_a_megabyte_payload ... ok
+test repl::tests::shell::edge_pipe_to_a_failing_command_surfaces_its_exit_and_keeps_the_session ... ok
+test repl::tests::shell::edge_pipe_with_no_last_result_names_what_is_missing ... ok
+test repl::tests::shell::edge_pipe_to_a_missing_command_reports_the_shells_failure ... ok
+test repl::tests::shell::edge_shell_carries_unicode_through_unchanged ... ok
+test repl::tests::shell::edge_shell_with_an_empty_command_is_a_usage_error_and_spawns_nothing ... ok
+test repl::tests::shell::edge_shell_reports_a_failing_exit_code_instead_of_a_repl_failure ... ok
+test repl::tests::shell::pipe_sends_the_last_value_to_the_commands_stdin ... ok
+test repl::tests::shell::shell_runs_a_host_command_and_reports_output_and_exit_code ... ok
+body
+test repl::tests::surface::a_block_is_read_at_a_prompt_numbered_by_the_line_of_the_block ... ok
+test repl::tests::surface::a_prompt_format_becomes_the_prompt_the_next_line_is_read_at ... ok
+test repl::tests::surface::a_vm_switch_is_named_by_the_next_prompt ... ok
+piped
+test repl::tests::surface::edge_a_bare_prompt_answers_at_the_prompt_the_next_line_is_read_at ... ok
+test repl::tests::surface::edge_a_piped_prompt_command_leaves_no_newline_in_the_prompt_or_the_history ... ok
+test repl::tests::surface::edge_a_prompt_of_none_with_a_trailing_space_is_kept_verbatim ... ok
+test repl::tests::surface::edge_a_prompt_of_only_spaces_is_still_a_prompt ... ok
+test repl::tests::surface::edge_a_prompt_that_looks_like_a_command_is_not_executed ... ok
+test repl::tests::surface::edge_a_prompt_with_an_unknown_placeholder_is_refused ... ok
+test repl::tests::surface::edge_a_prompt_wider_than_the_terminal_is_kept_whole ... ok
+test repl::tests::surface::edge_a_quoted_oversize_prompt_is_refused_and_the_old_prompt_kept ... ok
+test repl::tests::surface::edge_a_quoted_empty_prompt_is_set_through_the_command_and_still_evaluates ... ok
+test repl::tests::surface::edge_a_quoted_prompt_with_text_keeps_its_quotes ... ok
+test repl::tests::surface::edge_a_quoted_whitespace_prompt_is_set_through_the_command ... ok
+test repl::tests::surface::edge_a_second_repeat_reaches_the_same_line_as_the_first ... ok
+test repl::tests::surface::edge_a_repeated_prompt_keeps_the_space_that_is_part_of_it ... ok
+test repl::tests::surface::edge_a_unicode_prompt_is_kept_whole_and_still_reads_a_program ... ok
+42
+test repl::tests::surface::edge_an_empty_prompt_still_reads_and_evaluates_a_program ... ok
+test repl::tests::surface::edge_an_oversize_prompt_format_is_refused_and_the_prompt_is_kept ... ok
+test repl::tests::surface::edge_an_empty_continuation_line_does_not_consume_a_number ... ok
+test repl::tests::surface::edge_an_oversize_unicode_prompt_is_refused_by_bytes_not_characters ... ok
+closed
+test repl::tests::surface::edge_an_unclosed_string_is_a_parse_error_not_a_continuation ... ok
+test repl::tests::surface::edge_an_unknown_placeholder_is_refused_by_name_and_the_prompt_is_kept ... ok
+test repl::tests::surface::edge_prompt_none_restores_the_default_format_and_the_rendered_prompt ... ok
+NESTED
+test repl::tests::surface::edge_nested_blocks_are_numbered_from_the_continuation_prompt ... ok
+test repl::tests::surface::edge_repeat_still_works_after_a_reset ... ok
+body
+test repl::tests::surface::edge_repeat_reruns_a_line_that_failed_rather_than_skipping_it ... ok
+test repl::tests::surface::edge_repl_significant_text_in_a_prompt_does_not_break_continuation ... ok
+test repl::tests::surface::edge_the_greeting_with_colour_off_is_plain_aligned_and_complete ... ok
+test repl::tests::surface::the_greeting_names_the_crate_version_the_engine_and_what_the_keys_do ... ok
+test repl::tests::themes::edge_a_theme_switch_reaches_the_live_line_source ... ok
+test repl::tests::the_read_loop_trims_and_skips_a_blank_line_exactly_as_the_pipe_did ... ok
+test repl::tests::themes::edge_switching_theme_updates_keyword_string_and_error_styles ... ok
+test repl::tests::themes::edge_theme_switch_is_immediate_and_no_colour_is_byte_identical ... ok
+test repl::tests::themes::edge_themes_swatch_card_emits_no_escapes_when_colour_is_off ... ok
+test repl::tests::themes::edge_themes_card_lists_all_six_new_presets_with_swatches ... ok
+test repl::tests::themes::edge_unknown_theme_suggests_the_closest_preset_and_keeps_the_old_one ... ok
+2
+test repl::tests::themes::edge_unknown_theme_reports_names_and_leaves_session_usable ... ok
+test repl::tests::weight::edge_mem_on_a_fresh_session_names_every_zero ... ok
+test repl::tests::themes::themes_listing_names_every_theme_and_paints_each_sample ... ok
+test repl::tests::weight::edge_mem_reports_a_five_megabyte_text_without_copying_it ... ok
+test repl::tests::weight::edge_mem_twice_leaves_bindings_and_last_result_alone ... ok
+test repl::tests::weight::edge_profile_with_no_previous_block_names_the_history ... ok
+first
+second
+test repl::tests::weight::profile_quotes_the_line_the_lexer_numbered ... ok
+test repl::tests::weight::profile_reports_only_the_last_block_not_the_earlier_one ... ok
+test repl::tests::weight::mem_reports_the_largest_binding_and_its_size ... ok
+test repl::transcript::tests::a_block_is_one_exchange_holding_every_line_it_was_typed_on ... ok
+test repl::transcript::tests::a_block_starting_with_a_blank_line_round_trips ... ok
+test repl::transcript::tests::a_document_written_by_hand_is_read_the_same_way ... ok
+test repl::transcript::tests::a_session_read_back_from_its_own_markdown_is_the_session ... ok
+test repl::transcript::tests::an_exchange_keeps_its_input_apart_from_its_output ... ok
+test repl::transcript::tests::an_exchange_that_said_nothing_writes_no_output_block ... ok
+test repl::transcript::tests::an_exported_session_is_markdown_with_one_redblue_block_per_line ... ok
+test repl::transcript::tests::edge_a_cleared_transcript_exports_an_empty_session ... ok
+test repl::transcript::tests::edge_a_line_that_prints_a_fence_is_written_inside_a_longer_one ... ok
+test repl::transcript::tests::edge_a_long_session_keeps_the_newest_exchanges_and_no_more ... ok
+test repl::transcript::tests::edge_a_session_that_has_run_nothing_says_so ... ok
+test repl::transcript::tests::edge_an_unclosed_fence_at_the_end_of_a_document_reads_as_nothing ... ok
+test repl::transcript::tests::edge_no_escape_sequence_can_reach_the_document ... ok
+test repl::transcript::tests::edge_the_fence_is_one_backtick_longer_than_the_longest_run_inside_it ... ok
+test repl::weight::tests::edge_human_bytes_names_zero_and_keeps_the_raw_count ... ok
+test repl::weight::tests::edge_human_bytes_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_memory_lines_report_every_zero_on_an_empty_session ... ok
+test repl::weight::tests::edge_profile_lines_keep_a_timing_past_the_source ... ok
+test repl::weight::tests::edge_profile_on_an_empty_block_still_names_a_zero_total ... ok
+test repl::weight::tests::edge_profile_stays_exact_past_the_float_mantissa ... ok
+test repl::weight::tests::edge_source_lines_match_the_lexers_line_numbers ... ok
+test repl::tests::edge_every_block_form_asks_for_its_continuation_line ... ok
+test repl::weight::tests::memory_lines_order_the_largest_first_and_stop_at_the_listing_limit ... ok
+test repl::weight::tests::profile_lines_are_slowest_first_and_sum_to_the_total ... ok
+test repl::weight::tests::val_bytes_covers_a_compiled_block_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_multiple_assignment_function_body ... ok
+test repl::weight::tests::val_bytes_covers_a_statements_function_body ... ok
+test repl::weight::tests::val_bytes_covers_scalars_builtins_objects_and_functions ... ok
+test repl::weight::tests::val_bytes_covers_text_lists_records_and_sharing ... ok
+test runtime::expect_builtin_tests::edge_decode_base64_accepts_padding_forms_and_names_invalid_bytes ... ok
+test runtime::expect_builtin_tests::edge_decode_hex_names_the_unpaired_digit ... ok
+test runtime::expect_builtin_tests::edge_seconds_for_instant_refuses_non_finite_instants ... ok
+test runtime::expect_builtin_tests::edge_the_builtin_reports_its_own_argument_and_type_edges ... ok
+test runtime::expect_builtin_tests::the_builtin_accepts_a_matching_pair ... ok
+test runtime::expect_builtin_tests::the_builtin_prints_the_message_the_assertion_library_builds ... ok
+test runtime::module_binding_order_tests::edge_a_checked_multiple_assignment_uses_the_infallible_bind ... ok
+test runtime::module_binding_order_tests::edge_module_bindings_try_a_multiple_assignments_targets_in_reverse ... ok
+test runtime::tests::a_date_inside_the_window_round_trips_through_time_format ... ok
+test runtime::tests::a_pre_epoch_timestamp_is_a_date_not_an_error ... ok
+test runtime::tests::a_sleep_within_the_waitable_range_is_accepted ... ok
+test runtime::tests::edge_a_body_exactly_at_the_limit_is_not_cut_off ... ok
+test runtime::tests::edge_a_body_larger_than_the_limit_is_cut_off_one_byte_past_it ... ok
+test repl::weight::tests::edge_value_bytes_measures_a_deep_value_without_recursing ... ok
+test runtime::tests::edge_a_clock_before_the_epoch_is_a_runtime_error ... ok
+test runtime::tests::edge_a_date_outside_the_window_both_builtins_accept_is_refused ... ok
+test runtime::tests::edge_a_declared_charset_is_honoured_when_decoding_a_bounded_body ... ok
+test runtime::tests::edge_a_hash_collision_does_not_refuse_two_distinct_keys ... ok
+test runtime::tests::edge_a_reader_failure_is_reported_as_a_catchable_runtime_error ... ok
+test runtime::tests::edge_a_sleep_the_clock_cannot_wait_is_a_runtime_error ... ok
+test runtime::tests::edge_a_timestamp_naming_no_instant_is_refused ... ok
+test runtime::tests::edge_an_empty_body_and_a_zero_limit_read_as_empty ... ok
+test runtime::tests::edge_bytes_refuses_a_non_finite_element ... ok
+test runtime::tests::edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error ... ok
+test runtime::tests::edge_hashes_refuse_cycles_but_allow_shared_substructures ... ok
+test runtime::tests::edge_json_writes_a_number_that_is_not_finite_as_null ... ok
+test runtime::tests::edge_lru_cache_keys_function_arguments_by_identity ... ok
+test runtime::tests::edge_mixed_kind_scan_terminates_on_a_cyclic_record ... ok
+test runtime::tests::edge_mixed_kind_scan_terminates_on_cyclic_object_and_list ... ok
+test runtime::tests::edge_same_kind_tail_containers_are_all_scanned_for_mixed_fields ... ok
+test runtime::tests::edge_the_network_body_cap_is_published_and_bounded ... ok
+test runtime::tests::edge_unequal_large_scalar_lists_find_a_mixed_tail_in_linear_time ... ok
+test repl::tests::weight::profile_times_each_line_slowest_first_and_sums_to_the_total ... ok
+test runtime::tests::the_epoch_boundary_is_accepted_by_the_conversion ... ok
+test shape::tests::edge_a_different_key_order_is_a_different_shape ... ok
+test shape::tests::edge_missing_field_has_no_offset ... ok
+test shape::tests::edge_transition_with_existing_key_is_identity ... ok
+test shape::tests::edge_unknown_shape_id_falls_back_without_panicking ... ok
+test shape::tests::test_same_key_sequence_interns_one_shape ... ok
+test statistics::tests::correlation_of_a_line_is_one_and_of_opposites_is_minus_one ... ok
+test statistics::tests::edge_correlation_does_not_overflow_on_very_large_finite_values ... ok
+test statistics::tests::edge_correlation_refuses_a_flat_list_and_mismatched_lengths ... ok
+test statistics::tests::edge_mean_and_variance_do_not_overflow_on_large_finite_values ... ok
+test statistics::tests::edge_median_and_percentile_keep_a_subnormal_midpoint_alive ... ok
+test statistics::tests::edge_median_and_percentile_stay_finite_at_the_extremes ... ok
+test statistics::tests::edge_percentile_refuses_a_rank_outside_zero_to_one_hundred ... ok
+test statistics::tests::edge_statistics_refuse_a_non_finite_value_that_reaches_them ... ok
+test statistics::tests::edge_statistics_refuse_an_empty_list ... ok
+test statistics::tests::mean_and_median_agree_with_hand_computation ... ok
+test statistics::tests::mode_answers_every_tie_in_ascending_order ... ok
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test stream::tests::edge_a_handle_prints_as_a_debugging_record_with_its_random_serial ... ok
+test stream::tests::edge_a_reader_serial_is_not_derivable_from_its_id ... ok
+test stream::tests::edge_open_at_the_bound_refuses_before_touching_the_file ... ok
+test stream::tests::edge_reset_releases_every_reader_the_program_held ... ok
+test stream::tests::edge_the_finished_list_is_bounded ... ok
+test stream::tests::edge_the_oldest_finished_reader_is_forgotten_past_the_bound ... ok
+test stream::tests::edge_the_reader_registry_is_bounded_and_never_reuses_an_id ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test upgrade::tests::edge_apply_release_installs_a_local_release ... ok
+test upgrade::tests::edge_apply_release_installs_from_a_github_asset_digest ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_a_checksum ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_the_host_asset ... ok
+test upgrade::tests::edge_cache_refresh_preserves_the_notice_throttle ... ok
+test upgrade::tests::edge_check_with_explicit_version_reports_that_release ... ok
+test upgrade::tests::edge_download_budget_is_not_the_metadata_budget ... ok
+test upgrade::tests::edge_explicit_version_installs_even_when_not_newer ... ok
+test upgrade::tests::edge_failed_check_does_not_rearm_the_notice_throttle ... ok
+test upgrade::tests::edge_failed_update_check_is_negatively_cached ... ok
+test upgrade::tests::edge_read_capped_rejects_declared_and_actual_oversize ... ok
+test upgrade::tests::edge_release_metadata_body_past_the_cap_is_refused ... ok
+test upgrade::tests::edge_successful_update_check_records_latest ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending ... ok
+test value::cycle_registry_tests::edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass ... ok
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... ok
+test value::cycle_registry_tests::edge_a_thread_candidate_is_consumed_by_its_own_collection ... ok
+test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
+test value::cycle_registry_tests::edge_another_threads_collection_does_not_clear_this_threads_candidate ... ok
+test value::cycle_registry_tests::edge_busy_bounded_step_preserves_dead_buffer_for_next_step ... ok
+test value::cycle_registry_tests::edge_busy_step_preserves_deferred_obligation_until_end_of_run ... ok
+test runtime::tests::edge_deep_equal_lists_hash_the_same ... ok
+test value::cycle_registry_tests::edge_cache_frame_snapshot_deep_list_tears_down_iteratively ... ok
+test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
+test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
+test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
+test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
+test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
+test value::cycle_registry_tests::edge_cycle_through_cache_frame_snapshot_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step ... ok
+test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
+test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
+test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
+test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
+test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
+test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
+test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
+test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
+test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 994 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.39s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --test bytecode_docs_test
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.04s
+[1m[92m     Running[0m tests/bytecode_docs_test.rs (target/debug/build/redblue/232669c1bc9fe651/out/bytecode_docs_test-232669c1bc9fe651)
+
+running 22 tests
+test document_names_the_bytecode_vm_as_implemented ... ok
+test document_states_its_version_once ... ok
+test edge_companion_docs_missing_the_vm_are_rejected ... ok
+test edge_companion_docs_repeating_the_stale_claim_are_rejected ... ok
+test document_companions_agree_the_vm_runs_bytecode ... ok
+test edge_italicized_companion_claim_is_rejected ... ok
+test documented_format_version_matches_the_encoder ... ok
+test edge_future_documented_version_is_rejected ... ok
+test edge_native_study_does_not_repeat_the_stale_version ... ok
+test edge_missing_or_malformed_version_is_rejected ... ok
+test edge_italicized_nothing_runs_claim_is_rejected ... ok
+test edge_repeated_current_version_marker_is_accepted ... ok
+test edge_second_stale_version_marker_is_rejected ... ok
+test edge_plain_version_line_before_the_marker_is_rejected ... ok
+test edge_stale_documented_version_is_rejected ... ok
+test edge_stale_reads_and_writes_version_is_rejected ... ok
+test edge_version_marker_closer_allows_following_prose ... FAILED
+test edge_version_marker_with_trailing_garbage_is_rejected ... ok
+test edge_version_marker_without_closing_emphasis_is_rejected ... ok
+test edge_nothing_runs_claim_is_rejected ... ok
+test edge_stale_version_before_the_marker_is_rejected ... ok
+test edge_zero_documented_version_is_rejected ... ok
+
+failures:
+
+---- edge_version_marker_closer_allows_following_prose stdout ----
+
+thread 'edge_version_marker_closer_allows_following_prose' (43986) panicked at tests/bytecode_docs_test.rs:307:5:
+assertion `left == right` failed: prose after the closing `.**` must not be mistaken for a malformed version
+  left: Err("docs/BYTECODE.md no longer says `This build reads and writes `N``")
+ right: Ok(9)
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::panicking::assert_failed_inner
+   3: core::panicking::assert_failed::<core::result::Result<u16, alloc::string::String>, core::result::Result<u16, alloc::string::String>>
+   4: bytecode_docs_test::edge_version_marker_closer_allows_following_prose
+   5: bytecode_docs_test::edge_version_marker_closer_allows_following_prose::{closure#0}
+   6: <bytecode_docs_test::edge_version_marker_closer_allows_following_prose::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    edge_version_marker_closer_allows_following_prose
+
+test result: FAILED. 21 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+[1m[91merror[0m: test failed, to rerun pass `--test bytecode_docs_test`
+[0m$ [0mcargo test --test phase_188_numeric_specialization_test
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on build directory
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.36s
+[1m[92m     Running[0m tests/phase_188_numeric_specialization_test.rs (target/debug/build/redblue/4c51cbd5527ac8bc/out/phase_188_numeric_specialization_test-4c51cbd5527ac8bc)
+
+running 13 tests
+test edge_add_num_on_mixed_types_preserves_the_runtime_error ... ok
+test edge_add_int_falls_back_on_unicode_text_and_type_mismatch ... ok
+test edge_add_int_and_add_num_round_trip_and_use_fast_paths ... ok
+test edge_mid_loop_type_switch_from_int_to_float_falls_back_safely ... ok
+test edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer ... ok
+test edge_non_finite_float_sum_falls_back_to_the_generic_error ... ok
+test edge_mid_loop_type_switch_from_int_to_text_falls_back_safely ... ok
+test edge_singleton_and_empty_loops_stay_generic_and_correct ... ok
+test edge_specialized_fast_path_still_charges_the_step_budget ... ok
+test edge_specialized_opcode_with_empty_stack_is_a_clean_error ... ok
+test edge_negative_zero_and_precision_boundary_add ... FAILED
+test edge_nested_numeric_loops_specialize_without_drifting ... ok
+test hot_numeric_loop_uses_the_specialized_add_fast_path ... ok
+
+failures:
+
+---- edge_negative_zero_and_precision_boundary_add stdout ----
+
+thread 'edge_negative_zero_and_precision_boundary_add' (44012) panicked at tests/phase_188_numeric_specialization_test.rs:175:13:
+assertion `left == right` failed: negative zero must keep its sign through the specialized addition
+  left: "0"
+ right: "-0"
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::panicking::assert_failed_inner
+   3: core::panicking::assert_failed::<alloc::string::String, &str>
+   4: phase_188_numeric_specialization_test::edge_negative_zero_and_precision_boundary_add
+   5: phase_188_numeric_specialization_test::edge_negative_zero_and_precision_boundary_add::{closure#0}
+   6: <phase_188_numeric_specialization_test::edge_negative_zero_and_precision_boundary_add::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    edge_negative_zero_and_precision_boundary_add
+
+test result: FAILED. 12 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[91merror[0m: test failed, to rerun pass `--test phase_188_numeric_specialization_test`
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -rn "format_number\|fn fmt.*Number\|ValueKind::Number(number)\|Value::Number(n)" src/value.rs src/interpreter.rs src/runtime.rs | head -40
+src/value.rs:2083:        Value::from_kind(ValueKind::Number(number))
+src/runtime.rs:361:                Value::Number(n)
+src/runtime.rs:384:                Value::Number(n),
+src/runtime.rs:3295:                    ValueKind::Number(number) => {
+src/runtime.rs:3595:        ValueKind::Number(number)
+src/runtime.rs:4476:                Some(ValueKind::Number(number)) => *number,
+src/runtime.rs:4563:                Some(ValueKind::Number(number)) => *number,
+src/runtime.rs:4699:    let ValueKind::Number(number) = item.kind() else {
+src/runtime.rs:4743:        Some(ValueKind::Number(number))
+src/runtime.rs:4748:        Some(ValueKind::Number(number)) => Err(Error::Runtime(
+src/runtime.rs:4783:    let Some(ValueKind::Number(number)) = value.map(Value::kind) else {
+src/runtime.rs:4819:        ValueKind::Number(number)
+src/runtime.rs:4827:        ValueKind::Number(number) => {
+src/runtime.rs:5841:                Some(ValueKind::Number(number))
+[0m$ [0msed -n '290,320p' tests/bytecode_docs_test.rs; grep -n "edge_version_marker_closer_allows_following_prose" -A30 tests/bytecode_docs_test.rs
+}
+
+#[test]
+fn edge_version_marker_without_closing_emphasis_is_rejected() {
+    let malformed = format!("**Format version: {FORMAT_VERSION}\n");
+    let error = validate(&malformed)
+        .expect_err("a version marker without its closing `.**` must be rejected");
+    assert!(
+        error.contains("must end with `.**`"),
+        "the rejection should name the missing closer, got: {error}"
+    );
+}
+
+#[test]
+fn edge_version_marker_closer_allows_following_prose() {
+    let marked =
+        format!("**Format version: {FORMAT_VERSION}.** This document follows the marker.\n");
+    assert_eq!(
+        validate(&marked),
+        Ok(FORMAT_VERSION),
+        "prose after the closing `.**` must not be mistaken for a malformed version"
+    );
+}
+
+#[test]
+fn edge_nothing_runs_claim_is_rejected() {
+    for stale_claim in ["Nothing runs a .rbc", "Nothing runs a `.rbc`"] {
+        let doctored = format!("{}\n{stale_claim} yet.\n", document().trim_end());
+        let error = validate(&doctored)
+            .expect_err("a document claiming nothing runs a `.rbc` must be rejected");
+        assert!(
+304:fn edge_version_marker_closer_allows_following_prose() {
+305-    let marked =
+306-        format!("**Format version: {FORMAT_VERSION}.** This document follows the marker.\n");
+307-    assert_eq!(
+308-        validate(&marked),
+309-        Ok(FORMAT_VERSION),
+310-        "prose after the closing `.**` must not be mistaken for a malformed version"
+311-    );
+312-}
+313-
+314-#[test]
+315-fn edge_nothing_runs_claim_is_rejected() {
+316-    for stale_claim in ["Nothing runs a .rbc", "Nothing runs a `.rbc`"] {
+317-        let doctored = format!("{}\n{stale_claim} yet.\n", document().trim_end());
+318-        let error = validate(&doctored)
+319-            .expect_err("a document claiming nothing runs a `.rbc` must be rejected");
+320-        assert!(
+321-            error.contains("Nothing runs a .rbc"),
+322-            "the rejection should name the stale claim, got: {error}"
+323-        );
+324-    }
+325-}
+326-
+327-#[test]
+328-fn edge_italicized_nothing_runs_claim_is_rejected() {
+329-    let doctored = format!("{}\nNothing *runs* a `.rbc` yet.\n", document().trim_end());
+330-    let error = validate(&doctored).expect_err(
+331-        "the historical italicized claim must be rejected, not just the plain spelling",
+332-    );
+333-    assert!(
+334-        error.contains("Nothing runs a .rbc"),
+[0m$ [0mgrep -rn "\-0\.0" tests/bootstrap_selfhost_test.rs src/ | head -20; grep -rn "Neg\|negate\|UnaryOp::Neg" src/bytecode/codegen.rs | head -20
+tests/bootstrap_selfhost_test.rs:340:        "say 0\nsay -0.0\nsay 1\nsay 0.1\nsay 0.2\nsay 0.3\nsay 1e308\nsay 5e-324\nsay 2.2250738585072014e-308\nsay 9007199254740993\nsay 123456789012345678\nsay 1e-300\nsay 3.14159265358979\n",
+tests/bootstrap_selfhost_test.rs:1847:            "say 0\nsay -0.0\nsay 1e308\nsay 5e-324\nsay 9007199254740993\nsay 123456789012345678\n",
+src/statistics.rs:219:/// the `-0.0` a rounded negative product would produce.
+src/statistics.rs:237:    // `-0.0` and `0.0` are equal to a program (`is`), so they are one value
+src/statistics.rs:472:        // to `-0.0` through a rounded negative product.
+src/runtime.rs:7621:        for finite in [f64::MAX, f64::MIN, f64::MIN_POSITIVE, 0.0, -0.0, 1.5] {
+src/runtime.rs:8173:            (-0.0, Duration::ZERO, "negative zero is zero"),
+src/runtime.rs:8669:            (Value::Number(0.0), Value::Number(-0.0), "signed zero"),
+src/decimal.rs:768:        assert_eq!(d("-0.0"), Decimal::zero());
+src/decimal.rs:909:        assert_eq!(d("-0.001").to_string(), "-0.001");
+672:                // There is no `JumpIfTrue`, so the condition is negated and the
+1239:                        UnaryOp::Neg => Opcode::Neg,
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "impl fmt::Display for Value\|impl fmt::Display for ValueKind\|format_number" -A80 src/value.rs | head -160
+4580:impl fmt::Display for Value {
+4581-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+4582-        self.kind().fmt(f)
+4583-    }
+4584-}
+4585-
+4586:impl fmt::Display for ValueKind {
+4587-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+4588-        match self {
+4589-            ValueKind::Nothing => write!(f, "nothing"),
+4590-            ValueKind::Number(n) => {
+4591-                if let Some(text) = non_finite_display(*n) {
+4592-                    write!(f, "{}", text)
+4593-                } else if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT {
+4594-                    write!(f, "{}", *n as i64)
+4595-                } else {
+4596-                    write!(f, "{}", n)
+4597-                }
+4598-            }
+4599-            ValueKind::Text(s) => write!(f, "{}", s),
+4600-            ValueKind::YesNo(b) => write!(f, "{}", if *b { "yes" } else { "no" }),
+4601-            ValueKind::List(items) => {
+4602-                let items: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+4603-                write!(f, "[{}]", items.join(", "))
+4604-            }
+4605-            ValueKind::Record(fields) => {
+4606-                let fields: Vec<String> = fields
+4607-                    .iter()
+4608-                    .map(|(k, v)| format!("{}: {}", k, v))
+4609-                    .collect();
+4610-                write!(f, "{{{}}}", fields.join(", "))
+4611-            }
+4612-            ValueKind::Function(function) => write!(f, "<function {}>", function.name),
+4613-            ValueKind::Builtin(name) => write!(f, "<builtin {}>", name),
+4614-            ValueKind::Object(object) => {
+4615-                if let Some(text) = crate::matrix::text(&object.name, &object.fields) {
+4616-                    write!(f, "{}", text)
+4617-                } else {
+4618-                    match crate::path::object_text(&object.name, &object.fields) {
+4619-                        Some(text) => write!(f, "{}", text),
+4620-                        None => write!(f, "<object>"),
+4621-                    }
+4622-                }
+4623-            }
+4624-            ValueKind::Date(date) => write!(f, "{}", date_text(**date)),
+4625-            ValueKind::Duration(duration) => write!(f, "{}", display_duration(**duration)),
+4626-            ValueKind::Decimal(decimal) => write!(f, "{}", decimal),
+4627-            ValueKind::BigInt(bigint) => write!(f, "{}", bigint),
+4628-        }
+4629-    }
+4630-}
+4631-
+4632-/// The words `say` prints for a duration, such as `1 day, 2 hours, 3 seconds`.
+4633-///
+4634-/// Zero is `0 seconds` and a negative span carries one leading `-`. Every
+4635-/// component is read from the absolute span, so `-90000` seconds is
+4636-/// `-1 day, 1 hour` rather than a mixture of signs.
+4637-fn display_duration(duration: TimeDelta) -> String {
+4638-    if duration.is_zero() {
+4639-        return "0 seconds".to_string();
+4640-    }
+4641-    let negative = duration < TimeDelta::zero();
+4642-    let span = duration.abs();
+4643-    let days = span.num_days();
+4644-    let hours = span.num_hours() % 24;
+4645-    let minutes = span.num_minutes() % 60;
+4646-    let seconds = span.num_seconds() % 60;
+4647-    let nanos = span.subsec_nanos();
+4648-
+4649-    let mut parts = Vec::new();
+4650-    let mut push = |amount: i64, unit: &str| {
+4651-        if amount != 0 {
+4652-            parts.push(format!(
+4653-                "{} {}{}",
+4654-                amount,
+4655-                unit,
+4656-                if amount == 1 { "" } else { "s" }
+4657-            ));
+4658-        }
+4659-    };
+4660-    push(days, "day");
+4661-    push(hours, "hour");
+4662-    push(minutes, "minute");
+4663-    push(seconds, "second");
+4664-    if nanos != 0 {
+4665-        parts.push(format!(
+4666-            "{} nanosecond{}",
+[0m$ [0mgrep -rn "fn parse_number\|Number(\-" src/lexer.rs src/parser.rs | head -30
+src/parser.rs:2342:                        Ok(Pattern::Number(-number))
+[0m$ [0mgrep -n "UnaryOp::Neg\|fn negate\|negate" src/runtime.rs src/interpreter.rs src/bytecode/vm.rs | head -40
+src/runtime.rs:806:fn equality(span: Span, left: Value, right: Value, negated: bool) -> Result<Value> {
+src/runtime.rs:816:    Ok(Value::YesNo(if negated { !equal } else { equal }))
+src/runtime.rs:1180:        UnaryOp::Neg => match (value).kind() {
+src/runtime.rs:1182:            ValueKind::BigInt(big) => Ok(Value::BigInt(Box::new(big.negated()))),
+src/runtime.rs:1184:                .negated()
+src/runtime.rs:1187:            _ => Err(Error::Runtime("Cannot negate non-number".to_string(), span)),
+src/bytecode/vm.rs:826:    static NEG: UnaryOp = UnaryOp::Neg;
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '430,560p' src/runtime.rs; sed -n '1170,1200p' src/runtime.rs
+(ValueKind::Date(date), ValueKind::Duration(delta)) => date_add(span, *date, *delta),
+            (ValueKind::Duration(delta), ValueKind::Date(date)) => date_add(span, *date, *delta),
+            (ValueKind::Duration(a), ValueKind::Duration(b)) => a
+                .checked_add(&b)
+                .map(|d| Value::Duration(Box::new(d)))
+                .ok_or_else(|| Error::Runtime("The duration is too large".to_string(), span)),
+            (ValueKind::Date(_), ValueKind::Date(_)) => Err(Error::Runtime(
+                "Cannot add two dates; add a duration to a date".to_string(),
+                span,
+            )),
+            _ => Err(Error::Runtime("Cannot add non-numbers".to_string(), span)),
+        },
+        BinaryOp::Sub => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a - b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.sub(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "subtract", b)?;
+                bigint_limited(span, a.sub(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "subtract", a)?;
+                bigint_limited(span, promoted.sub(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "subtract", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "subtract", other.type_name(), "bigint"))
+            }
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .difference(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::Decimal(_), other) => Err(decimal_mixed(
+                span,
+                "subtract",
+                "a decimal",
+                other.type_name(),
+            )),
+            (other, ValueKind::Decimal(_)) => Err(decimal_mixed(
+                span,
+                "subtract",
+                other.type_name(),
+                "a decimal",
+            )),
+            (ValueKind::Date(a), ValueKind::Date(b)) => Ok(Value::Duration(Box::new(*a - *b))),
+            (ValueKind::Date(date), ValueKind::Duration(delta)) => date_sub(span, *date, *delta),
+            (ValueKind::Duration(a), ValueKind::Duration(b)) => a
+                .checked_sub(&b)
+                .map(|d| Value::Duration(Box::new(d)))
+                .ok_or_else(|| Error::Runtime("The duration is too large".to_string(), span)),
+            (ValueKind::Duration(_), ValueKind::Date(_)) => Err(Error::Runtime(
+                "Cannot subtract a date from a duration".to_string(),
+                span,
+            )),
+            _ => Err(Error::Runtime(
+                "Cannot subtract non-numbers".to_string(),
+                span,
+            )),
+        },
+        BinaryOp::Mul => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a * b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.mul(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "multiply", b)?;
+                bigint_limited(span, a.mul(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "multiply", a)?;
+                bigint_limited(span, promoted.mul(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "multiply", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "multiply", other.type_name(), "bigint"))
+            }
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .product(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::Decimal(_), other) => Err(decimal_mixed(
+                span,
+                "multiply",
+                "a decimal",
+                other.type_name(),
+            )),
+            (other, ValueKind::Decimal(_)) => Err(decimal_mixed(
+                span,
+                "multiply",
+                other.type_name(),
+                "a decimal",
+            )),
+            _ => Err(Error::Runtime(
+                "Cannot multiply non-numbers".to_string(),
+                span,
+            )),
+        },
+        BinaryOp::Div => match ((left).into_kind(), (right).into_kind()) {
+            (ValueKind::Number(a), ValueKind::Number(b)) => {
+                if b == 0.0 {
+                    Err(Error::Runtime("Division by zero".to_string(), span))
+                } else {
+                    Value::number(a / b, span)
+                }
+            }
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => a
+                .quotient(&b)
+                .map(|q| Value::BigInt(Box::new(q)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "divide", b)?;
+                a.quotient(&promoted)
+                    .map(|q| Value::BigInt(Box::new(q)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "divide", a)?;
+                promoted
+                    .quotient(&b)
+                    .map(|q| Value::BigInt(Box::new(q)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "divide", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "divide", other.type_name(), "bigint"))
+            }
+            (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
+                .quotient(*b)
+                span,
+            ))
+        }
+    };
+    Ok(Value::YesNo(answer))
+}
+
+/// The value of a unary operator, and the failure for the wrong type.
+pub fn unary_op(span: Span, op: &UnaryOp, value: Value) -> Result<Value> {
+    match op {
+        UnaryOp::Neg => match (value).kind() {
+            ValueKind::Number(n) => Ok(Value::Number(-n)),
+            ValueKind::BigInt(big) => Ok(Value::BigInt(Box::new(big.negated()))),
+            ValueKind::Decimal(decimal) => decimal
+                .negated()
+                .map(|d| Value::Decimal(Box::new(d)))
+                .map_err(|message| Error::Runtime(message, span)),
+            _ => Err(Error::Runtime("Cannot negate non-number".to_string(), span)),
+        },
+        UnaryOp::Not => Ok(Value::YesNo(!value.is_truthy())),
+    }
+}
+
+/// `append(name, value)` with the name lookup folded in: given the binding a
+/// read of `name` resolves to, this grows it and returns.
+///
+/// `current` is `None` for a name no scope holds, and a `&mut` for one that is.
+/// Taking the binding by reference rather than by value is the whole of what
+/// makes the append a step: a value read *out* of a scope carries a second
+/// handle on the storage, and `make_mut` answers a second handle with a copy.
+/// Growing through the binding itself is the only way to see that the caller is
+[0m$ [0mgrep -rn "is_sign_negative\|negative zero\|signed zero" src/ tests/ | head -40
+src/runtime.rs:8173:            (-0.0, Duration::ZERO, "negative zero is zero"),
+src/runtime.rs:8669:            (Value::Number(0.0), Value::Number(-0.0), "signed zero"),
+src/bytecode/vm.rs:778:    if *number == 0.0 && number.is_sign_negative() {
+tests/stdlib_modules_test.rs:774:/// a negative zero, and a magnitude too large to be a number at all.
+tests/stdlib_modules_test.rs:785:        "negative zero is a number"
+tests/test_comparisons.rb:162:test "edge comparisons: signed zero orders equal in every direction"
+tests/test_numeric_edges.rb:66:test "edge_negative zero equals zero"
+tests/phase_178_structural_equality_test.rs:435:    // Equality is symmetric and reflexive for the same signed zero.
+tests/phase_188_numeric_specialization_test.rs:178:                "negative zero must keep its sign through the specialized addition"
+tests/comparison_lex_test.rs:550:/// The numeric boundaries the numeric path has to order: signed zero, the point
+tests/time_builtin_test.rs:616:    // Zero is the boundary between the two signs and has no negative zero.
+tests/time_builtin_test.rs:782:        ("-0.0", "1970-01-01 00:00:00", "negative zero at the epoch"),
+tests/collections_test.rs:894:        "zero and negative zero compare equal, so they must share one counter \
+tests/numeric_edge_test.rs:103:    // `0.0`, and negative zero reached by arithmetic, are both zero divisors.
+tests/numeric_edge_test.rs:272:    // A literal typed as negative zero behaves the same way.
+tests/numeric_edge_test.rs:274:    // A zero divisor spelled as negative zero is still a zero divisor.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "pub fn kind\|pub use.*ValueKind\|ValueKind" src/lib.rs src/value.rs | head -20
+src/lib.rs:79:    ValueKind, ValueKindOption,
+src/value.rs:448:        ValueKind::Function(function) => {
+src/value.rs:459:        ValueKind::List(items) => {
+src/value.rs:464:        ValueKind::Record(fields) => {
+src/value.rs:469:        ValueKind::Object(object) => {
+src/value.rs:545:        ValueKind::Number(n) => Ok(*n),
+src/value.rs:566:        ValueKind::List(items) => Ok(items.clone()),
+src/value.rs:604:        ValueKind::Number(n) => *n,
+src/value.rs:641:/// bytes rather than the width of the widest payload. `ValueKind` exists only so
+src/value.rs:644:pub enum ValueKind {
+src/value.rs:673:/// The variants live behind a shared pointer in [`ValueKind`], so
+src/value.rs:678:/// is preserved by cloning the shared `ValueKind` through [`Arc::make_mut`]
+src/value.rs:682:/// including a scalar, allocates one `Arc` control block and `ValueKind`, while
+src/value.rs:709:/// on the stack per level (`Value` -> `ValueKind` -> `SmallList` -> `Value`)
+src/value.rs:725:            ValueKind::Nothing
+src/value.rs:726:                | ValueKind::Number(_)
+src/value.rs:727:                | ValueKind::Text(_)
+src/value.rs:728:                | ValueKind::YesNo(_)
+src/value.rs:729:                | ValueKind::Builtin(_)
+src/value.rs:730:                | ValueKind::Date(_)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "fn kind" src/value.rs | head
+872:    fn kind(self) -> Self::Output;
+877:    fn kind(self) -> Self::Output {
+889:    fn kind(self) -> Self::Output {
+896:    fn kind(self) -> Self::Output {
+1985:    pub fn kind(&self) -> &ValueKind {
+2000:    pub fn kind_mut(&mut self) -> KindMut<'_> {
+2015:    pub(crate) fn kinds(values: &[Value]) -> Vec<&ValueKind> {
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_188_numeric_specialization_test.rs
+Index: tests/phase_188_numeric_specialization_test.rs
+===================================================================
+--- tests/phase_188_numeric_specialization_test.rs
++++ tests/phase_188_numeric_specialization_test.rs
+@@ -171,11 +171,15 @@
+             expected.to_string(),
+             "{literal}: the specialized loop must preserve the exact numeric result"
+         );
+         if literal == "-0.0" {
+-            assert_eq!(
+-                value.to_string(),
+-                "-0",
++            let (ValueKind::Number(number), ValueKind::Number(walked)) =
++                (value.kind(), expected.kind())
++            else {
++                panic!("{literal}: the loop must answer with a number");
++            };
++            assert!(
++                number.is_sign_negative() && walked.is_sign_negative(),
+                 "negative zero must keep its sign through the specialized addition"
+             );
+         }
+         assert!(
+
+[0m← [0mEdit tests/bytecode_docs_test.rs
+Index: tests/bytecode_docs_test.rs
+===================================================================
+--- tests/bytecode_docs_test.rs
++++ tests/bytecode_docs_test.rs
+@@ -301,10 +301,12 @@
+ }
+ 
+ #[test]
+ fn edge_version_marker_closer_allows_following_prose() {
+-    let marked =
+-        format!("**Format version: {FORMAT_VERSION}.** This document follows the marker.\n");
++    let marked = format!(
++        "**Format version: {FORMAT_VERSION}.** This document follows the marker.\n\
++         A `u16`. This build reads and writes `{FORMAT_VERSION}`.\n"
++    );
+     assert_eq!(
+         validate(&marked),
+         Ok(FORMAT_VERSION),
+         "prose after the closing `.**` must not be mistaken for a malformed version"
+
+[0m← [0mEdit tests/phase_188_numeric_specialization_test.rs
+Index: tests/phase_188_numeric_specialization_test.rs
+===================================================================
+--- tests/phase_188_numeric_specialization_test.rs
++++ tests/phase_188_numeric_specialization_test.rs
+@@ -8,9 +8,9 @@
+ //! containing either opcode keeps the generic failure messages.
+ 
+ use redblue::bytecode::vm::BytecodeVm;
+ use redblue::bytecode::{disassemble, Chunk, Instruction, Opcode};
+-use redblue::{compile_source, Error, Value};
++use redblue::{compile_source, Error, Value, ValueKind};
+ 
+ fn compile(source: &str) -> Chunk {
+     compile_source(source).unwrap_or_else(|error| panic!("{source:?} must compile: {error}"))
+ }
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all -- --check
+(no output, exit code 0)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --test phase_188_numeric_specialization_test
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 7.34s
+[1m[92m     Running[0m tests/phase_188_numeric_specialization_test.rs (target/debug/build/redblue/4c51cbd5527ac8bc/out/phase_188_numeric_specialization_test-4c51cbd5527ac8bc)
+
+running 13 tests
+test edge_add_num_on_mixed_types_preserves_the_runtime_error ... ok
+test edge_add_int_falls_back_on_unicode_text_and_type_mismatch ... ok
+test edge_add_int_and_add_num_round_trip_and_use_fast_paths ... ok
+test edge_mid_loop_type_switch_from_int_to_float_falls_back_safely ... ok
+test edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer ... ok
+test edge_non_finite_float_sum_falls_back_to_the_generic_error ... ok
+test edge_mid_loop_type_switch_from_int_to_text_falls_back_safely ... ok
+test edge_singleton_and_empty_loops_stay_generic_and_correct ... ok
+test edge_negative_zero_and_precision_boundary_add ... ok
+test edge_specialized_fast_path_still_charges_the_step_budget ... ok
+test edge_specialized_opcode_with_empty_stack_is_a_clean_error ... ok
+test edge_nested_numeric_loops_specialize_without_drifting ... ok
+test hot_numeric_loop_uses_the_specialized_add_fast_path ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --test bytecode_docs_test
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.32s
+[1m[92m     Running[0m tests/bytecode_docs_test.rs (target/debug/build/redblue/232669c1bc9fe651/out/bytecode_docs_test-232669c1bc9fe651)
+
+running 22 tests
+test document_names_the_bytecode_vm_as_implemented ... ok
+test document_states_its_version_once ... ok
+test edge_companion_docs_missing_the_vm_are_rejected ... ok
+test document_companions_agree_the_vm_runs_bytecode ... ok
+test edge_companion_docs_repeating_the_stale_claim_are_rejected ... ok
+test documented_format_version_matches_the_encoder ... ok
+test edge_missing_or_malformed_version_is_rejected ... ok
+test edge_native_study_does_not_repeat_the_stale_version ... ok
+test edge_italicized_companion_claim_is_rejected ... ok
+test edge_italicized_nothing_runs_claim_is_rejected ... ok
+test edge_future_documented_version_is_rejected ... ok
+test edge_plain_version_line_before_the_marker_is_rejected ... ok
+test edge_nothing_runs_claim_is_rejected ... ok
+test edge_second_stale_version_marker_is_rejected ... ok
+test edge_stale_documented_version_is_rejected ... ok
+test edge_version_marker_closer_allows_following_prose ... ok
+test edge_repeated_current_version_marker_is_accepted ... ok
+test edge_version_marker_with_trailing_garbage_is_rejected ... ok
+test edge_version_marker_without_closing_emphasis_is_rejected ... ok
+test edge_stale_reads_and_writes_version_is_rejected ... ok
+test edge_stale_version_before_the_marker_is_rejected ... ok
+test edge_zero_documented_version_is_rejected ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --numstat tests/bytecode_docs_test.rs tests/phase_188_numeric_specialization_test.rs
+74	2	tests/bytecode_docs_test.rs
+392	0	tests/phase_188_numeric_specialization_test.rs
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-188/REPORT.md
+Index: phases/phase-188/REPORT.md
+===================================================================
+--- phases/phase-188/REPORT.md
++++ phases/phase-188/REPORT.md
+@@ -6,12 +6,13 @@
+ | `src/bytecode/opcode.rs` | +19 −0 | Added `ADD_INT` (byte 54) and `ADD_NUM` (byte 55), with names and operand metadata; both pop two operands from the stack and carry no operand bytes. |
+ | `src/bytecode/vm.rs` | +219 −2 | Added per-frame, per-instruction numeric feedback for `ADD` sites inside loops. After 8 consecutive observations of one numeric kind, an `ADD` site runs the guarded `ADD_INT` (exact-`i64`) or `ADD_NUM` (finite-`f64`) fast path; a type switch, non-finite sum, or `i64` overflow falls back to `runtime::binary_op(Add)` and resets the site to learn again. `ADD_INT`/`ADD_NUM` decoded directly from a `.rbc` are also guarded and fall back to generic `ADD`. Added `numeric_fast_path_hits()` / `numeric_fast_path_fallbacks()` counters. |
+ | `src/bytecode/format.rs` | +6 −1 | Bumped `FORMAT_VERSION` 8 → 9 and documented version 9's two opcodes. |
+ | `bootstrap/compiler.rb` | +1 −1 | The self-hosted compiler now writes format version word 9, keeping the stage1/stage2 fixed point byte-identical. |
+-| `tests/phase_188_numeric_specialization_test.rs` | +352 | 12 new phase tests covering specialization, mid-loop type switches, overflow, non-finite sums, direct opcode guards, malformed stack, step budget, and nested loops. |
++| `tests/phase_188_numeric_specialization_test.rs` | +392 | 13 new phase tests covering specialization, mid-loop type switches, overflow, negative zero and >2^53 precision, non-finite sums, direct opcode guards, malformed stack, step budget, and nested loops. |
++| `tests/bytecode_docs_test.rs` | +74 −2 | Extended the doc guard to reject a stale `This build reads and writes \`N\`` sentence, and added the stale-copy rejection test. |
+ | `tests/bytecode_test.rs` | +20 −1 | Pinned `ADD_INT` at byte 54 and `ADD_NUM` at byte 55, the opcode table ending at `ADD_NUM`, and their no-operand metadata. |
+ | `tests/typed_catch_test.rs` | +5 −5 | Advanced the format-version snapshot from 8 to 9 and explained the new opcodes. |
+-| `docs/BYTECODE.md` | +7 −4 | Documented format version 9, the two opcode rows, the version-history entry, and the v9 disassembly banner. |
++| `docs/BYTECODE.md` | +10 −7 | Documented format version 9 everywhere including the normative `reads and writes` sentence, the version lists, the two opcode rows, the version-history entry, and the v9 disassembly banner. |
+ | `NATIVE.md` | +23 −22 | Updated the documented `.rbc` version to 9 and followed the shifted `format.rs`, `opcode.rs`, and `vm.rs` citations. |
+ | `README.md` | +1 −1 | Bytecode format named v9. |
+ 
+ ## Tests added
+
+[0m← [0mEdit phases/phase-188/REPORT.md
+Index: phases/phase-188/REPORT.md
+===================================================================
+--- phases/phase-188/REPORT.md
++++ phases/phase-188/REPORT.md
+@@ -21,8 +21,9 @@
+ | `hot_numeric_loop_uses_the_specialized_add_fast_path` | happy path: monomorphic integer loop specializes and returns the exact sum |
+ | `edge_mid_loop_type_switch_from_int_to_float_falls_back_safely` | mid-loop dynamic type switch from integer to float trips the `ADD_INT` guard and preserves the exact result |
+ | `edge_mid_loop_type_switch_from_int_to_text_falls_back_safely` | mid-loop dynamic type switch from numbers to text falls back to generic `ADD` and preserves string concatenation |
+ | `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` | numeric boundary: crossing `i64::MAX` falls back to the generic `f64` path and matches the tree-walking VM |
++| `edge_negative_zero_and_precision_boundary_add` | numeric boundary: a 12-turn `-0.0` loop keeps the negative sign bit, and a 10-turn loop from `4503599627370497` keeps the exact `f64` result past `2^53` while taking the specialized path |
+ | `edge_non_finite_float_sum_falls_back_to_the_generic_error` | numeric boundary / failure: a sum past `f64::MAX` falls back and keeps the exact `RuntimeError` |
+ | `edge_singleton_and_empty_loops_stay_generic_and_correct` | empty / singleton / boundary: 0, 1, and 8 turns stay generic; the 9th turn is the first specialized execution |
+ | `edge_nested_numeric_loops_specialize_without_drifting` | nesting: nested loops specialize without changing the result |
+ | `edge_add_int_and_add_num_round_trip_and_use_fast_paths` | round-trip: hand-built `ADD_INT`/`ADD_NUM` decode, disassemble, run, and report fast-path hits |
+
+[0m← [0mEdit phases/phase-188/REPORT.md
+Index: phases/phase-188/REPORT.md
+===================================================================
+--- phases/phase-188/REPORT.md
++++ phases/phase-188/REPORT.md
+@@ -39,9 +39,9 @@
+ | singleton | covered by `edge_singleton_and_empty_loops_stay_generic_and_correct` (1 turn and the 9th-turn threshold boundary). |
+ | boundary | covered by the threshold test (8 vs 9 turns) and `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` (`i64` overflow boundary). |
+ | out_of_bounds | covered by `edge_specialized_opcode_with_empty_stack_is_a_clean_error`: popping from an empty stack is a `Runtime` error, not an index panic. |
+ | type_mismatch | covered by `edge_mid_loop_type_switch_from_int_to_float_falls_back_safely`, `edge_mid_loop_type_switch_from_int_to_text_falls_back_safely`, `edge_add_int_falls_back_on_unicode_text_and_type_mismatch`, and `edge_add_num_on_mixed_types_preserves_the_runtime_error`. |
+-| numeric_boundary | covered by `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` and `edge_non_finite_float_sum_falls_back_to_the_generic_error`; `-0.0` and values beyond `i64` are guarded out of `ADD_INT` by `exact_i64`. |
++| numeric_boundary | covered by `edge_negative_zero_and_precision_boundary_add` (`-0.0` keeps its sign bit and values past `2^53` match the tree-walking VM through the fast path), `edge_integer_overflow_past_i64_falls_back_without_a_wrong_answer` (crossing `i64::MAX`), and `edge_non_finite_float_sum_falls_back_to_the_generic_error` (past `f64::MAX`); `-0.0` and values beyond `i64` are guarded out of `ADD_INT` by `exact_i64`. |
+ | unicode | covered by `edge_add_int_falls_back_on_unicode_text_and_type_mismatch` (multi-byte text fallback). |
+ | nesting_recursion | covered by `edge_nested_numeric_loops_specialize_without_drifting`. |
+ | duplicate_missing_keys | N/A: arithmetic operands are values, not records or maps; no keyed access is added. |
+ | malformed_input | covered by `edge_specialized_opcode_with_empty_stack_is_a_clean_error` and `edge_add_num_on_mixed_types_preserves_the_runtime_error`. |
+
+[0m← [0mEdit phases/phase-188/REPORT.md
+Index: phases/phase-188/REPORT.md
+===================================================================
+--- phases/phase-188/REPORT.md
++++ phases/phase-188/REPORT.md
+@@ -52,11 +52,11 @@
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --lib | 994 passed, 0 failed, 0 ignored |
+-| cargo test --test phase_188_numeric_specialization_test | 12 passed, 0 failed, 0 ignored |
++| cargo test --test phase_188_numeric_specialization_test | 13 passed, 0 failed, 0 ignored |
+ | cargo test --test bytecode_test | 53 passed, 0 failed, 0 ignored |
+-| cargo test --test bytecode_docs_test | 21 passed, 0 failed, 0 ignored |
++| cargo test --test bytecode_docs_test | 22 passed, 0 failed, 0 ignored |
+ | cargo test --test typed_catch_test | 19 passed, 0 failed, 0 ignored |
+ | cargo test --test disasm_cli_test | 11 passed, 0 failed, 0 ignored |
+ | cargo test --lib native_study | 8 passed, 0 failed, 0 ignored |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-188" | pass (PREFLIGHT CLEAN; diff-based checks only) |
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.39.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 10.12s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-188"
+[1m== manifest[0m
+  [32mPASS[0m phase phase-188 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-150 done
+  [32mPASS[0m dep phase-186 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-188/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +841 -42 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 8
+  [32mPASS[0m test quota met: 14 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 13
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 994 passing, actual run has 4556 — under-claimed, fix the number
+  [32mPASS[0m reported test count (994) does not exceed actual (4556)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-188           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "under-claimed\|actual run has\|report claims" -B15 -A10 ../rbops/verify.sh
+176-  for sec in "What changed" "Tests added" "Gates" "Known gaps"; do
+177-    if grep -qF "$sec" "$REPORT"; then ok "section: $sec"
+178-    else bad "report missing section: $sec"; fi
+179-  done
+180-  # The evidence table must contain at least one real data row: a markdown row
+181-  # that names a path. A header-only or placeholder table is a stub.
+182-  if awk '
+183-    /^##[[:space:]]+What changed/ { insec=1; next }
+184-    /^##[[:space:]]/           { insec=0 }
+185-    insec && /^\|/ && /\// && !/^\|[[:space:]]*-+/ && !/^\|[[:space:]]*File[[:space:]]*\|/ { found=1 }
+186-    END { exit(found ? 0 : 1) }
+187-  ' "$REPORT"; then ok "report has at least one real evidence row"
+188-  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+189-  # a report claiming a green gate it cannot have run
+190-  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+191:    bad "report claims cargo test passed but records no passing count"
+192-  fi
+193-else
+194-  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+195-  # BEFORE the agent, so it is judging a tree nobody has written a report into
+196-  # yet. Failing it there would refuse every retry of every phase, which is the
+197-  # opposite of what an early warning is for. The report is still required by the
+198-  # full gate, which runs after the agent. A report that EXISTS is checked in
+199-  # full even under preflight — only its absence is tolerated.
+200-  if [ "$PREFLIGHT" = "1" ]; then
+201-    warn "no REPORT.md yet — expected under preflight (the agent has not run); the full gate requires one"
+--
+542-[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+543-
+544-# --- 6. self-consistency: does the report match reality? --------------------
+545-step "report honesty"
+546-if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+547-  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+548-  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+549-  if [ -n "${CLAIM:-}" ]; then
+550-    # Asymmetric by design. The threat model is FABRICATION: claiming green
+551-    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+552-    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+553-    # that ships bad code — the gate itself measured the real number, so warn
+554-    # and move on. This distinction once blocked a phase with 59 green tests
+555-    # over a "0 passing" typo.
+556-    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+557:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+558-    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+559:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+560-      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+561-    else
+562-      ok "reported test count ($CLAIM) matches actual ($REAL)"
+563-    fi
+564-  fi
+565-fi
+566-
+567-# --- verdict -----------------------------------------------------------------
+568-printf '\n'
+569-if [ "$PREFLIGHT" = "1" ]; then
+> build · deepseek-v4.1-flash-free
+Fixed all review findings:
+
+1. **Stale version prose in `docs/BYTECODE.md`**
+   - Updated line 61 to `This build reads and writes \`9\``.
+   - Updated the version list at line 31 to include 8 and 9.
+   - Extended `tests/bytecode_docs_test.rs` to validate the `reads and writes \`N\`` prose against `FORMAT_VERSION`, plus added `edge_stale_reads_and_writes_version_is_rejected`.
+
+2. **Missing `-0.0` / precision-boundary coverage**
+   - Added `edge_negative_zero_and_precision_boundary_add` in `tests/phase_188_numeric_specialization_test.rs`:
+     - Verifies a 12-turn `-0.0` loop preserves the negative sign bit and matches the tree-walking VM.
+     - Verifies a 10-turn loop from `4503599627370497` matches the tree-walking VM past `2^53` while taking the specialized fast path.
+   - Corrected the `numeric_boundary` matrix wording and test counts in `phases/phase-188/REPORT.md`.
+
+Verification run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 994 passed
+- `cargo test --test phase_188_numeric_specialization_test` — 13 passed
+- `cargo test --test bytecode_docs_test` — 22 passed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-188"` — PREFLIGHT CLEAN (only the existing under-claim warning comparing the lib count to the full-suite count)
