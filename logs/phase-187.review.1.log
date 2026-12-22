@@ -1,0 +1,32 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "sra|Sra|materialize_sra" [90min src/bytecode/vm.rs · 47 matches[0m
+[0m→ [0mRead tests/phase_187_escape_test.rs [90m[limit=420, offset=1][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=100, offset=2295][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=300, offset=2560][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn store_target|enum StoreTarget|fn set_global|fn get_var|fn set_local|fn declare_local|fn load_property|fn set_property|fn refuse_constant_rebind" [90min src/bytecode/vm.rs · 8 matches[0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=140, offset=3930][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=180, offset=1900][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=120, offset=3320][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "enum BlockKind|BlockKind::|fn all_blocks" [90min src/bytecode/format.rs · 20 matches[0m
+[0m→ [0mRead tests/phase_187_escape_test.rs [90m[limit=40, offset=416][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "iteration_scope|ForEach|BeginForEach|LoopStart|SetIteration|StoreLocal|DeclareLocal" [90min src/bytecode · 19 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[limit=100, offset=3495][0m
+[0m→ [0mRead src/bytecode/codegen.rs [90m[limit=90, offset=720][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/bytecode/vm.rs:2783-2795 — SRA marks the candidate `active = true` at `BUILD_RECORD`, before the skipped `STORE`, and the analysis guard in `sra.rs` only rejects a literal whose `STORE` is *followed* by another `Store` (`code.get(store_idx + 1) ... == Store`). In a multiple assignment where the literal is the last target (`set a to <constant>, p to {x: 1}`), the earlier `STORE a` refuses, the candidate's `STORE p` never runs, yet `state.active` is already true; `materialize_sra` (vm.rs:2803-2820, also called from the failure/discard paths at vm.rs:5582 and finish_top_frame:3974) then publishes `{x: 1}` into the global binding and `pending_stores` rollback never saw the skipped store. Without SRA, the failed multiple assignment leaves `p` untouched. This is the exact "rollback semantics a scalar slot does not model" the guard comment says it excludes. Fix: check both neighbours (`store_idx > 0 && code[store_idx - 1].opcode == Store`) so the final target of a run falls back too, and set `active` only when the `STORE` (real or skipped) is reached rather than in `BUILD_RECORD`. VERIFIED: traced vm.rs:2756-2795 (`state.active = true` after popping values) against vm.rs:2825-2830 (`pending_stores.clear()` on non-Store) and the forward-only guard in sra.rs `analyze`.
+
+2. [MAJOR] src/bytecode/vm.rs:1533-1582 — SRA is rebuilt from scratch on every frame creation: `frame_for` calls `frame_sra` → `sra::analyze` (no cache), and `analyze` allocates `all_actions` sized `code.len()` (sra.rs, `try_reserve`/`resize` block) before it has even found a `BuildRecord`; `frame_sra` then allocates a `Vec<bool>` of the same length per frame (vm.rs:1580-1581). Every ordinary function/method/test call whose block passes `block_allows_sra` now pays multiple O(code-length) allocations and scans even when it has no eligible record literal, which contradicts an optimization phase that claims per-run allocation overhead is "a constant one-run setup cost" (the benchmark only measures a loop inside one `Main` frame, not a called function). Fix: cache the `Arc<SraPlan>` per `(chunk, path)` in the VM/`Chunk`, return early when the block has no `BuildRecord` before allocating `all_actions`, and avoid a per-frame `Vec<bool>` bitmap. VERIFIED: read vm.rs:1557-1581 and sra.rs `analyze` allocation sequence; no test or `PERFORMANCE_HISTORY` entry measures function calls.
+
+3. [MAJOR] tests/phase_187_escape_test.rs:357-405 — The new edge tests don't pin what they claim. (a) Every test where SRA is actually active runs in the `Main` frame; `block_allows_sra` allows `Function`, `Method` and `Test` frames (sra.rs `block_allows_sra`), but no test exercises an active plan in those frames (where `refuse_constant_rebind`/`store_target` and unwind materialization run) or a read/write before the literal first activates (inactive fallback path in `execute_sra` at vm.rs:2668-2696). (b) `edge_sra_empty_singleton_and_boundary_fields_keep_values` (line 390-405) claims to cover the empty record, but `say empty is nothing` is not a `LOAD` followed by `LOAD_PROPERTY`, so `analyze` rejects the `empty` candidate and the empty record is always a heap record; `sra_empty_record_loop_eliminates_allocations` never observes `p`, so empty-record materialization is untested. (c) `edge_sra_inline_cache_accounting_matches_record_reads` passes even if `sra::analyze` stops producing a plan, because the ordinary heap-record inline cache also yields ≥999 hits/≥1 miss; it never asserts SRA engaged. (d) `sra_field_arithmetic_failure_is_a_clean_runtime_error` (lines 273-276) only asserts `result.is_err()`, not `Error::Runtime` or the message, so it does not establish a "clean runtime error". Missing tests to add: `edge_sra_active_in_function_frame_failure` / active plan in `Function`+`Test`, `edge_sra_inactive_write_before_literal_falls_back`, `edge_sra_multiple_assignment_tail_falls_back`, `edge_sra_empty_record_materializes`, and an assertion of plan activity/allocations in the inline-cache test.
+
+4. [MINOR] src/bytecode/vm.rs:2587-2606 — `read_seen` lives in `SraFrame` (vm.rs:573-579) and is rebuilt per frame, so for a scalar-replaced function called N times the first property read in *every* call is counted as an `inline_cache_misses += 1` (0 hits, N misses), while the same code on the heap path through `load_property`'s persistent per-site inline cache reports 1 miss and N−1 hits. `edge_sra_inline_cache_accounting_matches_record_reads` (tests/phase_187_escape_test.rs:357-385) only runs a single `Main` frame, so this divergence is untested, and it contradicts the phase claim of preserving per-site inline-cache accounting. Fix: keep the seen sites in a persistent per-(chunk, path, ip) structure shared across frames (or report based on the same cache lookup the heap path uses), and add a repeated-call accounting test.
+
+REVIEW VERDICT: FINDINGS 4
