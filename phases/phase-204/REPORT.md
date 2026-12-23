@@ -3,93 +3,53 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/pkg.rs | +1333 | Package lifecycle engine over the existing manifest/resolver/lockfile: `install`, `add`, `remove`, `update`, `search`, `tree`, `publish`; local registry options, deterministic manifest/lock writes, CRLF/BOM-preserving manifest rewrite, lockfile-preserving resolution with integrity verification, stale hydrated-module and cache pruning on removal, immutable publish (refuses overwrite of an existing version with different bytes), module and content-addressed cache hydration, named errors, pin-preserving re-add, cycle/diamond-bounded tree rendering, transactional hydration/removal rollback including created-directory cleanup. |
-| src/lib.rs | +94 −2 | Exposes `pkg`, dispatches the package subcommands and `rb pkg <command>` aliases, keeps bare `rb update` on the self-update command with explicit `rb update --packages` for package updates, and lists every package subcommand in `rb --help`. |
-| tests/pkg_cli_test.rs | +1295 | 28 integration tests driving the real `rb` binary against scratch registries and projects, including lock-pin preservation, immutable publish, no-manifest install, CRLF rewrite, rollback directory cleanup, remove pruning, missing-dependency refusal, unreadable stale-target refusal, and tree depth truncation. |
-| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +2 −2 | Marks PKG-001 resolved by phase-204 and narrows PKG-004 to the signing/typosquatting/audit remainder. |
-
-## Reproduction (before → after)
-Before, `rb install foo` fell through to the usage banner:
-
-```
-$ ./target/debug/rb install foo; echo EXIT:$?
-Redblue v0.25.0 - A programming language as readable as plain English
-Usage:
-  ...
-EXIT:1
-```
-
-After, the same command reports a named package resolution error and leaves the manifest untouched:
-
-```
-$ ./target/debug/rb install MissingPkg
-Error: Cannot resolve dependency 'MissingPkg': no version of 'MissingPkg' is published
-EXIT:1
-```
-
-A successful `rb add Foo` against a local registry writes `dependency Foo *` to `redblue.manifest`, pins `module Foo 1.0.0 modules/Foo/1.0.0/Foo.rb sha256:...` in `redblue.lock`, hydrates `modules/Foo/1.0.0/Foo.rb` and the content-addressed cache, and is byte-identical on a second run. A later publication of `Bar 2.0.0` does not move an already-locked `Bar 1.0.0` on a subsequent `rb add Foo`; only `rb update --packages` deliberately re-resolves.
+| src/package.rs | new | Implements the package lifecycle commands (`install`, `add`, `remove`, `update`, `search`, `tree`, `publish` and `pkg` aliases): manifest parsing/rendering, project/registry discovery, deterministic resolution against a local `DirRegistry`, lock-pin preservation for non-update commands (including transitive pins via `PinnedRegistry`), content-addressed cache validation/hydration before any project module copy, idempotent lock/manifest writes, named errors for every refusal, and an explicit refusal for a declared dependency missing from the resolution instead of silently omitting its tree line. Manifest edits append or delete only the affected `dependency` line, preserving comments, blank lines, line endings and the author's ordering. `rb remove` drops the dependency before resolving and validates only still-present locked modules against the old lock, so broken/missing removed modules cannot trap the user. Lock, manifest and hydrated project module writes are backed up and rolled back together if a later write fails. `rb tree` tracks fully rendered modules so shared diamond subgraphs print `(already shown)` once instead of expanding exponentially. |
+| src/lib.rs | +144 −1 | Declares `package`, dispatches the package subcommands before the legacy argument-count switch, keeps `rb update` on the self-updater alias path outside a project and for `--check`/`--version`/`--help`/unknown flags (routing to the package updater only with package flags or inside a project), and lists the package subcommands while documenting `rb update` as the `rb upgrade` alias. |
+| src/manifest.rs | +1 −1 | Exposes the existing `check_lockfile` helper as `pub(crate)` so `rb add` refuses to re-bless a tampered locked module before rewriting the lock. |
+| tests/package_cli_test.rs | new | 22 integration tests driving the real `rb` binary against scratch projects under `target/tmp/package-cli-test/`, covering the full lifecycle, comment-preserving manifest edits, manifest-only version cache separation, lock-pin preservation, external-registry cache tampering, and the required edge cases. |
+| tests/upgrade_test.rs | +19 | Adds a non-vacuous assertion that `rb update --bogus` reaches the self-updater argument parser (`rb upgrade does not take '--bogus'`), not the package parser or a missing-project error. |
 
 ## Tests added
 | Test | Edge class covered |
 |---|---|
-| edge_install_unknown_package_exits_nonzero_with_a_named_error | missing package: named error instead of usage banner |
-| edge_add_and_remove_rewrite_manifest_and_lock_idempotently | deterministic rewrite + idempotent second add/remove + cache hydration |
-| edge_empty_manifest_resolves_to_nothing_and_install_is_a_noop | empty manifest / zero dependencies |
-| edge_missing_registry_is_a_named_error_without_mutating_the_manifest | resource / missing registry, no partial manifest mutation |
-| edge_duplicate_dependency_is_collapsed_not_repeated | duplicate dependency key collapses to one deterministic line |
-| edge_malformed_version_is_refused_and_leaves_the_manifest_untouched | malformed version requirement (`@1.0`, `=1.0`, space form, leading zero) |
-| edge_path_traversal_package_name_is_refused | path traversal names refused for add/remove |
-| edge_publish_search_tree_and_pkg_aliases_work_on_a_local_registry | publish/search/tree/install/remove via `rb pkg` aliases |
-| edge_update_rewrites_the_lock_to_the_newest_matching_version | update moves `*` lock pin from 1.0.0 to 2.0.0 and is idempotent |
-| edge_publish_refuses_a_package_without_a_manifest_or_source | malformed/missing publish inputs refused with named errors |
-| edge_help_lists_every_package_subcommand | help surface and preserved upgrade alias help; both help surfaces agree on self-update vs `--packages` |
-| edge_add_existing_pinned_dependency_keeps_its_pin | bare re-add preserves an exact pin; explicit `@version` updates it |
-| edge_tree_marks_a_dependency_cycle | two-module cyclic registry renders a `(cycle)` marker |
-| edge_tree_dedupes_a_diamond_graph_bounded_output | 30-module diamond renders bounded output with `(already listed)` markers |
-| edge_tree_truncates_a_very_deep_dependency_chain | deep chain stops at `MAX_TREE_DEPTH` with a truncation marker |
-| edge_remove_missing_dependency_is_a_named_error | removing an undeclared dependency fails with a named error and leaves the manifest untouched |
-| edge_remove_unreadable_stale_module_target_is_an_error_not_a_skip | unreadable stale module target is a named error that rolls the manifest/lock back |
-| edge_failed_hydration_rolls_back_module_files | failed cache write rolls back hydrated module files and created module directories, leaving manifest/lock untouched |
-| edge_package_command_refusal_is_an_err_result | asserts a failure is produced as `Result::Err` and no manifest is created |
-| edge_manifest_comments_and_blank_lines_survive_a_rewrite | comments, blank lines, and fixed-point rewrite survive add/remove |
-| edge_add_preserves_unrelated_locked_dependency_when_registry_publishes_newer | published newer transitive version does not move an unrelated locked pin, hydrated module, or `tree` output |
-| edge_publish_refuses_to_overwrite_an_existing_version | immutable published version: changed source/manifest refused with a bump-version error; identical republish idempotent |
-| edge_install_without_a_manifest_does_not_create_one | bare install in an empty directory creates neither manifest nor lock |
-| edge_crlf_manifest_preserves_line_endings_and_comments | CRLF line endings, blank lines, and comments preserved across add/remove |
-| edge_remove_prunes_hydrated_module_and_cache | remove deletes hydrated module files, emptied directories, cache entry, and stale lock |
-| edge_failed_lockfile_commit_rolls_back_hydration_and_manifest | failed lock commit rolls back module/cache files and created directories, manifest bytes, and leaves blocking path intact |
-| edge_unreadable_module_manifest_is_a_named_error | unreadable module manifest is a named error with no partial hydration |
-| edge_search_reports_a_non_utf8_registry_entry | non-UTF-8 registry directory name is refused with a named error |
-| edge_bare_update_still_self_updates (src/lib.rs) | bare `rb update` and upgrade flags route to self-update; `--packages` routes to package update |
+| install_unknown_package_is_a_named_error_not_the_usage_banner | failure assertion / missing package produces a named error, not the usage banner |
+| add_and_remove_rewrite_manifest_and_lock_deterministically_and_hydrate_cache | add/remove manifest+lock rewrite, cache hydration, byte-identical second run (idempotence), runtime import through the lock |
+| edge_add_and_remove_preserve_manifest_comments_blank_lines_and_order | comment/blank-line/order preservation: add appends only its dependency line and remove deletes only the removed line |
+| edge_publish_versions_with_identical_source_and_different_manifests_cache_separately | content-address boundary: two versions with identical source and differing manifests keep distinct cache entries and both install |
+| edge_empty_manifest_supports_install_update_tree_and_pkg_aliases | empty manifest / empty tree root, install/update/tree/remove and `rb pkg` aliases |
+| edge_missing_registry_is_a_named_error | missing registry directory (add/tree/search) |
+| edge_duplicate_dependency_is_refused | conflicting duplicate add and duplicate declaration lines in manifest |
+| edge_malformed_version_is_refused | malformed version in CLI spec and in manifest pin |
+| edge_path_traversal_package_name_is_refused | path-traversal / separator / non-identifier package names, no writes outside project |
+| edge_tampered_locked_module_is_refused_before_add_rewrites_the_lock | integrity boundary: tampered locked module is refused and lock is untouched |
+| edge_remove_succeeds_when_removed_locked_module_is_missing_or_tampered | failure recovery: removal drops a tampered or missing locked dependency, while a tampered remaining dependency is still refused |
+| edge_tree_diamond_dependency_output_is_bounded | resource limit: shared diamond subgraphs print `(already shown)` with bounded output instead of exponential expansion |
+| edge_failed_add_and_remove_leave_manifest_and_lock_consistent | failure rollback: a failed manifest write restores the lockfile and hydrated module copies so manifest and lock stay consistent |
+| edge_help_lists_every_package_subcommand | `rb --help` and `rb pkg --help` list all package subcommands |
+| publish_search_tree_and_update_work_against_a_local_registry_directory | publish idempotence, external registry add/search/tree/update, second update no-op |
+| edge_add_preserves_locked_direct_and_transitive_pins_until_update | lock-pin preservation: adding another dependency keeps direct and transitive locked pins until an explicit update |
+| edge_remove_makes_package_unimportable | removed package cannot be imported and refuses with a clean resolution error |
+| edge_argument_shape_refusals_leave_manifest_and_lock_untouched | boundary: wrong argument counts/names are refused with manifest and lock untouched |
+| edge_publish_refuses_changed_contents_at_same_version | duplicate key boundary: republishing changed bytes at the same version is refused without overwriting |
+| edge_tampered_cache_entry_is_refused_without_overwrite | integrity boundary: tampered cache entry is refused without overwriting cache, manifest or lock |
+| edge_tampered_cache_entry_with_external_registry_leaves_project_modules_untouched | integrity boundary: tampered cache entry against an external registry is refused before any project `modules/` write |
+| edge_publish_without_source_lists_all_candidate_paths | missing input / failure assertion: publish names every candidate source path when none exists |
+| package::tests::edge_tree_reports_declared_dependency_missing_from_resolution | missing resolution entry: tree returns a named error instead of silently dropping a declared dependency |
+| update_dispatch_tests::edge_update_dispatch_preserves_upgrade_alias_outside_projects | update dispatch boundary: bare update outside a project stays self-update, upgrade flags/unknown flags stay self-update, package flags/positionals/inside-project select package update |
+| edge_update_alias_rejects_unknown_flag_with_upgrade_parser | failure assertion: `rb update --bogus` reaches the self-updater parser and reports `rb upgrade does not take '--bogus'` |
 
-## Test matrix
-| Row | Status |
-|---|---|
-| empty | covered — empty manifest resolves to nothing, install is a no-op, missing manifest install creates no manifest/lock |
-| singleton | covered — one dependency add/remove/update, lock pin preservation, and removal pruning |
-| boundary | covered — first vs second idempotent add/remove; empty vs one-dependency manifest; same-version vs bumped publish |
-| out_of_bounds | N/A — no indexed collection or numeric index is introduced by this phase |
-| type_mismatch | N/A — the CLI takes text package specs; malformed types are covered as malformed versions/names |
-| numeric_boundary | N/A — versions are delegated to the existing `Version::parse` (leading-zero rejection covered) |
-| unicode | N/A for package text — package names remain restricted by the existing ASCII module-name grammar; CRLF manifest encoding is covered under malformed input (`edge_crlf_manifest_preserves_line_endings_and_comments`) |
-| nesting_recursion | covered — tree rendering walks nested module manifests and marks cycles via its stack; `edge_tree_marks_a_dependency_cycle` asserts the `(cycle)` line |
-| duplicate_missing_keys | covered — duplicate dependency collapses; repeated diamond branches dedupe; missing package/registry/manifest/source produce named errors |
-| malformed_input | covered — malformed version, path traversal name, malformed/missing manifest, CRLF manifest rewrite, missing source, missing version, non-UTF-8 registry entry, and mismatched lock digests/versions |
-| resource_limit | covered — diamond tree output is bounded by per-module deduplication; missing registry/manifest/source and cache/lock write failures return checked errors and roll back partial hydration and created directories |
+Test requirements matrix (AGENTS.md §3.2): empty covered (`edge_empty_manifest...`); singleton/boundary covered (argument-shape, publish version conflict); out_of_bounds covered (`edge_path_traversal...`, argument counts); unicode/type mismatch/malformed input covered by path/name/version refusals; duplicate/missing keys covered (`edge_duplicate_dependency_is_refused`, `edge_missing_registry_is_a_named_error`, unresolved-dependency test); resource limit covered by `edge_tree_diamond_dependency_output_is_bounded` (diamond dependency output bounded, shared subgraphs marked); numeric/float boundaries N/A for this CLI file-manifest surface; nesting/recursion exercised through transitive module resolution in the lock-pin test.
 
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo fmt --all -- --check | pass |
-| cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 887 passed, 0 failed |
-| cargo test --test pkg_cli_test | 28 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-204 | pass |
-
-## Invariants touched
-- None. The language surface, `.rb` source extension, `Value` and `Error` variants, and existing manifest/lockfile resolver semantics are unchanged.
-- New CLI behaviour: package commands operate on `redblue.manifest`/`redblue.lock` against a local registry directory. Non-update commands preserve existing lock pins (and verify their integrity), while `rb update --packages` deliberately re-resolves. Bare `rb update` and `rb update --check/--version/--help` stay the self-update surface from Phase 202, while `rb update --packages` (and `rb pkg update`) is the package update command.
+| cargo fmt --all -- --check | pass (`FMT_OK`) |
+| cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
+| cargo test --lib | 1003 passed, 0 failed, 0 ignored |
+| cargo test --test package_cli_test | 22 passed, 0 failed, 0 ignored |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-204" | PREFLIGHT CLEAN (build/test sections skipped under preflight; full gate run by dispatcher) |
 
 ## Known gaps / follow-ups
-- Remote HTTPS registry transport (`authorss81/rb-pkg` index, ETags, `--offline`/`--frozen`) remains PKG-002 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`; this phase implements the local-registry lifecycle only.
-- `rb publish` publishes the package source plus its manifest to the local registry and refuses mutating an already-published version; remote signing/provenance and typosquatting checks remain PKG-004.
+- The local registry layout is the existing `modules/<name>/<version>/<name>.rb` directory; HTTPS/ETag registry transport and offline/frozen modes belong to phase-205.
+- SemVer range requirements (`^`, `~`, comparators), workspaces and feature flags remain for phase-206.
+- `rb update --check`, `rb update --version <tag>`, `rb update --help` and unknown flags retain the self-updater semantics for backward compatibility with `tests/upgrade_test.rs`; bare `rb update` re-resolves package dependencies inside a project and stays the self-updater alias outside one.
