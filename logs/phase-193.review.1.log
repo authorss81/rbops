@@ -1,0 +1,42 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the VM-side OSR integration and the JIT changes.
+[0m✱ [0mGrep "osr|Osr|OSR" [90min src/bytecode/vm.rs · 48 matches[0m
+[0m✱ [0mGrep "fn run_osr|osr_mode|Deopt|deopt|OsrEntry|OsrOutcome|stack_layout|entry_block|loop_iterations" [90min src/bytecode/jit.rs · 63 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me read the core OSR entry logic in vm.rs and the JIT `run_osr` implementation.
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=3590, limit=220][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=3420, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the JIT `run_osr` and runtime guard sections.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=440, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1400, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+I see a potential error-swallowing path in `run_osr`. Let me verify how the completed path and engines handle `state.error`/`state.trap`.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1560, limit=130][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=640, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me inspect the new test file to check whether the assertions are real.
+[0m→ [0mRead tests/phase_193_osr_deopt_test.rs [90m[offset=200, limit=90][0m
+[0m→ [0mRead tests/phase_193_osr_deopt_test.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Tests look substantive. Now let me verify the `unwind_frame` path used on OSR completion to make sure the returned value and frame state are handled correctly.
+[0m✱ [0mGrep "fn unwind_frame|fn return_value|fn break_loop|fn leave_loop|fn get_var|fn bind\(|fn call\(|fn call_method" [90min src/bytecode/vm.rs · 10 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me do one final targeted check of the native loop-charging logic that OSR relies on for iteration counters.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1690, limit=160][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/bytecode/vm.rs:3459 — the new OSR entry path for `repeat ... until` loops (the backward `JumpIfFalse` branch) has no test: all 8 tests in `tests/phase_193_osr_deopt_test.rs` use `while` loops (e.g. line 34, 237), never `repeat`. For `repeat` the entry offset is `site.top` = body start (src/bytecode/vm.rs:3693), a different block than the condition header, and the "no duplicated iteration" invariant claimed in REPORT.md rests on this unexercised path. — A bug in that branch (wrong header, wrong iteration charge) would ship silently. — Add an `edge_repeat_until_loop_enters_osr_*` test that runs `repeat set i to i + 1 until i is greater than or equal to 8` with threshold 1, asserts output/result parity with the baseline VM and asserts `osr_entries() >= 1` and `osr_completions() >= 1`.
+
+2. [MAJOR] src/bytecode/vm.rs:3737 — the `OsrOutcome::Completed` path (`ip = code_len` then `unwind_frame()`) is only exercised on the root `main` frame: in `osr_hot_loop_completes_with_vm_parity` the loop is top-level, and the only test with a OSR-compiled called function (`crash_inside`, tests/phase_193_osr_deopt_test.rs:154-169) bails out at `acc - 1` before ever completing, so the callee-returns-to-caller branch of `unwind_frame` after OSR is untested. — Unwinding a non-root frame, restoring the caller's return value/IP, is a new branch with no test on either side. — Add a test where a function containing a hot numeric loop is called from another function/expression, runs to normal completion through OSR (`osr_completions() >= 1`, `osr_bailouts() == 0`), and returns its loop result to the caller; assert parity with the baseline VM and the caller's output.
+
+3. [MAJOR] src/bytecode/vm.rs:3714 — on deoptimization the restored `loop_iterations` are applied only when a matching entry already exists: `self.loops.iter_mut().rev().find(|entry| entry.frame == frame && entry.top == top)`, with no `else` and no error. The snapshot's counts are produced from `loop_plan.headers` (src/bytecode/jit.rs:616-622), which includes every loop in the compiled block, while `self.loops` entries are created/removed lazily by VM loop bookkeeping. Any count for a nested inner loop that has no live `self.loops` entry (or whose entry was left/reset at a previous exit) is silently dropped, so the VM resumes with a stale/reset counter and the per-loop `max_iterations` cap can be circumvented or mis-charged. — No test covers a bailout inside a *nested* loop (all 8 tests contain at most one loop per function). — Create the missing loop entry (or explicitly reject the restore) for unmatched `(frame, top)` pairs, and add an `edge_bailout_inside_nested_loop_preserves_iteration_caps` test that bails out mid-inner-loop and verifies both output parity and that the iteration cap still fires at the same point as the baseline.
+
+4. [MAJOR] src/bytecode/jit.rs:1831 — `execute_portable` charges `loop_turn_runtime` on *entry* to the block in `loop_plan.entry_turns`, but OSR enters at the loop header `site.top` (src/bytecode/vm.rs:3693) after the VM has already charged the turn that just ended (src/bytecode/vm.rs:3475-3478 charges only when the condition is truthy). If `entry_turns` maps the while-condition header block, then every OSR entry adds one loop turn for the exit check that the VM would never charge, so a `while` loop that finishes exactly at `max_iterations` turns can raise `Error::Limit` only with OSR enabled (and the step budget is over-charged by one per OSR entry). — Unverified: I could not read the `loop_plan` construction to confirm whether `entry_turns` maps the condition header or the body block; that is what would settle it. Add a test with a small `max_iterations` (or a loop of exactly the cap) comparing baseline vs `set_osr_enabled(true)` for parity, and if the header is what `entry_turns` names, charge the turn after the truthy check for `while` loops or skip the entry charge when OSR starts at a header whose condition is false.
+
+5. [MAJOR] src/bytecode/jit.rs:583 — `run_osr` starts the native engine at a non-zero `entry_block` with `values` zero-initialized (`vec![0i64; value_count + max_phis]` supplied to `execute_engine(..., block.id)` at line 584), and never validates that every `ValueId` referenced in blocks reachable from the entry block is defined at or after that entry. Any SSA value defined in a dominating pre-header block and reused inside the loop (e.g. if lowering hoists/caches constants) would be read as `0` = `Number(0)` and silently miscompute or produce a wrong deopt snapshot. — Unverified whether `lower_block` currently emits any cross-block value reference other than phis/stack (loop headers are rejected when they have phis or non-zero stack depth at line 554, which covers those two cases, but not arbitrary cross-block reuse). What would settle it: a test with a constant used both before the loop and in the loop condition/body (e.g. `set total to 10` then `while i is less than 10`), and a range/region check in `run_osr` that all values used in the OSR reachable region are defined within it.
+
+6. [MINOR] src/bytecode/vm.rs:3700 — the `Err(_)` arm of `run_osr` decrements `osr_entries` and returns `Ok(false)` for *every* `JitError`, including `JitError::Trap` and `JitError::Runtime(Error)` (e.g. a `Error::Limit` step/iteration cap hit during the native attempt, produced because `finish_output` at src/bytecode/jit.rs:642 propagates `state.error`/`state.trap`). Trap and InvalidIr are native/JIT invariant failures and should surface rather than being masked by silently re-executing the loop in the VM. — Fix: distinguish `JitError::Runtime`/`Trap` from the documented "unsupported entry" (`InvalidIr` for stack depth/phis) and propagate traps; at minimum log/count discarded errors so a native fault is not invisible.
+
+REVIEW VERDICT: FINDINGS 6
