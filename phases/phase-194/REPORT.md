@@ -8,7 +8,7 @@
 | src/interpreter.rs | +70 / −3 | `load_module` publishes only public members; `declare_module` excludes private members from `export all` and refuses exporting a private name; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
 | src/analyzer.rs | +94 | Tracks module aliases, private member sets and the scope depth each module spelling was bound at; refuses `M.member` when `member` is private, including transitive calls through a facade and dotted self/nested calls; skips the check when a nearer binding shadows the receiver so a local of that name reaches its own member. |
 | SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. The SPEC.md section sits at the end so the pre-existing `SPEC.md:1145` documentation anchor stays on the `finally` block. |
-| tests/doc_blocks_*.txt | ± | Re-keys documentation blocks after the docs/GRAMMAR.md insertions and classifies the new visibility block at `SPEC.md:2841` as a running program. |
+| tests/doc_blocks_*.txt | ± | Re-keys documentation blocks after the docs/GRAMMAR.md and SPEC.md insertions from both branches, classifying the visibility block at merged `SPEC.md:2907` as a running program (79 runs / 38 fragments / 10 known-fail over 127 blocks). |
 | src/bytecode/codegen.rs | +38 / −6 | Emits only public names for `export all`, refuses exporting a private member at compile time, and marks explicit missing names `NO_CONST`. |
 | src/bytecode/vm.rs | +97 / −51 | Module-file loader keeps private functions in the sibling captured scope but never publishes them; declared modules capture sibling functions including private helpers before filtering exports; `call_method` reports the same private-boundary error as the walker. |
 | src/formatter.rs | +4 | Preserves an explicit `private ` modifier when formatting a `to` declaration. |
@@ -17,6 +17,7 @@
 | tests/formatter_test.rs | +3 / −1 | AST equality compares `visibility` on function declarations. |
 | tests/bytecode_test.rs | +1 | Constructs a function declaration with explicit `Visibility::Public`. |
 | tooling/vscode/syntaxes/redblue.tmLanguage.json | +1 / −1 | Adds the two keywords to the shipped TextMate grammar. |
+| src/dialect.rs | +4 | Adds Spanish/French/Chinese/Japanese/Hindi spellings for `public` and `private` and treats them as statement-opening keywords so the merged dialect projection stays lossless. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -56,17 +57,17 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test | 3699 passed, 0 failed |
-| cargo test --lib | 928 passed, 0 failed |
+| cargo test --lib | 998 passed, 0 failed |
 | cargo test --test module_system_test | 61 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test tooling_grammar_test | 185 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
-| cargo test --test bytecode_test | 51 passed, 0 failed |
+| cargo test --test bytecode_test | 53 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
 | cargo test --test terse_style_test | 34 passed, 0 failed |
-| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 11 rust tests / 11 edge / 9 failure assertions; 0 diff-based findings |
+| cargo test --test dialect_test | 16 passed, 0 failed |
+| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 14 rust / 14 edge / 11 failure-asserting tests; 0 diff-based findings |
 
 ## Invariants touched
 - `public` and `private` are now reserved keywords (documented in SPEC.md and docs/GRAMMAR.md); the keyword count changes from 47 to 49.
