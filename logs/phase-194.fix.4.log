@@ -1,0 +1,2167 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1480,1600p' src/lsp.rs
+let mut test_scopes: Vec<usize> = Vec::new();
+    // Stack positions of the live `module` body scopes. The VM binds a first
+    // `set` inside a module to the module's own scope rather than to a global,
+    // so navigation must put that binding there too.
+    let mut module_scopes: Vec<usize> = Vec::new();
+    // Stack positions of the live frames where the VM's `set` creates a
+    // variable: the program, a function call, a function literal, a module and
+    // a test body. Block scopes are analyzer-only, so a `set` there writes to
+    // the innermost entry of this stack.
+    let mut runtime_scopes: Vec<usize> = vec![0];
+    // One flag per live runtime frame: whether it is a `module` body, which
+    // runs inline and is therefore transparent for write reachability.
+    let mut runtime_module_frames: Vec<bool> = vec![false];
+    let mut visible = None;
+    let mut last_significant_line: Option<usize> = None;
+    let mut last_significant: Option<usize> = None;
+    // Names the walk already looked up in a live scope, even when the answer
+    // was `None` because a later declaration shadows the only function. The
+    // deferred pass must not resurrect such a shadowed binding.
+    let mut looked_up: HashSet<usize> = HashSet::new();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        close_due_frames(
+            &mut frames,
+            &mut scopes,
+            &mut scope_ids,
+            &mut runtime_scopes,
+            &mut runtime_module_frames,
+            index,
+        );
+        token_scope[index] = scope_ids.last().copied().unwrap_or(0);
+
+        if let Some(stop) = stop {
+            let token = &tokens[index];
+            if map.offset(token.line, token.column) >= stop {
+                visible = Some(visible_names(&scopes));
+                break;
+            }
+        }
+
+        let token = tokens[index].clone();
+        match &token.kind {
+            TokenKind::Newline | TokenKind::Eof => {}
+            TokenKind::End => {
+                if let Some(frame) = frames.pop() {
+                    if frame.opens_scope || frame.catch_scope {
+                        pop_scope(&mut scopes, &mut scope_ids);
+                    }
+                    if frame.kind == FrameKind::Test {
+                        test_scopes.pop();
+                    }
+                    if frame.kind == FrameKind::Module {
+                        module_scopes.pop();
+                        if let Some(module) = frame.module {
+                            let declared = module_declared.remove(&module).unwrap_or_default();
+                            let members = match module_exports.remove(&module) {
+                                // No `export` publishes nothing, exactly as the
+                                // runtime's `declare_module` reads it.
+                                None => Vec::new(),
+                                Some((_, true)) => declared,
+                                Some((names, false)) => {
+                                    let declared: HashSet<&str> =
+                                        declared.iter().map(String::as_str).collect();
+                                    names
+                                        .into_iter()
+                                        .filter(|name| declared.contains(name.as_str()))
+                                        .collect()
+                                }
+                            };
+                            let mut members = members;
+                            members.sort();
+                            members.dedup();
+                            let name = bindings[module].name.clone();
+                            // Only published members are reachable through
+                            // `Module.name`, matching the runtime's module
+                            // table, so navigation keeps only those bindings.
+                            let published: HashMap<String, usize> = module_functions
+                                .remove(&module)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|(member, _)| members.contains(member))
+                                .collect();
+                            declared_module_functions.insert(module, published);
+                            let published_values: HashMap<String, usize> = module_values
+                                .remove(&module)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|(member, _)| members.contains(member))
+                                .collect();
+                            declared_module_values.insert(module, published_values);
+                            declared_module_members_by_binding.insert(module, members.clone());
+                            module_name_bindings.insert(name.clone(), module);
+                            declared_module_members.insert(name, members);
+                        }
+                    }
+                    if pushes_runtime_scope(frame.kind) {
+                        runtime_scopes.pop();
+                        runtime_module_frames.pop();
+                    }
+                }
+            }
+            TokenKind::Until => {
+                if matches!(frames.last(), Some(frame) if frame.kind == FrameKind::Repeat) {
+                    let frame = frames.pop().expect("checked by matches!");
+                    if frame.opens_scope {
+                        pop_scope(&mut scopes, &mut scope_ids);
+                    }
+                }
+            }
+            TokenKind::If => {
+                let continues_else = last_significant.is_some_and(|previous| {
+                    tokens[previous].line == token.line
+                        && matches!(tokens[previous].kind, TokenKind::Else)
+                });
+                if !continues_else {
+                    frames.push(Frame::scoped(FrameKind::If));
+                    push_scope(
+                        &mut scopes,
+                        &mut scope_ids,
+                        &mut scope_parents,
+[0m$ [0msed -n '1760,1860p' src/lsp.rs
+// A `catch` body runs through `run_catch_body`, which pushes a
+            // scope for its binder. The `finally` body does not: it runs
+            // through `run_finally_body`/`run_block`, so it belongs to the
+            // enclosing scope and must not see the catch binder. Close the
+            // catch scope as soon as `finally` starts.
+            TokenKind::Finally => {
+                if let Some(frame) = frames.last_mut() {
+                    if frame.kind == FrameKind::Try && frame.catch_scope {
+                        frame.catch_scope = false;
+                        pop_scope(&mut scopes, &mut scope_ids);
+                    }
+                }
+            }
+            TokenKind::Catch => {
+                let opens_scope = match frames.last_mut() {
+                    Some(frame) if frame.kind == FrameKind::Try && !frame.catch_scope => {
+                        frame.catch_scope = true;
+                        true
+                    }
+                    _ => false,
+                };
+                if opens_scope {
+                    push_scope(
+                        &mut scopes,
+                        &mut scope_ids,
+                        &mut scope_parents,
+                        &mut next_scope_id,
+                    );
+                }
+                if let Some(binder) = catch_binder_index(&tokens, index) {
+                    for syntax in catch_syntax_indices(&tokens, index, binder) {
+                        syntax_names.insert(syntax);
+                    }
+                    let name = name_of(&tokens[binder]).expect("the binder is a name");
+                    let location = Location::of_name(&tokens[binder], name);
+                    let binding = declare(
+                        &mut scopes,
+                        &mut bindings,
+                        &mut binding_scopes,
+                        *scope_ids.last().expect("the root scope always exists"),
+                        name,
+                        location,
+                        DefinitionKind::Catch,
+                    );
+                    mark_declaration(&mut token_binding, &mut declarations, binder, binding);
+                }
+            }
+            TokenKind::To => {
+                let first_on_line = last_significant_line != Some(token.line);
+                let mut cursor = index + 1;
+                if matches!(
+                    tokens.get(cursor).map(|token| &token.kind),
+                    Some(TokenKind::Can)
+                ) {
+                    cursor += 1;
+                }
+
+                let decorated = last_significant.is_some_and(|previous| {
+                    let start = match &tokens[previous].kind {
+                        TokenKind::Identifier(word) if word == "lru_cache" => Some(previous),
+                        TokenKind::RightParen => lru_cache_decorator_start(&tokens, previous),
+                        _ => None,
+                    };
+                    start.is_some_and(|start| {
+                        tokens[start].line == token.line
+                            && first_significant_on_line(&tokens, start)
+                    })
+                });
+                let is_declaration =
+                    tokens.get(cursor).and_then(name_of).is_some() && (first_on_line || decorated);
+
+                if is_declaration {
+                    let name = match &tokens[cursor].kind {
+                        TokenKind::Identifier(name) => name.clone(),
+                        _ => unreachable!("checked by name_of"),
+                    };
+                    let location = Location::of_name(&tokens[cursor], &name);
+                    let method_owner = frames.last().and_then(|frame| frame.object);
+                    // Only a `to` whose declaration frame is the module body
+                    // itself is a published member. A nested branch or loop
+                    // frame has no module binding, and the runtime never puts
+                    // a function declared inside it in the module table.
+                    let module_owner = frames
+                        .last()
+                        .filter(|frame| frame.kind == FrameKind::Module)
+                        .and_then(|frame| frame.module);
+                    let scope_id = *scope_ids.last().expect("the root scope always exists");
+                    let binding = if method_owner.is_some() {
+                        declare_fresh(
+                            &mut scopes,
+                            &mut bindings,
+                            &mut binding_scopes,
+                            scope_id,
+                            &name,
+                            location,
+                            DefinitionKind::Function,
+                        )
+                    } else {
+                        declare_function_binding(
+                            &mut scopes,
+                            &mut bindings,
+[0m$ [0msed -n '1380,1600p' src/analyzer.rs
+}
+                    // The module's own name and the alias both name it as a
+                    // receiver, so both resolve to it for the private check.
+                    // Each record carries the token of the binding that owns
+                    // the spelling, so a later same-scope binding supersedes
+                    // the module rather than keeping the old ownership.
+                    let scope_id = self.current_scope_id();
+                    // Both the name the import gives the module and the alias
+                    // it may give it under are names of the program: an
+                    // import's own name is readable (`import json as J` leaves
+                    // `json.parse` working), so both are declared.
+                    self.refuse_last_value_target(&item.name, span);
+                    let name_token = self.declare_binding(&item.name);
+                    self.module_aliases
+                        .insert(item.name.clone(), item.name.clone());
+                    self.module_alias_scopes.insert(item.name.clone(), scope_id);
+                    self.module_alias_tokens
+                        .insert(item.name.clone(), name_token);
+                    if let Some(alias) = &item.alias {
+                        self.refuse_last_value_target(alias, span);
+                        let alias_token = self.declare_binding(alias);
+                        self.module_aliases.insert(alias.clone(), item.name.clone());
+                        self.module_alias_scopes.insert(alias.clone(), scope_id);
+                        self.module_alias_tokens.insert(alias.clone(), alias_token);
+                    }
+                }
+            }
+            // A module declaration is a boundary: its body is analyzed in a
+            // scope of its own, so a `set` inside a module is not a name the
+            // importing program reads, and an `export` publishes a name rather
+            // than declaring one here.
+            Statement::Module { name, body } => {
+                self.refuse_last_value_target(name, span);
+                let name_token = self.declare_binding(name);
+                // A declaration only owns its name when it definitely runs. A
+                // declaration inside a conditional or deferred body may be
+                // skipped, and then an import loads the same-named file after
+                // all, so its names must stay bound here as a safe superset.
+                if self.deferred_depth == 0 && self.conditional_depth == 0 {
+                    self.declared_modules.insert(name.clone());
+                }
+                self.module_privates
+                    .insert(name.clone(), crate::parser::module_private_names(body));
+                self.module_aliases.insert(name.clone(), name.clone());
+                let scope_id = self.current_scope_id();
+                self.module_alias_scopes.insert(name.clone(), scope_id);
+                self.module_alias_tokens.insert(name.clone(), name_token);
+                self.push_scope();
+                self.analyze_body(body);
+                self.pop_scope();
+            }
+            Statement::Export { .. } => {}
+            Statement::Expr(expr) => {
+                self.analyze_expr(expr, &span);
+            }
+            Statement::Test { body, .. } => {
+                self.analyze_conditional_body(body);
+            }
+        }
+    }
+
+    /// The object a method receiver statically names, if the analyzer can tell.
+    ///
+    /// Only a receiver that is the object itself — `Box.add(..)`, or `this` in
+    /// a method body — names an object. A list, a record, a module or any other
+    /// expression has an unknown receiver type, and the gradual rule is silence
+    /// rather than checking it against some unrelated object's declaration.
+    fn receiver_object(&self, receiver: &Expr) -> Option<String> {
+        match receiver {
+            Expr::Variable(name, _) if name == "this" => self.current_object.clone(),
+            Expr::Variable(name, _) if self.object_parents.contains_key(name) => {
+                if self.object_name_is_shadowed(name) {
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a binding nearer than the one recorded for `name` owns the
+    /// spelling.
+    ///
+    /// A parameter, loop binder, `catch` binder, local or same-scope
+    /// reassignment of that spelling is the current binding's value rather
+    /// than the object or module it shadows. The recorded scope id must still
+    /// be on the scope stack and its binding token must still be the spelling's
+    /// current token; a scope that has been popped resolves to nothing at all.
+    fn binding_is_shadowed(&self, name: &str, bound_at: usize, token: u64) -> bool {
+        let Some(bound_index) = self
+            .scope_ids
+            .iter()
+            .rposition(|scope_id| *scope_id == bound_at)
+        else {
+            return true;
+        };
+        if bound_index >= self.scopes.len() || bound_index >= self.binding_tokens.len() {
+            return true;
+        }
+        if !self.scopes[bound_index].contains(name) {
+            return true;
+        }
+        if self.binding_tokens[bound_index].get(name).copied() != Some(token) {
+            return true;
+        }
+        self.scopes
+            .iter()
+            .skip(bound_index + 1)
+            .any(|scope| scope.contains(name))
+    }
+
+    /// Whether a binding nearer than the object declaration spells `name`.
+    ///
+    /// An object is declared at a known scope. A scope inside that one holding
+    /// the same name is a parameter, a loop binder, a `catch` binder or
+    /// another declaration that shadows it, and a later same-scope declaration
+    /// or assignment replaces its binding token, so a receiver of that spelling
+    /// is that binding's value rather than the object.
+    fn object_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&declared_at) = self.object_scopes.get(name) else {
+            return false;
+        };
+        let Some(&token) = self.object_tokens.get(name) else {
+            return true;
+        };
+        self.binding_is_shadowed(name, declared_at, token)
+    }
+
+    /// Whether a binding nearer than the import or declaration spells `name`.
+    ///
+    /// The module half of [`Self::object_name_is_shadowed`]: a parameter, loop
+    /// binder, `catch` binder, local or same-scope rebinding of that spelling
+    /// is that binding's value, so the private check must not treat the
+    /// receiver as the module it shadows.
+    fn module_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&bound_at) = self.module_alias_scopes.get(name) else {
+            return false;
+        };
+        let Some(&token) = self.module_alias_tokens.get(name) else {
+            return true;
+        };
+        self.binding_is_shadowed(name, bound_at, token)
+    }
+
+    /// The declared type of a field on `object`, walking the `extends` chain
+    /// exactly as the runtime resolves an inherited field.
+    ///
+    /// A child that declares the same field itself — annotated or not — stops
+    /// the walk, because the child's declaration shadows the parent's.
+    fn resolve_field_type(&self, object: &str, field: &str) -> Option<TypeExpr> {
+        let mut seen = HashSet::new();
+        let mut current = Some(object.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if let Some(fields) = self.field_types.get(&name) {
+                if let Some(ty) = fields.get(field) {
+                    return Some(ty.clone());
+                }
+            }
+            current = self.object_parents.get(&name).and_then(|p| p.clone());
+        }
+        None
+    }
+
+    /// The declared signature of `method` reachable from `object`, walking the
+    /// `extends` chain. A method the object itself declares shadows the
+    /// parent's of the same name.
+    fn resolve_method_signature(&self, object: &str, method: &str) -> Option<TypeSignature> {
+        let mut seen = HashSet::new();
+        let mut current = Some(object.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if let Some(methods) = self.method_signatures.get(&name) {
+                if let Some(signature) = methods.get(method) {
+                    return Some(signature.clone());
+                }
+            }
+            current = self.object_parents.get(&name).and_then(|p| p.clone());
+        }
+        None
+    }
+
+    /// Refuses a dotted access to a private member of the module `receiver`
+    /// names, unless a nearer or later binding owns that spelling.
+    fn check_module_private_member(&mut self, receiver: &str, member: &str, span: &Span) {
+        if self.module_name_is_shadowed(receiver) {
+            return;
+        }
+        let module = self
+            .module_aliases
+            .get(receiver)
+            .cloned()
+            .unwrap_or_else(|| receiver.to_string());
+        let is_private = self
+            .module_privates
+            .get(&module)
+            .is_some_and(|private| private.iter().any(|name| name == member));
+        if is_private {
+            self.add_error(
+                &format!("Module '{module}' member '{member}' is private"),
+                *span,
+            );
+        }
+    }
+
+    fn analyze_expr(&mut self, expr: &Expr, span: &Span) {
+        match expr {
+            Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing => {}
+            // The name's own span, so `Unknown variable 'nosuchvar'` is reported
+            // under `nosuchvar` and not under the `say` that read it. The
+            // statement's span is the fallback for a name the parser could not
+            // place, so a failure is never left without a position.
+            Expr::Variable(name, name_span) => {
+                if !self.name_is_bound(name) {
+                    self.add_unknown_variable(name, Self::name_position(name_span, span));
+                }
+[0m$ [0msed -n '2280,2360p' src/lsp.rs
+let receiver = index
+                        .checked_sub(2)
+                        .and_then(|receiver| tokens.get(receiver))
+                        .and_then(|token| match token.kind {
+                            TokenKind::This => frames.iter().rev().find_map(|frame| frame.object),
+                            _ => token_binding[index - 2],
+                        });
+                    let receiver_is_this = index
+                        .checked_sub(2)
+                        .and_then(|receiver| tokens.get(receiver))
+                        .is_some_and(|token| matches!(token.kind, TokenKind::This));
+                    if let Some(receiver) = receiver {
+                        token_binding[index] = member_binding(
+                            &tokens,
+                            index,
+                            receiver,
+                            receiver_is_this,
+                            &MemberTables {
+                                fields: &object_fields,
+                                methods: &object_methods,
+                                parents: &object_parents,
+                            },
+                            name,
+                        );
+                    }
+                } else {
+                    let is_call = call_follows(&tokens, index);
+                    for (scope, scope_id) in scopes.iter().zip(scope_ids.iter()).rev() {
+                        let Some(&first) = scope.get(name) else {
+                            continue;
+                        };
+                        token_binding[index] = if is_call {
+                            scope_function_binding(
+                                name,
+                                first,
+                                *scope_id,
+                                Location::of_name(&tokens[index], name),
+                                &bindings,
+                                &binding_scopes,
+                            )
+                        } else {
+                            scope_plain_binding(name, first, *scope_id, &bindings, &binding_scopes)
+                        };
+                        looked_up.insert(index);
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !matches!(token.kind, TokenKind::Newline | TokenKind::Eof) {
+            last_significant_line = Some(token.line);
+            last_significant = Some(index);
+        }
+        index += 1;
+    }
+
+    // A name written before its declaration, such as a body that calls a
+    // function declared below it, has no earlier scope entry to resolve
+    // against. Resolve those remaining names against the declarations each
+    // enclosing scope ended up with, so navigation sees the declaration the
+    // program will have when that code runs.
+    if stop.is_none() {
+        let mut scope_decls: Vec<HashMap<String, usize>> = vec![HashMap::new(); next_scope_id];
+        for (binding, scope) in binding_scopes.iter().enumerate() {
+            if !bindings[binding].lexical {
+                continue;
+            }
+            scope_decls[*scope]
+                .entry(bindings[binding].name.clone())
+                .or_insert(binding);
+        }
+
+        for index in 0..tokens.len() {
+            let Some(name) = name_of(&tokens[index]) else {
+                continue;
+            };
+            if declarations.contains(&index)
+                || type_names.contains(&index)
+                || syntax_names.contains(&index)
+[0m$ [0msed -n '1230,1310p' src/analyzer.rs
+// The same barrier as a function: an unannotated method body
+                // pushes `None` so a nested unannotated callable is not checked
+                // against an enclosing method's declared return type.
+                let return_entry = signature
+                    .returns
+                    .clone()
+                    .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
+                self.return_stack.push(return_entry);
+                self.analyze_deferred_body(body);
+                // The postconditions see the body's bindings and `result`, for
+                // the same reason a function's do.
+                self.declare_guarantees(guarantees, &span);
+                self.return_stack.pop();
+                self.pop_scope();
+            }
+            Statement::Has { name, default } => {
+                self.refuse_last_value_target(name, span);
+                if let Some(expr) = default {
+                    self.analyze_expr(expr, &span);
+                }
+                let key = Self::stmt_key(span);
+                let annotation = self.field_annotations.get(&key).cloned();
+                if let Some((ty, annotation_span)) = annotation.as_ref() {
+                    if let Some(expr) = default {
+                        self.check_value(name, ty, *annotation_span, expr);
+                    }
+                }
+                if let Some(object) = self.current_object.clone() {
+                    let ty = annotation.map(|(ty, _)| ty).unwrap_or(TypeExpr::Anything);
+                    self.field_types
+                        .entry(object)
+                        .or_default()
+                        .insert(name.clone(), ty);
+                }
+            }
+            Statement::Object {
+                name,
+                extends,
+                body,
+            } => {
+                self.refuse_last_value_target(name, span);
+                let name_token = self.declare_binding(name);
+                self.object_parents.insert(name.clone(), extends.clone());
+                self.object_scopes
+                    .insert(name.clone(), self.current_scope_id());
+                self.object_tokens.insert(name.clone(), name_token);
+                if let Some(parent) = extends {
+                    if !self.lookup(parent) {
+                        self.add_error(&format!("Unknown parent object '{}'", parent), span);
+                    }
+                }
+                self.push_scope();
+                self.declare("this");
+                let previous_object = self.current_object.replace(name.clone());
+                self.analyze_deferred_body(body);
+                self.current_object = previous_object;
+                self.pop_scope();
+            }
+            Statement::Try {
+                body,
+                catch_var,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                self.analyze_conditional_body(body);
+                if self.stopped() {
+                    return;
+                }
+                if let Some(var) = catch_var {
+                    self.refuse_last_value_target(var, span);
+                    self.push_scope();
+                    self.declare(var);
+                    self.analyze_conditional_body(catch_body);
+                    self.pop_scope();
+                }
+                if self.stopped() {
+                    return;
+                }
+                self.analyze_conditional_body(finally_body);
+            }
+[0m$ [0msed -n '820,920p' src/analyzer.rs
+let message = format!(
+            "Unknown variable '{}'{}",
+            name,
+            suggest::did_you_mean(name, candidates)
+        );
+
+        self.add_error(&message, span);
+    }
+
+    /// Whether the walk has stopped: the manifest conflict was found and
+    /// reported, and nothing after it is worth walking.
+    fn stopped(&self) -> bool {
+        self.manifest_failed
+    }
+
+    /// Walks a list of statements, stopping at the manifest conflict.
+    ///
+    /// Every branch of the walk comes through here — the arms below hold their
+    /// bodies in an `if`, a loop, a `try`, a function or a module, and each of
+    /// them used to walk its body statement by statement without asking whether
+    /// the walk was still going. An `import` inside any of those recorded the
+    /// conflict and then let the rest of the body be walked anyway, so the names
+    /// the failed import would have bound answered "unknown variable" from
+    /// inside a function as readily as from the top level: the page of
+    /// consequences this is meant to end, one scope deeper.
+    fn analyze_body(&mut self, body: &[Stmt]) {
+        for stmt in body {
+            if self.stopped() {
+                return;
+            }
+            self.analyze_statement(stmt);
+        }
+    }
+
+    /// Analyzes the body of a function, method or object, where a read is
+    /// answered by the program as it is at the call rather than as it was where
+    /// the body is written.
+    ///
+    /// A write inside a deferred body may never run, so the binding tokens it
+    /// changes must not leak out and make a module or object spelling look
+    /// permanently rebound merely because a function body mentioned it.
+    fn analyze_deferred_body(&mut self, body: &[Stmt]) {
+        let saved_tokens = self.binding_tokens.clone();
+        self.deferred_depth += 1;
+        self.analyze_body(body);
+        self.deferred_depth -= 1;
+        self.binding_tokens = saved_tokens;
+    }
+
+    /// Declares `result` and analyzes a callable's `guarantees` clauses.
+    ///
+    /// Called after the body, because the VM evaluates the clauses in the frame
+    /// the body just ran in: a postcondition may name a binding the body
+    /// introduced, and the value the call answers with is in scope as `result`
+    /// — the VM binds it there immediately before the clauses run, which is what
+    /// makes `guarantees result is greater than 0` the canonical form.
+    fn declare_guarantees(&mut self, guarantees: &[Expr], span: &Span) {
+        if guarantees.is_empty() {
+            return;
+        }
+        self.declare("result");
+        for condition in guarantees {
+            self.analyze_expr(condition, span);
+        }
+    }
+
+    /// Analyzes a body that runs only on some path: an `if` or `unless` branch,
+    /// a loop body, a `try`, `catch` or `finally`, or a `test`.
+    ///
+    /// A module declared in one of these may never run, so it must not be
+    /// recorded as owning its name. The names it binds are left to the file an
+    /// import would load instead. A reassignment of an outer spelling is only
+    /// speculative for the same reason, so the surrounding binding tokens come
+    /// back once the branch is analyzed.
+    fn analyze_conditional_body(&mut self, body: &[Stmt]) {
+        let saved_tokens = self.binding_tokens.clone();
+        self.conditional_depth += 1;
+        self.analyze_body(body);
+        self.conditional_depth -= 1;
+        self.binding_tokens = saved_tokens;
+    }
+
+    fn analyze_statement(&mut self, stmt: &Stmt) {
+        // The one place the walk is stopped from, so that no branch can walk past
+        // a conflict recorded inside another statement's body.
+        if self.stopped() {
+            return;
+        }
+        let span = stmt.span;
+        match &stmt.statement {
+            Statement::Say(expr) | Statement::Print(expr) => {
+                self.analyze_expr(expr, &span);
+            }
+            Statement::Set { name, value } => {
+                self.analyze_expr(value, &span);
+                self.refuse_last_value_target(name, span);
+                self.declare_assigned(name);
+                let key = Self::stmt_key(span);
+                if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
+                    self.check_value(name, &ty, annotation_span, value);
+[0m$ [0mgit status && git log --oneline -5 && ls
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   phases/phase-194/REPORT.md
+	modified:   src/analyzer.rs
+	modified:   src/bytecode/codegen.rs
+	modified:   src/bytecode/vm.rs
+	modified:   src/interpreter.rs
+	modified:   src/parser.rs
+	modified:   tests/gradual_type_annotation_test.rs
+	modified:   tests/module_system_test.rs
+	modified:   tests/unreviewed_work_ack_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+1fba628 resume phase-194: adopt preserved work
+a5a4767 chore(release): bump minor v0.41.0 (phase-189)
+dd1eb0d rbops: phase-189 (2026-12-23T00:50:52Z)
+5062691 chore(ops): detect rbops review-quota-review loops in ecosystem_progress.py and document in AGENTS.md
+8a632d2 docs(agents): always read workflow logs on any failure or stall
+AGENTS.md
+BENCH.md
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+Cargo.lock
+Cargo.toml
+HANDOUT.md
+LIBRARIES.md
+LICENSE
+MEMORY.md
+NATIVE.md
+PHILOSOPHY.md
+README.md
+ROADMAP.md
+SPEC.md
+SURVEY.md
+bootstrap
+build.rs
+corpus
+docs
+examples
+export.sh
+modules
+opencode.json
+phases
+redblue.manifest
+review_findings.md
+scripts
+src
+target
+test.redblue
+tests
+tooling
+wasm
+[0m$ [0msed -n '1,120p' tests/gradual_type_annotation_test.rs && grep -n "edge_a_same_scope_rebinding" -r tests src
+//! Gradual type annotations: the optional `: <type>` a binding, a constant, a
+//! parameter, a field or a return may carry.
+//!
+//! The annotation is opt-in. A program that writes none keeps the dynamic
+//! behaviour it always had, and a value whose static type is unknown — the
+//! result of a call, of a record lookup, of an unannotated name — is accepted
+//! wherever an annotation is checked. That is what "gradual" means here: an
+//! annotation narrows a name the analyzer can see, and silence stays silent.
+//!
+//! Every rejection is an `Error::Analyzer` carrying a span, and the message
+//! names the name, the declared type and the type that contradicts it.
+
+use redblue::lexer::Lexer;
+use redblue::parser::parse;
+use redblue::Error;
+
+/// Runs a program through the front end — lex, parse, analyze — and returns the
+/// failure it produced, or `None` when it would have run.
+fn front_end_error(source: &str) -> Option<Error> {
+    let tokens = match Lexer::tokenize(source) {
+        Ok(tokens) => tokens,
+        Err(error) => return Some(error),
+    };
+    let ast = match parse(tokens) {
+        Ok(ast) => ast,
+        Err(error) => return Some(error),
+    };
+    redblue::analyzer::analyze(&ast).err()
+}
+
+/// The failure `source` produced, or a panic saying it was accepted.
+#[track_caller]
+fn expect_error(source: &str) -> Error {
+    front_end_error(source).unwrap_or_else(|| {
+        panic!(
+            "the front end accepted a program the annotations must refuse:\n{}",
+            source
+        )
+    })
+}
+
+/// Runs a program through the whole pipeline and returns what it printed.
+fn run(source: &str) -> Vec<String> {
+    let tokens = Lexer::tokenize(source).expect("the program should lex");
+    let ast = parse(tokens).expect("the program should parse");
+    redblue::analyzer::analyze(&ast).expect("the program should analyze");
+    let (mut vm, result) = redblue::run_isolated(&ast);
+    result.expect("the program should run");
+    vm.take_output()
+}
+
+// ---------------------------------------------------------------------------
+// The finding: a contradiction is reported by the analyzer with a span
+// ---------------------------------------------------------------------------
+
+/// A binding annotated `number` may not be given a value the analyzer can see is
+/// text. The analyzer reports the contradiction, names both types and points at
+/// the colon that declared the type.
+#[test]
+fn annotated_binding_with_a_contradicting_value_is_rejected() {
+    let error = expect_error("set x : number to \"hello\"\nsay x\n");
+    let rendered = error.to_string();
+
+    assert!(
+        matches!(error, Error::Analyzer(_, _)),
+        "a contradiction against a declared type is the analyzer's to report, got: {}",
+        rendered
+    );
+    assert!(
+        rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+        "the message must name the binding, the declared type and the value's type, got: {}",
+        rendered
+    );
+    let span = error.span().expect("a contradiction must carry a position");
+    assert_eq!(
+        (span.line, span.column),
+        (1, 7),
+        "the contradiction must point at the colon that declared the type, got: {rendered}"
+    );
+}
+
+/// Re-binding a name that an annotation typed is checked too, and the position
+/// points at the later assignment statement.
+#[test]
+fn edge_a_reassignment_to_a_declared_binding_is_checked() {
+    assert!(front_end_error("set x : number to 1\nset x to 2\nsay x\n").is_none());
+
+    let error = expect_error("set x : number to 1\nset x to \"no\"\nsay x\n");
+    let rendered = error.to_string();
+    assert!(
+        matches!(error, Error::Analyzer(_, _)),
+        "an assignment contradicting the declaration is an analyzer error, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+        "the reassignment message must name both types, got: {rendered}"
+    );
+    let span = error.span().expect("a contradiction carries a position");
+    assert_eq!((span.line, span.column), (2, 1));
+}
+
+/// A binder a loop or `catch` introduces shadows an outer annotation of the same
+/// name: the body's `set` writes the binder, not the annotated outer name, so a
+/// program the VM runs must not be refused. Outside the binder the annotation is
+/// still enforced.
+#[test]
+fn edge_a_binder_shadows_an_outer_annotation() {
+    let looped = "set x : number to 1\n\
+        for each x in [\"a\"]\n    \
+            set x to \"text\"\n\
+        end\n\
+        say x\n";
+    assert!(
+        front_end_error(looped).is_none(),
+        "a loop binder shadows the outer annotation; the body writes the binder"
+    );
+    assert_eq!(
+        run(looped),
+        vec!["1"],
+        "the loop body must write its own binder, leaving the outer x alone"
+tests/module_system_test.rs:1458:    fn edge_a_same_scope_rebinding_of_a_module_alias_is_the_value() {
+tests/gradual_type_annotation_test.rs:920:fn edge_a_same_scope_rebinding_of_an_object_is_the_value() {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcat phases/phase-194/REPORT.md
+# Phase 194 — Enforce Module Visibility Encapsulation (`public` vs `private` Exports)
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| src/lexer.rs | +4 | Reserves `public` and `private` as keywords (`TokenKind::Public`, `TokenKind::Private`). |
+| src/parser.rs | +205 / −19 | `Visibility` enum on `Statement::Function` (default `Public`); `public to` / `private to` parsing as a block starter, rejection of duplicate/misplaced modifiers and of modifiers on non-module declarations (object methods, nested functions, block-local functions); `module_export_error` validates an explicit export list shared by module files and both VMs, including a distinct refusal for an object declaration exported by name; `module_public_names`, `module_private_names` and `module_object_names` helpers shared by both VMs and the analyzer; preserves `main`'s terse `fn` declarations. |
+| src/interpreter.rs | +69 / −36 | `load_module` validates a module file's explicit export list and publishes only public members; `declare_module` uses the same shared export validation and excludes private members from `export all`; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
+| src/analyzer.rs | +224 / −70 | Tracks module aliases, private member sets, each module spelling's binding scope/token and each object's binding scope/token; refuses `M.member` calls and property reads when `member` is private, including transitive calls through a facade and dotted self/nested calls; skips the check when a nearer scope or same-scope rebinding supersedes the receiver; snapshots and restores binding tokens across deferred and conditional bodies so a write that may never run cannot permanently shadow an alias; clears all per-program module/object metadata and resets binding tokens so a popped scope or reused analyzer is never mistaken for the declaration. |
+| SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. The SPEC.md section sits at the end so the pre-existing `SPEC.md:1145` documentation anchor stays on the `finally` block. |
+| tests/doc_blocks_*.txt | ± | Re-keys documentation blocks after the docs/GRAMMAR.md and SPEC.md insertions from both branches, classifying the visibility block at merged `SPEC.md:2907` as a running program (79 runs / 38 fragments / 10 known-fail over 127 blocks). |
+| src/bytecode/codegen.rs | +49 / −6 | Emits only public names for `export all`, refuses exporting a private member or an object declaration at compile time, and marks explicit missing names `NO_CONST`. |
+| src/bytecode/vm.rs | +104 / −53 | Module-file loader validates a module file's explicit export list, keeps private functions in the sibling captured scope but never publishes them; declared modules capture sibling functions including private helpers before filtering exports; `call_method` reports the same private-boundary error as the walker. |
+| src/formatter.rs | +4 | Preserves an explicit `private ` modifier when formatting a `to` declaration. |
+| tests/module_system_test.rs | +1210 | Visibility tests covering private refusal on both engines, internal calls, legacy modules, declared modules, transitive re-exports, shadowed aliases, same-scope alias rebinding (`set`, multiple `set`, `constant`), deferred/conditional alias rebinding, private property reads, nested-module boundaries, explicit export refusal (declared module, imported module file and object declaration), duplicate/misplaced modifiers, misplaced modifiers on object methods and nested functions, explicit `public` formatter canonicalization, formatter round-trip, reserved-word identifier refusal, bare file modules, mixed public/private export lists, alias chains, private-only files, block-scoped module vs later same-named parameter, and empty modules. |
+| tests/gradual_type_annotation_test.rs | +18 | `edge_a_same_scope_rebinding_of_an_object_is_the_value` pins the shared binding-token shadowing rule for an object spelling reassigned in the same scope. |
+| tests/unreviewed_work_ack_test.rs | +1 | Acknowledges the unrelated ops-tooling commit `43f0ee852fb6d9287b4038c22aad43273f698ce8` (`scripts/sync_ecosystem_repos.py`, outside `src/`) whose subject matches the checkpoint selector; needed so the unreviewed-work audit accepts this tree without rewriting published history. |
+| tests/keyword_reservation_test.rs | +10 | Reachability samples for `public` and `private`; existing keyword/doc sync tests now pass with 49 keywords. |
+| tests/formatter_test.rs | +3 / −1 | AST equality compares `visibility` on function declarations. |
+| tests/bytecode_test.rs | +1 | Constructs a function declaration with explicit `Visibility::Public`. |
+| tooling/vscode/syntaxes/redblue.tmLanguage.json | +1 / −1 | Adds the two keywords to the shipped TextMate grammar. |
+| src/dialect.rs | +4 | Adds Spanish/French/Chinese/Japanese/Hindi spellings for `public` and `private` and treats them as statement-opening keywords so the merged dialect projection stays lossless. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| edge_a_private_module_helper_is_refused_from_outside | asserts failure: analyzer and both VMs refuse `C.hidden_helper(1)` with `is private` |
+| edge_a_module_reaches_its_own_private_helper | singleton/boundary: public wrapper calls its private helper; mangled `Calc_helper` name is unbound |
+| edge_legacy_module_without_modifiers_stays_public | backward compatibility: legacy wrapped and bare file modules unchanged |
+| edge_declared_module_private_is_hidden_from_export_all | duplicate/missing surface: `export all` excludes private, public reaches private internally, external call refused |
+| edge_transitive_reexport_does_not_leak_a_private_helper | nesting/transitive: facade reaches inner public member, never inner private helper or its own private wrapper |
+| edge_exporting_a_private_declaration_is_refused | asserts failure: runtime and bytecode compiler both refuse `export hidden` |
+| edge_duplicate_and_misplaced_visibility_modifiers_are_parser_errors | malformed input: duplicate modifiers and modifiers on `set`/`constant`/stray word are parser errors |
+| edge_private_modifier_survives_formatting | determinism: formatter preserves `private`, is idempotent, and formatted module still refuses external calls |
+| edge_public_marker_publishes_the_declaration | boundary: explicit `public` published while sibling private helper stays hidden |
+| edge_a_shadowed_module_alias_is_the_local_not_the_module | scope shadowing: a local spelling an imported alias reaches its own member and the analyzer accepts it |
+| edge_a_nested_module_cannot_reach_the_enclosing_modules_private_member | nesting/boundary: nested module and dotted self-call are refused by analyzer and both VMs |
+| edge_visibility_keywords_are_reserved_from_identifier_positions | asserts failure: `public` and `private` cannot name a variable or declaration |
+| edge_bare_module_file_honors_private_modifier | boundary: a bare module file hides its private helper while keeping internal calls |
+| edge_export_list_mixing_public_and_private_refuses_the_private_name | asserts failure: an explicit export list naming a private member is refused |
+| edge_private_only_bare_module_hides_its_only_member | asserts failure: a bare module whose only declaration is private publishes nothing |
+| edge_private_member_is_refused_through_every_alias | duplicate/missing surface: a second import alias cannot reach a private member |
+| edge_empty_visibility_module_exports_no_members | empty: an empty declared module refuses a member call cleanly on both engines |
+| edge_module_file_export_list_naming_private_is_refused | asserts failure: an imported module file's export list naming a private helper is refused on both engines |
+| edge_a_module_in_a_block_does_not_shadow_a_later_same_named_parameter | scope shadowing: a module declared in a block does not make a later sibling parameter look like that module |
+| edge_visibility_modifier_outside_a_module_is_refused | malformed input: `public`/`private` on object methods, nested functions and block-local functions are parser errors |
+| edge_module_metadata_does_not_leak_between_programs | resource/state: a reused analyzer clears per-program module private/alias/scope metadata between programs |
+| edge_a_same_scope_rebinding_of_a_module_alias_is_the_value | scope shadowing: same-scope `set`, multiple `set` and `constant` supersede the module alias; unshadowed module still refuses |
+| edge_property_access_to_a_private_module_member_is_refused | asserts failure: bare property read of a private member is refused by analyzer and both VMs; public member remains readable |
+| edge_a_same_scope_rebinding_of_an_object_is_the_value | scope shadowing: same-scope reassignment of an object name is the value, not the object receiver |
+| edge_explicit_public_modifier_formats_to_the_default | determinism: `public to` canonicalizes to `to` and reformats identically |
+| edge_module_file_export_list_naming_an_object_is_refused | asserts failure: an object export is refused with a non-exportable message on both engines and the compiler, not a false "does not define" |
+| edge_a_rebinding_inside_a_deferred_or_conditional_body_does_not_shadow_the_alias | scope shadowing: a write in a deferred/conditional body does not suppress the private check after the body, while still shadowing inside it |
+
+## Test matrix
+| Row | Status |
+|---|---|
+| empty | N/A — no collection-valued API added; a stray bare modifier is refused under malformed input |
+| singleton | covered — a single public/private declaration each publish or hide exactly its own member |
+| boundary | covered — explicit `public` equals the default; `export all` boundary excludes only private members |
+| out_of_bounds | N/A — no indexing or indexing-adjacent behaviour changed |
+| type_mismatch | N/A — visibility is syntactic; receiver/member shape is still checked by existing module rules |
+| numeric_boundary | N/A — no numeric behaviour added or changed |
+| unicode | N/A — new keywords are ASCII and identifiers are unaffected |
+| nesting_recursion | covered — transitive re-export through a facade module does not leak a private helper |
+| duplicate_missing_keys | covered — duplicate visibility modifiers rejected; exporting a private/missing member refused |
+| malformed_input | covered — `public private to`, `private set`, `public constant`, and stray `private` are parser errors |
+| resource_limit | N/A — visibility filtering is bounded by declaration lists already present; no new runtime resource |
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test (fast suites, run by verify.sh) | 4593 passed, 0 failed |
+| cargo test --lib | 999 passed, 0 failed |
+| cargo test --test module_system_test | 72 passed, 0 failed |
+| cargo test --test gradual_type_annotation_test | 39 passed, 0 failed |
+| cargo test --test keyword_reservation_test | 50 passed, 0 failed |
+| cargo test --test formatter_test | 77 passed, 0 failed |
+| cargo test --test tooling_grammar_test | 185 passed, 0 failed |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed |
+| cargo test --test bytecode_test | 53 passed, 0 failed |
+| cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+| cargo test --test terse_style_test | 34 passed, 0 failed |
+| cargo test --test dialect_test | 16 passed, 0 failed |
+| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 13 rust / 0 redblue, 13 edge, 12 failure-asserting tests; 0 diff-based findings |
+
+## Invariants touched
+- `public` and `private` are now reserved keywords (documented in SPEC.md and docs/GRAMMAR.md); the keyword count changes from 47 to 49.
+- `Statement::Function` gains a `visibility` field defaulting to `Visibility::Public`, so every existing module keeps its previous surface.
+- Visibility modifiers apply to `to` declarations only; `export all` now publishes public members only.
+
+## Known gaps / follow-ups
+- For a declared `module M … end`, a call to an unpublished private member from outside reports the pre-existing generic `Module 'M' has no function 'x'` at runtime (the analyzer reports `is private`), while an imported module file reports `is private` on both engines. SPEC.md states both refusals explicitly. A targeted runtime message for declared modules would require carrying visibility metadata through the declared-module table.
+- `private set` / `private constant` are deliberately refused; only `to` declarations can be marked `private`.
+- Object methods and fields still have no visibility modifiers; a `public`/`private` modifier written on an object method or any other non-module `to` declaration is now a parser error rather than being silently ignored.
+[0m$ [0msed -n '880,980p' tests/gradual_type_annotation_test.rs && sed -n '1380,1540p' tests/module_system_test.rs
+fn edge_a_variable_receiver_is_the_gradual_unknown_for_method_parameters() {
+    let instance_call = "object Counter\n    \
+        has total default 0\n    \
+        to can create()\n        \
+            give back this\n    \
+        end\n    \
+        to can bump(v : number)\n        \
+            set this.total to this.total + v\n        \
+            give back this.total\n    \
+        end\n\
+    end\n\
+    set c to Counter.create()\n\
+    say c.bump(\"text\")\n";
+    assert!(
+        front_end_error(instance_call).is_none(),
+        "a variable receiver is the gradual unknown, not a contradiction"
+    );
+
+    // The declaration receiver is the form the annotation does check.
+    let declaration_call = "object Counter\n    \
+        has total default 0\n    \
+        to can bump(v : number)\n        \
+            set this.total to this.total + v\n        \
+            give back this.total\n    \
+        end\n\
+    end\n\
+    say Counter.bump(\"text\")\n";
+    let error = expect_error(declaration_call);
+    assert!(
+        error.to_string().contains("Argument 1 of 'bump'")
+            && error.to_string().contains("number")
+            && error.to_string().contains("text"),
+        "the object declaration receiver is still checked, got: {error}"
+    );
+}
+
+/// A same-scope rebinding of an object's name replaces that spelling's
+/// binding, so a receiver on it is the new value rather than the object and
+/// the object's method annotations are not applied to it.
+#[test]
+fn edge_a_same_scope_rebinding_of_an_object_is_the_value() {
+    let source = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n        \
+        end\n    end\n\
+    set Box to { add: to (x) give back x end }\n\
+    say Box.add(\"text\")\n";
+    assert!(
+        front_end_error(source).is_none(),
+        "a same-scope rebinding of the object name is not the object receiver: {:?}",
+        front_end_error(source)
+    );
+}
+
+/// A parameter, loop binder or `catch` binder spelled like an object shadows
+/// the declaration: the receiver is that binding's value, not the object, so a
+/// method's parameter annotation must not be applied to it.
+#[test]
+fn edge_a_shadowing_binder_is_not_the_object_receiver() {
+    let parameter = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    to f(Box)\n        \
+        give back Box.add(\"text\")\n    \
+    end\n\
+    say f(1)\n";
+    assert!(
+        front_end_error(parameter).is_none(),
+        "a parameter named like the object is not the object declaration"
+    );
+
+    let loop_binder = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    for each Box in [1]\n    \
+        say Box.add(\"text\")\n\
+    end\n";
+    let loop_error = front_end_error(loop_binder);
+    assert!(
+        loop_error.is_none(),
+        "a loop binder named like the object is not the object declaration, got: {:?}",
+        loop_error
+    );
+
+    // The object declaration itself is still checked.
+    let declaration = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    say Box.add(\"text\")\n";
+    let error = expect_error(declaration);
+    assert!(
+        error.to_string().contains("Argument 1 of 'add'"),
+        "the declaration receiver is still checked, got: {error}"
+    );
+}
+        );
+        assert!(
+            both_engines("import Empty as E\nE.missing()", &root).is_err(),
+            "both engines must refuse a member of an empty module"
+        );
+        runtime_refusal(
+            "import Empty as E\nE.missing()",
+            &root,
+            "Module 'Empty' has no function 'missing'",
+        );
+    }
+
+    /// A module file's explicit export list must be validated as well: naming
+    /// a private helper is refused rather than silently omitting it.
+    #[test]
+    fn edge_module_file_export_list_naming_private_is_refused() {
+        let root = module_root(
+            "file-export-private",
+            "Guarded.rb",
+            "module Guarded\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back 2\n\
+                 end\n\
+                 export open, hidden\n\
+             end\n",
+        );
+        runtime_refusal(
+            "import Guarded as G\nG.open()",
+            &root,
+            "Module 'Guarded' exports 'hidden', which is private",
+        );
+    }
+
+    /// A module file that declares an object and exports it by name is refused
+    /// as non-exportable rather than falsely told the object is undefined.
+    #[test]
+    fn edge_module_file_export_list_naming_an_object_is_refused() {
+        let root = module_root(
+            "file-export-object",
+            "Shapes.rb",
+            "object Shape\n\
+                 has sides default 4\n\
+             end\n\
+             export Shape\n",
+        );
+        runtime_refusal(
+            "import Shapes as S\n1",
+            &root,
+            "Module 'Shapes' exports 'Shape', which is an object declaration and cannot be exported",
+        );
+
+        let declared = "module M\n\
+                        object Box\n\
+                            has width default 1\n\
+                        end\n\
+                        export Box\n\
+                    end\n";
+        let expected =
+            "Module 'M' exports 'Box', which is an object declaration and cannot be exported";
+        assert_runtime_error(declared, expected);
+        let tokens = redblue::lexer::Lexer::tokenize(declared).expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+        match redblue::bytecode::compile_program(&ast) {
+            Err(Error::Runtime(message, _)) => assert_eq!(
+                message, expected,
+                "the compiler should refuse exporting an object with the same words"
+            ),
+            other => panic!("the compiler should refuse exporting an object, got {other:?}"),
+        }
+    }
+
+    /// A same-scope `set`, `set ... , ...` or `constant` of an imported
+    /// alias replaces that spelling's binding, so later member calls and reads
+    /// on it are the new value's rather than the module's private boundary.
+    #[test]
+    fn edge_a_same_scope_rebinding_of_a_module_alias_is_the_value() {
+        let root = module_root(
+            "same-scope-module-rebinding",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let set_source = "import Calc as C\n\
+                          set C to { hidden_helper: to (x) give back x end }\n\
+                          say C.hidden_helper(1)\n\
+                          set f to C.hidden_helper\n";
+        assert!(
+            analyze_failure(set_source, &root).is_none(),
+            "a same-scope set rebinding the alias must not be refused as the module's private member: {:?}",
+            analyze_failure(set_source, &root)
+        );
+
+        let multiple_source = "import Calc as C\n\
+                               set other, C to 0, { hidden_helper: to (x) give back x end }\n\
+                               say C.hidden_helper(1)\n";
+        assert!(
+            analyze_failure(multiple_source, &root).is_none(),
+            "a same-scope multiple assignment rebinding the alias must not be refused: {:?}",
+            analyze_failure(multiple_source, &root)
+        );
+
+        let constant_source = "import Calc as C\n\
+                               constant C to { hidden_helper: to (x) give back x end }\n\
+                               say C.hidden_helper(1)\n";
+        assert!(
+            analyze_failure(constant_source, &root).is_none(),
+            "a same-scope constant rebinding the alias must not be refused: {:?}",
+            analyze_failure(constant_source, &root)
+        );
+
+        // The module spelling is still refused when nothing rebinds it.
+        analysis_refusal(
+            "import Calc as C\nC.hidden_helper(1)",
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+    }
+
+    /// A reassignment written inside a deferred or conditional body may never
+    /// run, so it must not permanently shadow a module alias for statements
+    /// after the body; a private call after one is still refused.
+    #[test]
+    fn edge_a_rebinding_inside_a_deferred_or_conditional_body_does_not_shadow_the_alias() {
+        let root = module_root(
+            "deferred-module-rebinding",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let deferred_set = "import Calc as C\n\
+                            to f()\n\
+                                set C to 5\n\
+                            end\n\
+                            say C.hidden_helper(1)\n";
+        analysis_refusal(
+            deferred_set,
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+        let deferred_constant = "import Calc as C\n\
+                                 to f()\n\
+                                     constant C to 5\n\
+                                 end\n\
+                                 say C.hidden_helper(1)\n";
+[0m$ [0mgrep -n "module_private_names\|module_privates\|module_aliases\|module_alias_scopes\|module_alias_tokens" src/analyzer.rs src/parser.rs src/lsp.rs
+src/analyzer.rs:118:    module_privates: HashMap<String, Vec<String>>,
+src/analyzer.rs:121:    module_aliases: HashMap<String, String>,
+src/analyzer.rs:131:    module_alias_scopes: HashMap<String, usize>,
+src/analyzer.rs:133:    module_alias_tokens: HashMap<String, u64>,
+src/analyzer.rs:267:            module_privates: HashMap::new(),
+src/analyzer.rs:268:            module_aliases: HashMap::new(),
+src/analyzer.rs:269:            module_alias_scopes: HashMap::new(),
+src/analyzer.rs:270:            module_alias_tokens: HashMap::new(),
+src/analyzer.rs:398:        self.module_privates.clear();
+src/analyzer.rs:399:        self.module_aliases.clear();
+src/analyzer.rs:400:        self.module_alias_scopes.clear();
+src/analyzer.rs:401:        self.module_alias_tokens.clear();
+src/analyzer.rs:1371:                        self.module_privates.insert(
+src/analyzer.rs:1373:                            crate::interpreter::module_private_names_in(
+src/analyzer.rs:1393:                    self.module_aliases
+src/analyzer.rs:1395:                    self.module_alias_scopes.insert(item.name.clone(), scope_id);
+src/analyzer.rs:1396:                    self.module_alias_tokens
+src/analyzer.rs:1401:                        self.module_aliases.insert(alias.clone(), item.name.clone());
+src/analyzer.rs:1402:                        self.module_alias_scopes.insert(alias.clone(), scope_id);
+src/analyzer.rs:1403:                        self.module_alias_tokens.insert(alias.clone(), alias_token);
+src/analyzer.rs:1421:                self.module_privates
+src/analyzer.rs:1422:                    .insert(name.clone(), crate::parser::module_private_names(body));
+src/analyzer.rs:1423:                self.module_aliases.insert(name.clone(), name.clone());
+src/analyzer.rs:1425:                self.module_alias_scopes.insert(name.clone(), scope_id);
+src/analyzer.rs:1426:                self.module_alias_tokens.insert(name.clone(), name_token);
+src/analyzer.rs:1516:        let Some(&bound_at) = self.module_alias_scopes.get(name) else {
+src/analyzer.rs:1519:        let Some(&token) = self.module_alias_tokens.get(name) else {
+src/analyzer.rs:1574:            .module_aliases
+src/analyzer.rs:1579:            .module_privates
+src/parser.rs:795:pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
+src/parser.rs:844:    let private = module_private_names(body);
+[0m$ [0mgrep -n "public\|private\|TokenKind::To\|is_declaration\|declared_module" src/lsp.rs | head -120
+519:    declared_module_members: HashMap<String, Vec<String>>,
+522:    declared_module_members_by_binding: HashMap<usize, Vec<String>>,
+831:            TokenKind::To if depth == 0 && stop_at_to => return cursor,
+1445:    let mut declared_module_members: HashMap<String, Vec<String>> = HashMap::new();
+1448:    let mut declared_module_members_by_binding: HashMap<usize, Vec<String>> = HashMap::new();
+1453:    let mut declared_module_functions: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+1457:    let mut declared_module_values: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+1563:                            declared_module_functions.insert(module, published);
+1570:                            declared_module_values.insert(module, published_values);
+1571:                            declared_module_members_by_binding.insert(module, members.clone());
+1573:                            declared_module_members.insert(name, members);
+1807:            TokenKind::To => {
+1828:                let is_declaration =
+1831:                if is_declaration {
+1988:                        TokenKind::As | TokenKind::To => {
+2554:                    if let Some(member) = declared_module_functions
+2565:                            declared_module_values
+2616:        declared_module_members,
+2617:        declared_module_members_by_binding,
+3559:                    .declared_module_members_by_binding
+3575:        module_binding.and_then(|binding| analysis.declared_module_members_by_binding.get(&binding))
+3585:    } else if let Some(declared) = analysis.declared_module_members.get(module) {
+[0m$ [0mgit diff --stat && git diff src/analyzer.rs | head -300
+phases/phase-194/REPORT.md            |  37 +++-
+ src/analyzer.rs                       | 290 +++++++++++++++++++------
+ src/bytecode/codegen.rs               |   9 +
+ src/bytecode/vm.rs                    |   7 +-
+ src/interpreter.rs                    |  30 +--
+ src/parser.rs                         | 115 ++++++++--
+ tests/gradual_type_annotation_test.rs |  18 ++
+ tests/module_system_test.rs           | 394 ++++++++++++++++++++++++++++++++++
+ tests/unreviewed_work_ack_test.rs     |   1 +
+ 9 files changed, 781 insertions(+), 120 deletions(-)
+diff --git a/src/analyzer.rs b/src/analyzer.rs
+index 11e1d38..190ba38 100644
+--- a/src/analyzer.rs
++++ b/src/analyzer.rs
+@@ -24,6 +24,19 @@ const UNDERSCORE_NAME: &str = "_";
+ 
+ pub struct Analyzer {
+     scopes: Vec<HashSet<String>>,
++    /// A unique id per scope in `scopes`, so a binding recorded at one scope
++    /// cannot be mistaken for a later scope that reuses the same depth index
++    /// after the original scope was popped.
++    scope_ids: Vec<usize>,
++    next_scope_id: usize,
++    /// A unique token per binding event in each scope, in step with `scopes`.
++    ///
++    /// A module or object spelling names its binding only while the token
++    /// recorded for it is still the spelling's current one: a same-scope `set`,
++    /// `constant` or other redeclaration replaces the token, while a binding
++    /// in a nearer scope shadows it until that scope is popped.
++    binding_tokens: Vec<HashMap<String, u64>>,
++    next_binding_token: u64,
+     functions: HashMap<String, Vec<String>>,
+     errors: Vec<(String, Span)>,
+     /// The names the program binds somewhere the walk may reach before the
+@@ -106,15 +119,18 @@ pub struct Analyzer {
+     /// The module each name written as a receiver names: `import Calc as C`
+     /// makes `C` another spelling of `Calc`, and a declared module is its own.
+     module_aliases: HashMap<String, String>,
+-    /// The scope depth at which each module spelling was bound.
++    /// The unique scope id at which each module spelling was bound.
+     ///
+     /// A receiver spelled like an imported module only names that module when
+     /// no nearer scope binds the same name: `import Calc as C` followed by
+     /// `to f(C) … C.hidden_helper(1) … end` calls a member of the parameter
+-    /// `C`, not of `Calc`. The depth distinguishes the import's binding from a
+-    /// parameter, loop binder, `catch` binder or local that shadows it, exactly
+-    /// as `object_scopes` does for object receivers.
++    /// `C`, not of `Calc`. The scope id distinguishes the import's binding from
++    /// a parameter, loop binder, `catch` binder or local that shadows it, and
++    /// unlike a depth index it is never reused by a sibling scope after the
++    /// binding's scope has ended.
+     module_alias_scopes: HashMap<String, usize>,
++    /// The binding token that currently owns each module spelling.
++    module_alias_tokens: HashMap<String, u64>,
+     /// Module names this program has definitely declared at the point the walk
+     /// has reached, in source order.
+     ///
+@@ -171,13 +187,15 @@ pub struct Analyzer {
+     /// inherited field or method through the chain exactly as the runtime
+     /// does.
+     object_parents: HashMap<String, Option<String>>,
+-    /// The scope depth at which each object name was declared.
++    /// The unique scope id at which each object name was declared.
+     ///
+     /// A receiver spelled like an object only names that object when no nearer
+-    /// scope binds the same name; a parameter, loop binder or `catch` binder
+-    /// of that spelling is the caller's value instead. The depth is what
+-    /// distinguishes the declaration from a shadow of it.
++    /// scope binds the same name and no later binding in that scope replaces
++    /// it; a parameter, loop binder, `catch` binder or same-scope reassignment
++    /// of that spelling is the caller's value instead.
+     object_scopes: HashMap<String, usize>,
++    /// The binding token that currently owns each object spelling.
++    object_tokens: HashMap<String, u64>,
+     /// The object whose body the walk is inside, for a `has` annotation.
+     current_object: Option<String>,
+     /// The return annotations of the function, method and literal bodies the
+@@ -232,6 +250,10 @@ impl Analyzer {
+     fn with_pins(root: &std::path::Path, pins: crate::manifest::Pins) -> Self {
+         Self {
+             scopes: vec![HashSet::new()],
++            scope_ids: vec![0],
++            next_scope_id: 1,
++            binding_tokens: vec![HashMap::new()],
++            next_binding_token: 1,
+             functions: HashMap::new(),
+             errors: Vec::new(),
+             later: LaterNames::default(),
+@@ -245,6 +267,7 @@ impl Analyzer {
+             module_privates: HashMap::new(),
+             module_aliases: HashMap::new(),
+             module_alias_scopes: HashMap::new(),
++            module_alias_tokens: HashMap::new(),
+             declared_modules: HashSet::new(),
+             binding_annotations: HashMap::new(),
+             constant_annotations: HashMap::new(),
+@@ -257,6 +280,7 @@ impl Analyzer {
+             field_types: HashMap::new(),
+             object_parents: HashMap::new(),
+             object_scopes: HashMap::new(),
++            object_tokens: HashMap::new(),
+             current_object: None,
+             return_stack: Vec::new(),
+         }
+@@ -320,16 +344,29 @@ impl Analyzer {
+ 
+     fn push_scope(&mut self) {
+         self.scopes.push(HashSet::new());
++        self.scope_ids.push(self.next_scope_id);
++        self.next_scope_id += 1;
++        self.binding_tokens.push(HashMap::new());
+         self.typed_scopes.push(HashMap::new());
+         self.function_signatures.push(HashMap::new());
+     }
+ 
+     fn pop_scope(&mut self) {
+         self.scopes.pop();
++        self.scope_ids.pop();
++        self.binding_tokens.pop();
+         self.typed_scopes.pop();
+         self.function_signatures.pop();
+     }
+ 
++    /// The unique id of the scope the walk is currently in.
++    fn current_scope_id(&self) -> usize {
++        self.scope_ids
++            .last()
++            .copied()
++            .expect("the analyzer always keeps its program scope")
++    }
++
+     /// The position an annotation is keyed by: where its statement starts.
+     fn stmt_key(span: Span) -> StmtKey {
+         (span.line, span.column)
+@@ -353,6 +390,15 @@ impl Analyzer {
+         self.field_types.clear();
+         self.object_parents.clear();
+         self.object_scopes.clear();
++        self.object_tokens.clear();
++        // Module metadata is per-program too: a module a later program never
++        // imported or declared must not leave an earlier program's private
++        // member table, alias map, or binding scope behind and refuse a dotted
++        // call on an unrelated receiver.
++        self.module_privates.clear();
++        self.module_aliases.clear();
++        self.module_alias_scopes.clear();
++        self.module_alias_tokens.clear();
+         // The types a previous walk recorded belong to that program, whose
+         // annotations have just been cleared. A name the program scope still
+         // holds — a session's earlier lines — keeps no static type, which is
+@@ -572,9 +618,19 @@ impl Analyzer {
+     }
+ 
+     fn declare(&mut self, name: &str) {
++        let _ = self.declare_binding(name);
++    }
++
++    /// Declares `name` in the current scope and returns the fresh token that
++    /// identifies this binding from any earlier one of the same spelling.
++    fn declare_binding(&mut self, name: &str) -> u64 {
+         if let Some(scope) = self.scopes.last_mut() {
+             scope.insert(name.to_string());
+         }
++        let token = self.take_binding_token();
++        if let Some(tokens) = self.binding_tokens.last_mut() {
++            tokens.insert(name.to_string(), token);
++        }
+         // A declaration shadows an annotation of the same name in an enclosing
+         // scope — a loop or `catch` binder, a parameter, a function or object
+         // name. The tombstone is the gradual unknown, so a read of the binder
+@@ -584,6 +640,22 @@ impl Analyzer {
+         if let Some(scope) = self.typed_scopes.last_mut() {
+             scope.insert(name.to_string(), TypeExpr::Anything);
+         }
++        token
++    }
++
++    fn take_binding_token(&mut self) -> u64 {
++        let token = self.next_binding_token;
++        self.next_binding_token += 1;
++        token
++    }
++
++    /// Records a fresh binding token for `name` in the scope at `index`.
++    fn record_scope_binding(&mut self, index: usize, name: &str) -> u64 {
++        let token = self.take_binding_token();
++        if let Some(tokens) = self.binding_tokens.get_mut(index) {
++            tokens.insert(name.to_string(), token);
++        }
++        token
+     }
+ 
+     /// Refuses `$_` and, in a session, `_` where a program would bind a name.
+@@ -622,10 +694,12 @@ impl Analyzer {
+     /// written in, which disagreed with the VM there and reported reading the
+     /// name after the scope ended as an unknown variable.
+     fn declare_assigned(&mut self, name: &str) {
+-        for scope in self.scopes.iter().rev() {
+-            if scope.contains(name) {
+-                return;
+-            }
++        if let Some(index) = (0..self.scopes.len())
++            .rev()
++            .find(|&index| self.scopes[index].contains(name))
++        {
++            self.record_scope_binding(index, name);
++            return;
+         }
+         self.declare_in_program_scope(name);
+     }
+@@ -644,6 +718,10 @@ impl Analyzer {
+         if let Some(scope) = self.scopes.first_mut() {
+             scope.insert(name.to_string());
+         }
++        let token = self.take_binding_token();
++        if let Some(tokens) = self.binding_tokens.first_mut() {
++            tokens.insert(name.to_string(), token);
++        }
+     }
+ 
+     fn lookup(&self, name: &str) -> bool {
+@@ -777,10 +855,16 @@ impl Analyzer {
+     /// Analyzes the body of a function, method or object, where a read is
+     /// answered by the program as it is at the call rather than as it was where
+     /// the body is written.
++    ///
++    /// A write inside a deferred body may never run, so the binding tokens it
++    /// changes must not leak out and make a module or object spelling look
++    /// permanently rebound merely because a function body mentioned it.
+     fn analyze_deferred_body(&mut self, body: &[Stmt]) {
++        let saved_tokens = self.binding_tokens.clone();
+         self.deferred_depth += 1;
+         self.analyze_body(body);
+         self.deferred_depth -= 1;
++        self.binding_tokens = saved_tokens;
+     }
+ 
+     /// Declares `result` and analyzes a callable's `guarantees` clauses.
+@@ -805,11 +889,15 @@ impl Analyzer {
+     ///
+     /// A module declared in one of these may never run, so it must not be
+     /// recorded as owning its name. The names it binds are left to the file an
+-    /// import would load instead.
++    /// import would load instead. A reassignment of an outer spelling is only
++    /// speculative for the same reason, so the surrounding binding tokens come
++    /// back once the branch is analyzed.
+     fn analyze_conditional_body(&mut self, body: &[Stmt]) {
++        let saved_tokens = self.binding_tokens.clone();
+         self.conditional_depth += 1;
+         self.analyze_body(body);
+         self.conditional_depth -= 1;
++        self.binding_tokens = saved_tokens;
+     }
+ 
+     fn analyze_statement(&mut self, stmt: &Stmt) {
+@@ -1180,10 +1268,11 @@ impl Analyzer {
+                 body,
+             } => {
+                 self.refuse_last_value_target(name, span);
+-                self.declare(name);
++                let name_token = self.declare_binding(name);
+                 self.object_parents.insert(name.clone(), extends.clone());
+                 self.object_scopes
+-                    .insert(name.clone(), self.scopes.len().saturating_sub(1));
++                    .insert(name.clone(), self.current_scope_id());
++                self.object_tokens.insert(name.clone(), name_token);
+                 if let Some(parent) = extends {
+                     if !self.lookup(parent) {
+                         self.add_error(&format!("Unknown parent object '{}'", parent), span);
+@@ -1291,24 +1380,27 @@ impl Analyzer {
+                     }
+                     // The module's own name and the alias both name it as a
+                     // receiver, so both resolve to it for the private check.
+-                    self.module_aliases
+-                        .insert(item.name.clone(), item.name.clone());
+-                    self.module_alias_scopes
+-                        .insert(item.name.clone(), self.scopes.len().saturating_sub(1));
+-                    if let Some(alias) = &item.alias {
+-                        self.module_aliases.insert(alias.clone(), item.name.clone());
+-                        self.module_alias_scopes
+-                            .insert(alias.clone(), self.scopes.len().saturating_sub(1));
+-                    }
++                    // Each record carries the token of the binding that owns
++                    // the spelling, so a later same-scope binding supersedes
++                    // the module rather than keeping the old ownership.
++                    let scope_id = self.current_scope_id();
+                     // Both the name the import gives the module and the alias
+                     // it may give it under are names of the program: an
+                     // import's own name is readable (`import json as J` leaves
+                     // `json.parse` working), so both are declared.
+                     self.refuse_last_value_target(&item.name, span);
+-                    self.declare(&item.name);
++                    let name_token = self.declare_binding(&item.name);
++                    self.module_aliases
++                        .insert(item.name.clone(), item.name.clone());
++                    self.module_alias_scopes.insert(item.name.clone(), scope_id);
++                    self.module_alias_tokens
++                        .insert(item.name.clone(), name_token);
+                     if let Some(alias) = &item.alias {
+                         self.refuse_last_value_target(alias, span);
+-                        self.declare(alias);
++                        let alias_token = self.declare_binding(alias);
++                        self.module_aliases.insert(alias.clone(), item.name.clone());
++                        self.module_alias_scopes.insert(alias.clone(), scope_id);
++                        self.module_alias_tokens.insert(alias.clone(), alias_token);
+                     }
+                 }
+             }
+@@ -1318,7 +1410,7 @@ impl Analyzer {
+             // than declaring one here.
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '440,620p' src/lsp.rs
+kind: FrameKind,
+    opens_scope: bool,
+    catch_scope: bool,
+    /// The object binding whose body this frame encloses, when a `has`
+    /// declaration's fields are in scope inside it.
+    object: Option<usize>,
+    /// The module binding whose body this frame encloses, when a `module …
+    /// end` declaration's top-level names are being collected as its members.
+    module: Option<usize>,
+    /// For a one-line function literal, the token index where the parsed body
+    /// ends. The scope closes just before that token, so a trailing argument on
+    /// the same line resolves outside the literal.
+    closes_at_token: Option<usize>,
+}
+
+impl Frame {
+    fn block(kind: FrameKind) -> Self {
+        Self {
+            kind,
+            opens_scope: false,
+            catch_scope: false,
+            object: None,
+            module: None,
+            closes_at_token: None,
+        }
+    }
+
+    fn scoped(kind: FrameKind) -> Self {
+        Self {
+            kind,
+            opens_scope: true,
+            catch_scope: false,
+            object: None,
+            module: None,
+            closes_at_token: None,
+        }
+    }
+}
+
+struct Analysis {
+    tokens: Vec<Token>,
+    bindings: Vec<Binding>,
+    /// For every token, the binding it declares or resolves to. `None` is an
+    /// unresolved name (a builtin, an import member, or an unknown word).
+    token_binding: Vec<Option<usize>>,
+    /// Identifiers that name an object field through a `.`, not a lexical
+    /// binding.
+    member_names: HashSet<usize>,
+    /// Identifiers inside a type annotation, which name a type rather than the
+    /// variable of the same spelling.
+    type_names: HashSet<usize>,
+    /// Identifiers that are contextual syntax rather than a name: the handler
+    /// word, `of` and the failure kind of a typed catch, and `default` in a
+    /// field declaration. A variable of the same spelling must not answer for
+    /// them.
+    syntax_names: HashSet<usize>,
+    /// The names visible where analysis stopped, for completion.
+    visible: Vec<String>,
+    /// An object's fields and methods, keyed by the object's binding. Kept for
+    /// completion inside a `receiver.member` slot; goto-definition uses the
+    /// same tables while it walks.
+    object_fields: HashMap<usize, HashMap<String, usize>>,
+    object_methods: HashMap<usize, HashMap<String, usize>>,
+    /// A child object binding to the parent it extends.
+    object_parents: HashMap<usize, usize>,
+    /// A `this` token to the object whose body encloses it.
+    this_objects: HashMap<usize, usize>,
+    /// The module binding an import named at its own site, keyed by the import
+    /// binding. A later same-named module cannot change what the import means.
+    import_module_bindings: HashMap<usize, usize>,
+    /// The module spelling an import binding names, keyed by the import
+    /// binding. It is not shared by every spelling of an alias, so two scopes
+    /// may reuse an alias for different modules without one canonicalising to
+    /// the other.
+    import_module_sources: HashMap<usize, String>,
+    /// The names a program's own `module … end` declaration publishes, keyed by
+    /// the module's name. A declared module is a namespace the program built,
+    /// so its members are read from its `export` rather than from the stdlib's
+    /// [`MODULE_MEMBERS`] table.
+    declared_module_members: HashMap<String, Vec<String>>,
+    /// The same published names keyed by the module binding, so an import alias
+    /// keeps the members of the module it actually named.
+    declared_module_members_by_binding: HashMap<usize, Vec<String>>,
+    /// Every `module … end` declaration with the token index and lexical scope
+    /// where it is written. A declaration only shadows a standard module for
+    /// uses after it that can see its scope.
+    module_declarations: Vec<ModuleDeclaration>,
+    /// The lexical scope of every token, used to decide whether a module
+    /// declaration is visible where a receiver is written.
+    token_scope: Vec<usize>,
+    /// Every lexical scope's parent, indexed by scope id.
+    scope_parents: Vec<Option<usize>>,
+}
+
+struct ModuleDeclaration {
+    name: String,
+    index: usize,
+    binding: usize,
+    scope: usize,
+}
+
+fn visible_names(scopes: &[HashMap<String, usize>]) -> Vec<String> {
+    scopes
+        .iter()
+        .rev()
+        .flat_map(|scope| scope.keys().cloned())
+        .collect()
+}
+
+fn declare(
+    scopes: &mut [HashMap<String, usize>],
+    bindings: &mut Vec<Binding>,
+    binding_scopes: &mut Vec<usize>,
+    scope_id: usize,
+    name: &str,
+    location: Location,
+    kind: DefinitionKind,
+) -> usize {
+    let scope = scopes.last_mut().expect("the root scope always exists");
+    if let Some(existing) = scope.get(name) {
+        return *existing;
+    }
+
+    let id = bindings.len();
+    bindings.push(Binding {
+        name: name.to_string(),
+        location,
+        kind,
+        lexical: true,
+        call_only: false,
+    });
+    binding_scopes.push(scope_id);
+    scope.insert(name.to_string(), id);
+    id
+}
+
+/// Declare a module name, giving a redeclaration its own binding.
+///
+/// The runtime refuses a second `module` of the same name, but navigation still
+/// sees both bodies. A fresh binding keeps each body's published table from
+/// answering for the other's uses, while the scope points at the latest
+/// declaration for the uses that follow it.
+fn declare_module_binding(
+    scopes: &mut [HashMap<String, usize>],
+    bindings: &mut Vec<Binding>,
+    binding_scopes: &mut Vec<usize>,
+    scope_id: usize,
+    name: &str,
+    location: Location,
+) -> usize {
+    let id = bindings.len();
+    bindings.push(Binding {
+        name: name.to_string(),
+        location,
+        kind: DefinitionKind::Module,
+        lexical: true,
+        call_only: false,
+    });
+    binding_scopes.push(scope_id);
+    let scope = scopes.last_mut().expect("the root scope always exists");
+    scope.insert(name.to_string(), id);
+    id
+}
+
+/// Declare a name that must stay distinct from a same-named lexical binding of
+/// another kind in the same scope — an object's method and a plain name can
+/// share a spelling but not an entry. The scope keeps the first binding of the
+/// name for plain uses.
+fn declare_fresh(
+    scopes: &mut [HashMap<String, usize>],
+    bindings: &mut Vec<Binding>,
+    binding_scopes: &mut Vec<usize>,
+    scope_id: usize,
+    name: &str,
+    location: Location,
+    kind: DefinitionKind,
+) -> usize {
+    let id = bindings.len();
+    bindings.push(Binding {
+        name: name.to_string(),
+        location,
+[0m$ [0msed -n '1380,1490p' src/lsp.rs
+/// Every use of one standard module member, in source order.
+fn module_member_references(analysis: &Analysis, module: &str, member: &str) -> Vec<Location> {
+    let mut found = Vec::new();
+    for (index, token) in analysis.tokens.iter().enumerate() {
+        if standard_module_member(analysis, index) == Some((module, member)) {
+            found.push(Location::of_name(token, member));
+        }
+    }
+    found.sort_by_key(|location| (location.line, location.column));
+    found
+}
+
+/// Whether a name written before its declaration may resolve to `declaration`.
+///
+/// A builtin answers until the program claims its name. A declaration earlier
+/// in the file has already done so, and a `constant` or `import` claims the
+/// name wherever it is written. A later first `set`, loop variable or function
+/// does not pre-claim it, so leaving the use unbound lets the builtin fallback
+/// answer exactly as the analyzer does.
+fn deferred_builtin_binds_to(declaration: &Binding, token: &Token) -> bool {
+    (declaration.location.line, declaration.location.column) <= (token.line, token.column)
+        || matches!(
+            declaration.kind,
+            DefinitionKind::Constant | DefinitionKind::Import
+        )
+}
+
+/// Walks the token stream once, at token level, building lexical scopes.
+///
+/// A declaration's shape is recognised from the tokens around it rather than
+/// from the AST because the AST does not keep a span for a `set` name, a
+/// parameter or an imported alias — and a navigation answer is exactly those
+/// spans. When `stop` is given, analysis stops before the token at that source
+/// offset and records the names visible there.
+fn analyze(source: &str, stop: Option<usize>) -> Result<Analysis, String> {
+    let tokens = Lexer::tokenize(source).map_err(|error| match error.span() {
+        Some(span) => format!("{}: {}", span, error.message()),
+        None => error.message().to_string(),
+    })?;
+    let map = SourceMap::new(source);
+    let mut bindings: Vec<Binding> = Vec::new();
+    let mut token_binding: Vec<Option<usize>> = vec![None; tokens.len()];
+    let mut declarations: HashSet<usize> = HashSet::new();
+    let mut scopes: Vec<HashMap<String, usize>> = vec![HashMap::new()];
+    let mut scope_ids: Vec<usize> = vec![0];
+    let mut scope_parents: Vec<Option<usize>> = vec![None];
+    let mut next_scope_id = 1usize;
+    let mut binding_scopes: Vec<usize> = Vec::new();
+    let mut token_scope: Vec<usize> = vec![0; tokens.len()];
+    let mut type_names: HashSet<usize> = HashSet::new();
+    let mut syntax_names: HashSet<usize> = HashSet::new();
+    let mut member_names: HashSet<usize> = HashSet::new();
+    let mut object_fields: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    let mut object_methods: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    // A child binding to its parent binding, filled after the deferred name
+    // pass so the `extends` name has the binding the walk gave it.
+    let mut object_parents: HashMap<usize, usize> = HashMap::new();
+    let mut this_objects: HashMap<usize, usize> = HashMap::new();
+    // The top-level names each live `module … end` body declares, and the last
+    // `export` it writes. Both are keyed by the module's binding; the names are
+    // filtered by the export when the module closes.
+    let mut module_declared: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut module_functions: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    let mut module_values: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    let mut module_exports: HashMap<usize, (Vec<String>, bool)> = HashMap::new();
+    let mut declared_module_members: HashMap<String, Vec<String>> = HashMap::new();
+    // The same published names, keyed by the module binding so a same-named
+    // declaration cannot answer for an earlier module's import alias.
+    let mut declared_module_members_by_binding: HashMap<usize, Vec<String>> = HashMap::new();
+    // The published functions of each module, keyed by the module's binding so
+    // two same-named declarations cannot overwrite each other. An import records
+    // the binding it names at the import site, so a later same-named module
+    // cannot change what an earlier import refers to.
+    let mut declared_module_functions: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    // The published `set` values of each module, keyed like the functions
+    // above so a member read resolves to the declaration that wrote the value.
+    // A `constant` is a program global and is not published by the namespace.
+    let mut declared_module_values: HashMap<usize, HashMap<String, usize>> = HashMap::new();
+    // Member tokens that are the target of a `set Receiver.member` write, each
+    // mapped to the runtime frame path where the write happens. A write
+    // replaces the module member's value, so the deferred pass must drop the
+    // stale published function before resolving the write or any later read —
+    // but only for reads in the same runtime frame (or one it encloses), since
+    // a write inside an uncalled function never touches the module table.
+    // Object writes keep their member binding and are unaffected.
+    let mut member_writes: HashMap<usize, Vec<usize>> = HashMap::new();
+    // The runtime frame path of every member token, recorded when the walk
+    // reaches it, so a write can be compared with each read it might affect.
+    let mut member_runtime_paths: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut import_module_bindings: HashMap<usize, usize> = HashMap::new();
+    let mut import_module_sources: HashMap<usize, String> = HashMap::new();
+    let mut module_declarations: Vec<ModuleDeclaration> = Vec::new();
+    // The latest module binding for a name, used only by an import written
+    // before its module is declared: at that point there is no binding to
+    // record, so the deferred pass falls back to this table.
+    let mut module_name_bindings: HashMap<String, usize> = HashMap::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    // Stack positions of the live `test` body scopes. A `test` runs in an
+    // isolated VM, so a name its first `set` creates belongs to that VM's
+    // program scope — the test body — rather than to the file's root scope.
+    let mut test_scopes: Vec<usize> = Vec::new();
+    // Stack positions of the live `module` body scopes. The VM binds a first
+    // `set` inside a module to the module's own scope rather than to a global,
+    // so navigation must put that binding there too.
+    let mut module_scopes: Vec<usize> = Vec::new();
+    // Stack positions of the live frames where the VM's `set` creates a
+    // variable: the program, a function call, a function literal, a module and
+    // a test body. Block scopes are analyzer-only, so a `set` there writes to
+    // the innermost entry of this stack.
+    let mut runtime_scopes: Vec<usize> = vec![0];
+    // One flag per live runtime frame: whether it is a `module` body, which
+[0m$ [0msed -n '1560,1680p' src/analyzer.rs
+}
+            }
+            current = self.object_parents.get(&name).and_then(|p| p.clone());
+        }
+        None
+    }
+
+    /// Refuses a dotted access to a private member of the module `receiver`
+    /// names, unless a nearer or later binding owns that spelling.
+    fn check_module_private_member(&mut self, receiver: &str, member: &str, span: &Span) {
+        if self.module_name_is_shadowed(receiver) {
+            return;
+        }
+        let module = self
+            .module_aliases
+            .get(receiver)
+            .cloned()
+            .unwrap_or_else(|| receiver.to_string());
+        let is_private = self
+            .module_privates
+            .get(&module)
+            .is_some_and(|private| private.iter().any(|name| name == member));
+        if is_private {
+            self.add_error(
+                &format!("Module '{module}' member '{member}' is private"),
+                *span,
+            );
+        }
+    }
+
+    fn analyze_expr(&mut self, expr: &Expr, span: &Span) {
+        match expr {
+            Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing => {}
+            // The name's own span, so `Unknown variable 'nosuchvar'` is reported
+            // under `nosuchvar` and not under the `say` that read it. The
+            // statement's span is the fallback for a name the parser could not
+            // place, so a failure is never left without a position.
+            Expr::Variable(name, name_span) => {
+                if !self.name_is_bound(name) {
+                    self.add_unknown_variable(name, Self::name_position(name_span, span));
+                }
+            }
+            Expr::Binary { op, left, right } => {
+                self.check_binary_op(op, left, right);
+                self.analyze_expr(left, span);
+                self.analyze_expr(right, span);
+            }
+            Expr::Unary { op: _, expr } => {
+                self.analyze_expr(expr, span);
+            }
+            Expr::Call { name, args } => {
+                for arg in args {
+                    self.analyze_expr(arg, span);
+                }
+                // Function existence is checked at runtime for builtins
+                if let Some(signature) = self.function_signature(name) {
+                    self.check_arguments(name, &signature, args);
+                }
+            }
+            Expr::Property { object, property } => {
+                self.analyze_expr(object, span);
+                if let Expr::Variable(receiver_name, _) = &**object {
+                    self.check_module_private_member(receiver_name, property, span);
+                }
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                match &**receiver {
+                    // A bare receiver may be a module rather than a variable —
+                    // `json.parse` is a module function — so it is an unknown
+                    // variable only when it is neither in scope nor a module.
+                    Expr::Variable(name, name_span)
+                        if !self.name_is_bound(name) && !stdlib::is_module(name) =>
+                    {
+                        self.add_unknown_variable(name, Self::name_position(name_span, span));
+                    }
+                    Expr::Variable(..) => {}
+                    other => self.analyze_expr(other, span),
+                }
+                for arg in args {
+                    self.analyze_expr(arg, span);
+                }
+                // A member a module marked `private` is the module's own: a
+                // dotted call to it is refused here, naming the boundary,
+                // rather than left for a VM to report the member as missing.
+                // A module's own body reaches the declaration by its bare
+                // name; a dotted call never resolves it, there or in a nested
+                // module body, on either VM. A receiver a nearer scope binds
+                // is that binding's value rather than the module, so it is
+                // not checked against the module's privates.
+                if let Expr::Variable(receiver_name, _) = &**receiver {
+                    self.check_module_private_member(receiver_name, method, span);
+                }
+                if let Some(object) = self.receiver_object(receiver) {
+                    if let Some(signature) = self.resolve_method_signature(&object, method) {
+                        self.check_arguments(method, &signature, args);
+                    }
+                }
+            }
+            Expr::Index { object, index } => {
+                self.analyze_expr(object, span);
+                self.analyze_expr(index, span);
+            }
+            Expr::InterpolatedText(parts) => {
+                for part in parts {
+                    self.analyze_expr(part, span);
+                }
+            }
+            Expr::List(items) => {
+                for item in items {
+                    self.analyze_expr(item, span);
+                }
+            }
+            Expr::Record(fields) => {
+                for (_, value) in fields {
+                    self.analyze_expr(value, span);
+                }
+            }
+[0m$ [0msed -n '760,880p' src/parser.rs
+names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// The names a module body declares that an importer may reach: every `to`
+/// declaration not marked `private`, plus every `set`, `constant` and name a
+/// multiple assignment binds.
+///
+/// The published half of [`module_declared_names`]: a `private to` declaration
+/// is still declared — its module calls it by name — and is deliberately absent
+/// here, which is what keeps it off the module's surface.
+pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+            Statement::Function {
+                name, visibility, ..
+            } if visibility.is_public() => names.push(name.clone()),
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                names.push(name.clone())
+            }
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The `to` declarations a module body marks `private`.
+///
+/// Reachable inside the module that declares them, never from an importer:
+/// both VMs publish only [`module_public_names`], and a call to one of these
+/// from outside is refused by name.
+pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        if let Statement::Function {
+            name, visibility, ..
+        } = &stmt.statement
+        {
+            if !visibility.is_public() {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// What a module body's last `export` says: the names it lists, and whether it
+/// says `all`. `None` is a body with no `export` at all.
+///
+/// The *last* `export` is what counts, because that is the one written where
+/// the declaration closes — the position `docs/GRAMMAR.md` § 3.1 gives it.
+///
+/// The one rule for reading it, shared by the tree-walking VM (which reports a
+/// bad `export` when the declaration runs) and by the compiler (which has to put
+/// the same names in the file), so the two cannot disagree about which `export`
+/// counts.
+pub fn module_exports(body: &[Stmt]) -> Option<(Vec<String>, bool)> {
+    let mut found = None;
+    for stmt in body {
+        if let Statement::Export { names, all } = &stmt.statement {
+            found = Some((names.clone(), *all));
+        }
+    }
+    found
+}
+
+/// The refusal a module body's last `export` list provokes, if any.
+///
+/// This is the same check `Vm::declare_module` makes before running a
+/// declared module: an explicit list may name only public
+/// declarations of the module. Imported module files and the bytecode
+/// compiler call this so a file cannot silently accept an export list naming a
+/// private helper instead of refusing it with the SPEC-mandated message.
+pub fn module_export_error(name: &str, body: &[Stmt]) -> Option<String> {
+    let (names, all) = module_exports(body)?;
+    if all {
+        return None;
+    }
+    let declared = module_declared_names(body);
+    let objects = module_object_names(body);
+    let private = module_private_names(body);
+    for exported in &names {
+        if !declared.contains(exported) {
+            if objects.contains(exported) {
+                return Some(format!(
+                    "Module '{name}' exports '{exported}', which is an object declaration and cannot be exported"
+                ));
+            }
+            return Some(format!(
+                "Module '{name}' exports '{exported}', which it does not define"
+            ));
+        }
+        if private.contains(exported) {
+            return Some(format!(
+                "Module '{name}' exports '{exported}', which is private"
+            ));
+        }
+    }
+    None
+}
+
+/// The deepest an expression may nest before the parser gives up with a
+/// spanned [`Error::Parser`].
+///
+/// Every nested bracket, prefix operator, call argument and left-associative
+/// binary chain makes the expression tree one level deeper. Parsing recurses
+/// per level and dropping the finished tree recurses per level, so an
+/// unbounded depth turns a long line of source into "has overflowed its stack"
+/// and a core dump instead of a diagnostic.
+///
+/// The value is deliberately small. libstd gives a spawned thread a 2 MiB
+/// stack, and a debug build spends roughly 16 KiB of stack per level of nested
+/// brackets (eleven frames of `parse_primary` .. `parse_postfix`). Measured on
+/// this repository, 123 levels is where a 2 MiB test thread dies; 64 leaves
+/// nearly a 2x margin while staying far above anything hand-written.
+pub const MAX_NESTING_DEPTH: usize = 64;
+[0m$ [0mls tests | grep -i lsp; grep -rln "lsp" tests | head -20
+tests/tooling_grammar_test.rs
+tests/linter_test.rs
+tests/unless_test.rs
+tests/agent_permissions_test.rs
+> build · deepseek-v4.1-flash-free
+[91m[1mError: [0mFree usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
