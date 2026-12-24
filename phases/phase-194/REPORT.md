@@ -5,16 +5,15 @@
 |---|---|---|
 | src/lexer.rs | +4 | Reserves `public` and `private` as keywords (`TokenKind::Public`, `TokenKind::Private`). |
 | src/parser.rs | +205 / −19 | `Visibility` enum on `Statement::Function` (default `Public`); `public to` / `private to` parsing as a block starter, rejection of duplicate/misplaced modifiers and of modifiers on non-module declarations (object methods, nested functions, block-local functions); `module_export_error` validates an explicit export list shared by module files and both VMs, including a distinct refusal for an object declaration exported by name; `module_public_names`, `module_private_names` and `module_object_names` helpers shared by both VMs and the analyzer; preserves `main`'s terse `fn` declarations. |
-| src/interpreter.rs | +69 / −36 | `load_module` validates a module file's explicit export list and publishes only public members; `declare_module` uses the same shared export validation and excludes private members from `export all`; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
+| src/interpreter.rs | +75 / −16 | `load_module` validates a module file's explicit export list and publishes only public members while preserving the package capability pin guard; `declare_module` uses the same shared export validation and excludes private members from `export all`; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
 | src/analyzer.rs | +224 / −70 | Tracks module aliases, private member sets, each module spelling's binding scope/token and each object's binding scope/token; refuses `M.member` calls and property reads when `member` is private, including transitive calls through a facade and dotted self/nested calls; skips the check when a nearer scope or same-scope rebinding supersedes the receiver; snapshots and restores binding tokens across deferred and conditional bodies so a write that may never run cannot permanently shadow an alias; clears all per-program module/object metadata and resets binding tokens so a popped scope or reused analyzer is never mistaken for the declaration. |
 | SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. The SPEC.md section sits at the end so the pre-existing `SPEC.md:1145` documentation anchor stays on the `finally` block. |
 | tests/doc_blocks_*.txt | ± | Re-keys documentation blocks after the docs/GRAMMAR.md and SPEC.md insertions from both branches, classifying the visibility block at merged `SPEC.md:2907` as a running program (79 runs / 38 fragments / 10 known-fail over 127 blocks). |
 | src/bytecode/codegen.rs | +49 / −6 | Emits only public names for `export all`, refuses exporting a private member or an object declaration at compile time, and marks explicit missing names `NO_CONST`. |
-| src/bytecode/vm.rs | +104 / −53 | Module-file loader validates a module file's explicit export list, keeps private functions in the sibling captured scope but never publishes them; declared modules capture sibling functions including private helpers before filtering exports; `call_method` reports the same private-boundary error as the walker. |
+| src/bytecode/vm.rs | +103 / −52 | Module-file loader validates a module file's explicit export list and keeps private functions in the sibling captured scope but never publishes them while preserving the package capability pin guard; declared modules capture sibling functions including private helpers before filtering exports; `call_method` reports the same private-boundary error as the walker. |
 | src/formatter.rs | +4 | Preserves an explicit `private ` modifier when formatting a `to` declaration. |
 | tests/module_system_test.rs | +1210 | Visibility tests covering private refusal on both engines, internal calls, legacy modules, declared modules, transitive re-exports, shadowed aliases, same-scope alias rebinding (`set`, multiple `set`, `constant`), deferred/conditional alias rebinding, private property reads, nested-module boundaries, explicit export refusal (declared module, imported module file and object declaration), duplicate/misplaced modifiers, misplaced modifiers on object methods and nested functions, explicit `public` formatter canonicalization, formatter round-trip, reserved-word identifier refusal, bare file modules, mixed public/private export lists, alias chains, private-only files, block-scoped module vs later same-named parameter, and empty modules. |
 | tests/gradual_type_annotation_test.rs | +18 | `edge_a_same_scope_rebinding_of_an_object_is_the_value` pins the shared binding-token shadowing rule for an object spelling reassigned in the same scope. |
-| tests/unreviewed_work_ack_test.rs | +1 | Acknowledges the unrelated ops-tooling commit `43f0ee852fb6d9287b4038c22aad43273f698ce8` (`scripts/sync_ecosystem_repos.py`, outside `src/`) whose subject matches the checkpoint selector; needed so the unreviewed-work audit accepts this tree without rewriting published history. |
 | tests/keyword_reservation_test.rs | +10 | Reachability samples for `public` and `private`; existing keyword/doc sync tests now pass with 49 keywords. |
 | tests/formatter_test.rs | +3 / −1 | AST equality compares `visibility` on function declarations. |
 | tests/bytecode_test.rs | +1 | Constructs a function declaration with explicit `Visibility::Public`. |
@@ -72,8 +71,7 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test (fast suites, run by verify.sh) | 4593 passed, 0 failed |
-| cargo test --lib | 999 passed, 0 failed |
+| cargo test --lib | 1014 passed, 0 failed |
 | cargo test --test module_system_test | 72 passed, 0 failed |
 | cargo test --test gradual_type_annotation_test | 39 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
@@ -84,7 +82,8 @@
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
 | cargo test --test terse_style_test | 34 passed, 0 failed |
 | cargo test --test dialect_test | 16 passed, 0 failed |
-| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 13 rust / 0 redblue, 13 edge, 12 failure-asserting tests; 0 diff-based findings |
+| cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed |
+| rbops/verify.sh phase-194 (preflight) | pass — preflight clean; 27 rust / 0 redblue, 27 edge, 21 failure-asserting tests; 0 diff-based findings |
 
 ## Invariants touched
 - `public` and `private` are now reserved keywords (documented in SPEC.md and docs/GRAMMAR.md); the keyword count changes from 47 to 49.
