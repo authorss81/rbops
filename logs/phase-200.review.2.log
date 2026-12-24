@@ -1,28 +1,29 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/common/vm.rs [90m[offset=250, limit=180][0m
-[0m✱ [0mGrep "^(fn |pub fn |#\[test\]|struct |enum |const |static )" [90min tests/spec_conformance_test.rs · 81 matches[0m
+I'll start by inspecting the production code changes (the round-1 follow-up added public helpers in `src/`), since those are the highest-risk additions.
+[0m✱ [0mGrep "run_isolated_with_limits|MAX_CALL_DEPTH_ENV|MAX_ITERATIONS_ENV|MAX_STEPS_ENV|run_isolated" [90min src/interpreter.rs · 42 matches[0m
+[0m→ [0mRead src/lib.rs 
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3440, limit=200][0m
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3240, limit=200][0m
+Let me inspect the new `run_isolated_with_limits` helper and the bytecode VM helper.
+[0m✱ [0mGrep "with_limits_and_depth|with_limits|pub fn new\b|max_call_depth|max_iterations|max_steps" [90min src/bytecode/vm.rs · 44 matches[0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=40, limit=360][0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3839, limit=200][0m
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3639, limit=200][0m
+Let me see how `ExplicitLimits` is applied inside the coverage runner, and check whether any env resolution still leaks through.
+[0m→ [0mRead src/interpreter.rs [90m[offset=400, limit=200][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=1430, limit=80][0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=740, limit=180][0m
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=4038, limit=232][0m
+[0m✱ [0mGrep "apply_explicit_limits|fn new_program_in_with_profile|resolve_max_call_depth\(\)|resolve_max_iterations\(\)|resolve_max_steps\(\)" [90min src/interpreter.rs · 16 matches[0m
+[0m→ [0mRead tests/common/vm.rs [90m[offset=300, limit=120][0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=41, limit=242][0m
-[0m✱ [0mGrep "MAX_CALL_DEPTH_ENV|MAX_ITERATIONS_ENV|MAX_STEPS_ENV|remove_var|set_var" [90min tests · 29 matches[0m
+[0m✱ [0mGrep "fn verify_outcome|fn check_cli_case|fn assert_case|fn compare_expected|expect_err|assert!|panic!|fn edge_" [90min tests/spec_conformance_test.rs · 84 matches[0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=1500, limit=80][0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead tests/loop_bounds_test.rs [90m[offset=100, limit=120][0m
-[0m✱ [0mGrep "mod common|common::vm|MAX_CALL_DEPTH|MAX_STEPS|set_var" [90min tests · 68 matches[0m
+[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3460, limit=220][0m
+[0m→ [0mRead tests/spec_conformance_test.rs [90m[offset=3260, limit=200][0m
 > reviewer · deepseek-v4.1-flash-free
 FINDINGS:
-1. [MAJOR] tests/common/vm.rs:323-332 — `isolate_process_environment` mutates the **process-global** environment (`std::env::remove_var(key)` at line 330) from inside the shared harness, triggered lazily by whichever parallel `cargo test` thread first calls `tree_walk`/`bytecode`/`run_chunk`. `tests/common/vm.rs` is shared by `differential_test.rs:34`, `phase_088_scanner_test.rs:334` and this new suite, so one test thread's `remove_var` runs concurrently with other threads' env reads / child-process spawns (the exact hazard the repo itself documents in `tests/repl_color_test.rs:17`: "`set_var`/`remove_var` in between another's calls decided what the other…"), and it silently strips `REDBLUE_MAX_CALL_DEPTH`/`REDBLUE_MAX_ITERATIONS`/`REDBLUE_MAX_STEPS` for every suite that includes this module. Because it is guarded by a `Once`, any later `set_var` in the same binary also re-introduces the environment coupling the comment claims to have removed. Fix: do not touch the process environment from a shared harness — pass explicit limits to the VM (as `loop_bounds_test.rs:175` does with `Vm::with_max_iterations`) or run the corpus in a spawned child, or at minimum guard the mutation with a process-wide mutex and restore the previous values around each call.
+1. [MAJOR] src/interpreter.rs:269 — `run_isolated_with_limits` mishandles a zero call-depth argument: it passes `limits.max_call_depth` as the stack-sizing `depth`, where line 418 computes `let limit = depth.max(1)` and line 444 spawns the interpreter thread with `limit.saturating_mul(STACK_BYTES_PER_CALL)` (a stack sized for one call), while line 1521-1524 (`apply_explicit_limits`) only overrides `max_call_depth` when it is `> 0`, leaving the VM's counter at the value read from `resolve_max_call_depth()` at line 1244 (the `REDBLUE_MAX_CALL_DEPTH` environment override or default `MAX_CALL_DEPTH`). So a call like `run_isolated_with_limits(program, 0, n, m)` both contradicts the doc at lines 263-268 ("ignoring any `REDBLUE_MAX_*` environment overrides") and turns any recursion near the default depth into a native stack overflow abort instead of a catchable `Error::Limit`, because stack sizing and the enforcement counter disagree about what zero means. The sibling `BytecodeVm::with_limits_and_depth` (src/bytecode/vm.rs:1485) explicitly documents zero as "leaves the VM's configured default in place", so the two new helpers have inconsistent and unsafe zero semantics. Fix: resolve the effective depth once (e.g. `let effective = if max_call_depth == 0 { MAX_CALL_DEPTH } else { max_call_depth };`) and use that same value for the thread stack size and for `apply_explicit_limits`, or reject zero explicitly; do not let the stack size and the depth counter be derived under different rules. — Checked by tracing src/interpreter.rs:269-293, 418, 444, 458, 1244, 1521-1526 (not executed; the test harness only passes the nonzero `MAX_CALL_DEPTH`, so this path is untested).
 
-2. [MINOR] tests/spec_conformance_test.rs:87-91 (and constructors at :141, :165, :200) — the `cli_output` field is documented as "what the CLI engines actually write to stdout on failure", but no constructor in the file ever sets it non-empty (`err_case`, `err_case_at`, `curated_err_with_output` all pass `cli_output: Vec::new()`). Consequently `check_cli_case` (line 3622) can only ever accept an empty CLI stdout for a failing program, and the corpus cannot express (or catch a regression in) a failure case that legitimately writes to stdout through a direct-output builtin. Fix: either populate `cli_output` for at least one such case or drop the field and state the empty-stdout assumption explicitly.
+2. [MINOR] phases/phase-200/REPORT.md:6 — the machine-checked "What changed" table lists only `tests/spec_conformance_test.rs`, omitting the production files this phase's diff actually modifies (`src/interpreter.rs`, `src/bytecode/vm.rs`, `src/lib.rs`) and the shared harness change in `tests/common/vm.rs`; the follow-up prose at line 8 mentions the helpers in passing and the "Invariants touched" section admits the production helper additions, so the change table is incomplete and understates the phase's footprint from "+4478 (new file)" to the full multi-file diff. Fix: add a row with the real `+/-` counts for every changed file so the REPORT matches the diff a reviewer sees.
 
-3. [MINOR] tests/spec_conformance_test.rs:3444-3467 — `cli_failure_of` derives `title` from the first raw stderr line (`text.lines().next()` at :3446) and `diagnostic_position` scans for the first line containing `"-->"` anywhere in stderr. A leading blank line or any warning emitted before the `Error:` line yields a title of `""`, and a note line containing `-->` would shadow the primary diagnostic; the failure would then be reported as a title/position mismatch rather than the real cause. Fix: select the first line starting with `Error: ` and take the first `-->` line that follows it. (Not verified by running the CLI; based on the parsing logic read at those lines.)
-
-REVIEW VERDICT: FINDINGS 3
+REVIEW VERDICT: FINDINGS 2
