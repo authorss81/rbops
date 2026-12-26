@@ -1,0 +1,4003 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1580, limit=180][0m
+[0m→ [0mRead src/bytecode/ir.rs [90m[offset=1140, limit=140][0m
+[0m→ [0mRead phases/phase-209/REPORT.md 
+[0m$ [0mgit status && git log --oneline -5 && ls ../rbops/phases/phase-209 2>/dev/null || ls phases/phase-209
+On branch main
+Your branch is ahead of 'origin/main' by 1 commit.
+  (use "git push" to publish your local commits)
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/PERFORMANCE_HISTORY.md
+	new file:   phases/phase-209/REPORT.md
+	modified:   src/bytecode/ir.rs
+	modified:   src/bytecode/jit.rs
+	modified:   tests/phase_192_native_jit_test.rs
+	modified:   tests/phase_209_jit_expansion_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+9ed16b0 resume phase-209: adopt preserved work
+38395b4 fix(progress): ignore cancelled queue runs in rotation check and label runner-time waste
+af8b012 feat(progress,ops): track ide/gui/os window+totals, stop WID>max_workers retriggers & update AGENTS.md
+63b4188 fix(ci,ops): remove stale SHA in unreviewed_work_ack_test, fix auditor conflict & cap ide/gui to 6 workers
+5512c8e feat(progress): record last 10 executed workflow runs per repo and add rbl-ide/rbl-os
+REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2380, limit=400][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=4080, limit=320][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1, limit=200][0m
+[0m$ [0mcat ../rbops/verify.sh | head -200
+#!/usr/bin/env bash
+# =============================================================================
+# rbops/verify.sh — the ONLY authority on whether phase work is real.
+#
+# Exit 0  = phase may be marked .done
+# Exit 1  = gate failed, phase must be retried
+#
+# Design rule: this script must be UNTRUSTWORTHY-PROOF against the agent.
+# The implementer agent cannot edit this file (see AGENTS.md hard rule 1) and
+# the token it runs under has no `workflows` scope, so a push that modifies
+# .github/ is rejected by GitHub itself. Two independent locks.
+# =============================================================================
+set -uo pipefail
+
+PHASE="${1:?usage: verify.sh <phase-id>}"
+
+# Resolve every path BEFORE changing directory, and normalise away any `..`.
+# The gate runs against the project checkout (redblue/) while the manifest,
+# baseline and report live in the pipeline repo. A relative path resolved after
+# `cd` silently points at a file that does not exist there, and the gate then
+# fails on its very first check having verified nothing.
+abspath() {
+  local p="$1"
+  if [ -e "$p" ]; then (cd "$(dirname "$p")" && printf '%s/%s\n' "$(pwd)" "$(basename "$p")")
+  else printf '%s\n' "$p"; fi
+}
+
+# `cd && pwd` normalises away any `..`. RBOPS_ROOT is overridable so the gate can
+# be exercised against a fixture pipeline root, not only this checkout.
+RBOPS_ROOT="${RBOPS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PHASES="$(abspath "${RBOPS_PHASES:-$RBOPS_ROOT/rbops/phases.json}")"
+BASELINE="$(abspath "${RBOPS_BASELINE:-$RBOPS_ROOT/rbops/baseline.json}")"
+PROJECT_DIR="$(abspath "${RBOPS_PROJECT_DIR:-.}")"
+REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+if [ ! -f "$REPORT" ] && [ -f "$PROJECT_DIR/phases/$PHASE/REPORT.md" ]; then
+  REPORT="$PROJECT_DIR/phases/$PHASE/REPORT.md"
+fi
+
+# Preconditions, checked before we touch the project.
+[ -f "$PHASES" ]                                    || { echo "FATAL: no manifest at $PHASES" >&2; exit 1; }
+[ -f "$BASELINE" ]                                  || { echo "FATAL: no baseline at $BASELINE" >&2; exit 1; }
+[ -d "$RBOPS_ROOT/phases/$PHASE" ]                  || { echo "FATAL: $RBOPS_ROOT/phases/$PHASE does not exist" >&2; exit 1; }
+cd "$PROJECT_DIR" || { echo "FATAL: cannot enter project dir $PROJECT_DIR" >&2; exit 1; }
+[ -f Cargo.toml ] || { echo "FATAL: no Cargo.toml in $PROJECT_DIR — is RBOPS_PROJECT_DIR correct?" >&2; exit 1; }
+
+# Honour $JQ so a native Linux jq can be substituted when testing outside CI.
+# A Windows jq.exe under WSL emits CRLF and breaks every id and count.
+JQ="${JQ:-jq}"
+BASE_REF="${RBOPS_BASE_REF:-HEAD}"
+
+FAIL=0
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33mWARN\033[0m %s\n' "$*"; }
+# Every failure passes through here, so this is the one place a remedy can be
+# attached to a check that does not know how to fix itself.
+#
+# Phase-092, 088 and 113 all failed the same two checks and burned three
+# attempts each. The message said the rule and not the remedy, and a rule an
+# agent cannot act on is not a gate - it is a wall. The retry note is supposed to
+# close that gap, but a note is written by a human who has to notice, and three
+# of these ran before anyone did.
+#
+# remedy_for prints the first line of advice for a message, keyed on a substring
+# of it. It is a lookup rather than a per-check argument so that adding a check
+# means adding a remedy rather than remembering to thread one through, and so
+# the text lives in exactly one place and cannot drift from what it explains.
+#
+# When nothing matches, nothing is printed: a wrong remedy would send an agent
+# chasing a problem it does not have, which is worse than the bare verdict it
+# replaces.
+remedy_for() {
+  case "$1" in
+    *"failure is produced"*)
+      printf '          A suite of entirely passing tests does NOT satisfy this.\n'
+      printf '          The check wants a test whose SUBJECT is a failure - a bad input\n'
+      printf '          producing a clean error rather than a panic or a wrong value.\n'
+      printf '          Rust:    let r = run_source(bad); assert!(r.is_err());\n'
+      printf '          or:      #[should_panic] fn edge_...() { /* ... */ }\n'
+      printf '          Redblue: try ... catch error ... end, asserting it was caught.\n'
+      ;;
+    *"REPORT.md missing"*)
+      printf '          Writing REPORT.md is the whole fix; the code may already be right.\n'
+      printf '          It needs sections: What changed / Tests added / Gates /\n'
+      printf '          Known gaps, with real evidence rows. Report counts you observed.\n'
+      ;;
+    *"edge"*"test"*|*"no test named"*)
+      printf '          At least one test must be named edge_* (fn edge_foo, or test "edge_foo").\n'
+      printf '          The happy path alone is not a test.\n'
+      ;;
+    *"quota"*)
+      printf '          AGENTS.md 3.3: at least 3 new #[test] (or 2 Redblue test blocks).\n'
+      printf '          The count floor catches "no verification at all"; see it there.\n'
+      ;;
+    *"must_touch"*|*"no implementation change"*)
+      printf '          must_touch names the areas the change must land in. At least one\n'
+      printf '          changed file must fall under one of them, or this check fails on\n'
+      printf '          exactly that. Editing only tests, or only docs, does not satisfy it.\n'
+      ;;
+    *"documentation block"*|*"bucket"*)
+      printf '          A ```redblue block moved or was added, so tests/doc_blocks_runs.txt\n'
+      printf '          still points at the old line. Update the registry entry to the new\n'
+      printf '          line of the opening fence, or classify the block in\n'
+      printf '          doc_blocks_fragments.txt / doc_blocks_known_fail.txt.\n'
+      ;;
+    *"README"*)
+      printf '          README names a corpus count that has drifted. Count corpus/*.rb and\n'
+      printf '          update the number in the same commit that adds or removes a program.\n'
+      ;;
+    *"clippy"*|*"fmt"*)
+      printf '          Fix the reported diagnostic and re-run; do not widen the lint bound\n'
+      printf '          and do not reformat files outside this phase.\n'
+      ;;
+  esac
+}
+
+bad()  {
+  printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAIL=$((FAIL+1))
+  remedy_for "$*"
+}
+
+# =============================================================================
+# RBOPS_PREFLIGHT=1 — the cheap half of the gate.
+#
+# Everything here is a question about a DIFF or a DOCUMENT. Nothing here needs a
+# build, a test run, or an example to execute. So it can be asked BEFORE the
+# agent is dispatched, against whatever the phase inherits (its recovery branch,
+# its WIP checkpoint, or nothing yet).
+#
+# Why this exists, in numbers: phases 037 and 048 each burned three ~5-hour runs
+# and 24 agent-hours total, and both were correct work refused by a DETECTOR —
+# first `eval_err`, then `label()`, neither of which the failure-assert regex
+# recognised. The agent cannot fix that; only the gate can. Asking the same
+# questions seconds earlier, before the model call, turns a 5-hour failure into
+# a 5-second one.
+#
+# This mode deliberately does NOT reimplement any check. It runs the same
+# functions below, so preflight and the real gate cannot drift into disagreeing
+# about what a diff means. It only skips the expensive sections (3 and 4), and
+# says so in its own verdict line, so a skipped section is never a silent pass.
+# =============================================================================
+PREFLIGHT="${RBOPS_PREFLIGHT:-0}"
+preflight_skip() {
+  [ "$PREFLIGHT" = "1" ] || return 1
+  printf '\n\033[1m== %s\033[0m\n' "$*"
+  printf '  \033[33mSKIP\033[0m %s — needs a build; preflight does not build\n' "$*"
+  return 0
+}
+
+# --- 0. integrity: is the phase even declared? ------------------------------
+step "manifest"
+if command -v "$JQ" >/dev/null 2>&1; then
+  if "$JQ" -e --arg p "$PHASE" '.phases[] | select(.id==$p)' "$PHASES" >/dev/null 2>&1; then
+    ok "phase $PHASE is declared in $PHASES"
+  else
+    bad "phase $PHASE is NOT declared in $PHASES — an undeclared phase cannot pass"
+  fi
+  # dependencies must be .done. Anchored to the pipeline root: this script cd's
+  # into the project, so a relative phases/ path would resolve inside redblue/
+  # and every satisfied dependency would read as missing — which is exactly how
+  # a good phase-002 attempt once failed its own gate.
+  while read -r dep; do
+    [ -n "$dep" ] || continue
+    if [ -f "$RBOPS_ROOT/phases/${dep}/.done" ]; then ok "dep ${dep} done"
+    else bad "dep ${dep} not done"; fi
+  done < <("$JQ" -r --arg p "$PHASE" '.phases[] | select(.id==$p) | .depends_on[]?' "$PHASES" 2>/dev/null)
+else
+  bad "jq not available — cannot validate manifest"
+fi
+
+# --- 1. report exists and is not a stub -------------------------------------
+step "report"
+if [ -f "$REPORT" ]; then
+  ok "$REPORT exists"
+  # every required section must be present AND non-trivially filled
+  for sec in "What changed" "Tests added" "Gates" "Known gaps"; do
+    if grep -qF "$sec" "$REPORT"; then ok "section: $sec"
+    else bad "report missing section: $sec"; fi
+  done
+  # The evidence table must contain at least one real data row: a markdown row
+  # that names a path. A header-only or placeholder table is a stub.
+  if awk '
+    /^##[[:space:]]+What changed/ { insec=1; next }
+    /^##[[:space:]]/           { insec=0 }
+    insec && /^\|/ && /\// && !/^\|[[:space:]]*-+/ && !/^\|[[:space:]]*File[[:space:]]*\|/ { found=1 }
+    END { exit(found ? 0 : 1) }
+  ' "$REPORT"; then ok "report has at least one real evidence row"
+  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+  # a report claiming a green gate it cannot have run
+  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+    bad "report claims cargo test passed but records no passing count"
+  fi
+else
+  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+  # BEFORE the agent, so it is judging a tree nobody has written a report into
+  # yet. Failing it there would refuse every retry of every phase, which is the
+  # opposite of what an early warning is for. The report is still required by the
+  # full gate, which runs after the agent. A report that EXISTS is checked in
+  # full even under preflight — only its absence is tolerated.
+  if [ "$PREFLIGHT" = "1" ]; then
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '200,520p' ../rbops/verify.sh
+if [ "$PREFLIGHT" = "1" ]; then
+    warn "no REPORT.md yet — expected under preflight (the agent has not run); the full gate requires one"
+  else
+    bad "$REPORT missing — a phase without a report cannot pass"
+  fi
+fi
+
+# --- 2. diff hygiene ---------------------------------------------------------
+step "diff hygiene"
+
+# STAGE NEW FILES, then diff. `git diff <base>` compares the base tree to the
+# working tree for TRACKED paths only — a brand-new file the agent wrote is
+# untracked, and untracked files are invisible to it. Writing a new test file is
+# the single most natural thing a phase does, and the gate was scoring those
+# phases as if no test existed: phase-007 wrote 355 lines and 16 #[test]
+# functions in tests/numeric_edge_test.rs and the gate reported "0 rust".
+#
+# `git add -N` (intent-to-add), deliberately NOT `git add -A`: it records the
+# path in the index with no content, so the file becomes visible to the diff,
+# while modifications to already-tracked files stay unstaged. That matters
+# because `git checkout -- <path>` restores from the INDEX, so staging
+# tracked edits would silently break every restore-from-HEAD in the pipeline.
+git add -N . >/dev/null 2>&1 || true
+
+CHANGED="$(git diff --name-only "$BASE_REF" 2>/dev/null)"
+if [ -z "$CHANGED" ]; then
+  # An empty diff means two different things. Under the full gate it means the
+  # phase changed nothing, which is a failure — and correctly so. Under
+  # PREFLIGHT it usually means the phase is on its FIRST attempt and has not
+  # written anything yet: there is nothing to judge, not something to reject.
+  # Failing it there would defer every new phase before the agent ever ran.
+  if [ "$PREFLIGHT" = "1" ]; then
+    printf '\n\033[33m╔══════════════════════════════════════╗\033[0m\n'
+    printf '\033[33m║ PREFLIGHT NOTHING TO JUDGE — %s ║\033[0m\n' "$PHASE"
+    printf '\033[33m╚══════════════════════════════════════╝\033[0m\n'
+    exit 4
+  fi
+  bad "no changed files detected against $BASE_REF"
+fi
+
+# 2a. forbidden paths (the lock that makes this gate trustworthy)
+while read -r f; do
+  [ -n "$f" ] || continue
+  case "$f" in
+    .github/workflows/*|rbops/*|.opencode/agent/*)
+      bad "forbidden path touched: $f" ;;
+  esac
+done <<< "$CHANGED"
+ok "forbidden-path scan done"
+
+# 2b. forbidden diff patterns = gate weakening.
+#
+# The attribute must be at the START of an added line, which is how Rust
+# attributes actually appear. Matching `#[ignore]` anywhere in the line
+# produced a false positive: a test that asserts the linter rejects
+# `#[ignore]` contains that token inside a string literal, and the gate
+# blocked a phase for containing the word it was testing against.
+if git diff -U0 "$BASE_REF" -- '*.rs' 2>/dev/null \
+  | grep -nE '^\+[[:space:]]*(#\[ignore|#\[allow\((clippy|dead_code)|//[[:space:]]*skip\b)' \
+  | sed -n '1,20p'; then
+  # NOTE: `| head -20` here would be a verdict-inverting bug, not a display
+  # choice. head exits after 20 lines; with 21+ matches grep dies on SIGPIPE
+  # (141), pipefail propagates it, and the `else` below reports a phase with
+  # twenty-one violations as clean. sed consumes the whole stream instead.
+  bad "gate-weakening construct added (#[ignore], // skip, allow(clippy::...)) — see AGENTS.md rule 2"
+else
+  ok "no gate-weakening constructs added"
+fi
+
+# 2b2. scratch and probe files must not land in the diff. phase-020 left
+# tests/zz_probe.rs — a debugging scratch file — in the tree, and the gate only
+# caught it incidentally via formatting. A formatted scratch file would have
+# shipped.
+#
+# The comment here used to claim the patterns were "prefixes and junk
+# extensions, not substrings", and the code said otherwise: `[^/]*probe[^/]*`
+# was a substring match, so ANY filename containing "probe" was refused.
+# Preflight caught it on its first real use — a legitimate
+# `tests/preflight_probe.rs` was rejected as scratch, which is exactly the
+# failure this rule exists to prevent, inverted. It is now anchored to the
+# conventions that mean "scratch" and nothing else: the `zz_` prefix phase-020
+# actually used, a `_scratch` suffix, and junk extensions. `probe_stub.rs`,
+# `resumed_probe.rs` and `preflight_probe.rs` are real test files and pass;
+# `zz_probe.rs`, `foo_scratch.rs` and `x.tmp` do not.
+_scratch="$(printf '%s\n' "$CHANGED" | grep -iE '(^|/)zz_[^/]*$|(^|/)[^/]*_scratch\.[^/]*$|\.(tmp|bak|orig|swp)$|~$' || true)"
+if [ -n "$_scratch" ]; then
+  bad "scratch/probe files in the diff — remove them, they are not phase work: $(printf '%s' "$_scratch" | tr '\n' ' ' | head -c 300)"
+else
+  ok "no scratch files"
+fi
+
+# 2c. minimum substance
+# NOTE ON QUOTING: these read `"$JQ"`, never `'"$JQ"'`. The latter is a
+# single-quoted string CONTAINING the literal characters "$JQ" — bash does not
+# expand it, so the command ran as a program named `"$JQ"`, failed, and the
+# `|| echo N` fallback silently supplied the default. Every one of these reads
+# had been dead since the gate was written: min_changed_lines and BOTH test
+# quota floors came from the fallback, not the manifest. They matched by luck.
+# A wrong fallback also hid the failure completely, so each now warns.
+MIN_LINES="$("$JQ" -r '.gate.min_changed_lines' "$PHASES" 2>/dev/null)" || MIN_LINES=""
+if [ -z "$MIN_LINES" ]; then warn "could not read .gate.min_changed_lines from the manifest; using 5"; MIN_LINES=5; fi
+ADDED="$(git diff --numstat "$BASE_REF" 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+DELETED="$(git diff --numstat "$BASE_REF" 2>/dev/null | awk '{s+=$2} END{print s+0}')"
+if [ "$ADDED" -ge "$MIN_LINES" ]; then ok "diff substance: +${ADDED} -${DELETED} (min +${MIN_LINES})"
+else bad "diff too small: +${ADDED} (min +${MIN_LINES})"; fi
+
+# 2d. must_touch: the phase must IMPLEMENT, not only test.
+#
+# Every other rule here measures verification. None of them measures ambition, so
+# the cheapest way to pass was to write tests for behaviour that already existed
+# and touch no implementation at all. Phase-004 did exactly that: its goal was
+# preserving insertion order in src/value.rs and it landed 19 lines of src/ and
+# 532 of tests. A gate that cannot tell the difference will happily keep buying
+# that.
+#
+# This is a FLOOR, not a judgement of substance — one line under src/ satisfies
+# it. Judging whether the change is big enough, correct, or complete is the
+# reviewer's job (AGENTS.md 5). What it removes is the tests-only escape hatch.
+#
+# It is per-phase and opt-in: a phase whose real work IS tests (phase-020, the
+# differential harness) declares tests/, and a phase with no must_touch is not
+# constrained at all. Several acceptable areas may be listed; touching ANY one
+# satisfies the phase, because which of them is correct depends on the finding.
+MUST_TOUCH="$("$JQ" -r --arg p "$PHASE" '[.phases[] | select(.id==$p) | (.must_touch // [])[]] | join(" ")' "$PHASES" 2>/dev/null)" || MUST_TOUCH=""
+if [ -n "${MUST_TOUCH// /}" ]; then
+  _hit=""
+  for _pat in $MUST_TOUCH; do
+    if printf '%s\n' "$CHANGED" | grep -q "^$_pat"; then _hit="$_pat"; break; fi
+  done
+  if [ -n "$_hit" ]; then
+    ok "implementation touched ${_hit} (must_touch: ${MUST_TOUCH})"
+  else
+    bad "no implementation change — must_touch requires a change under one of: ${MUST_TOUCH} — see AGENTS.md 3.5"
+  fi
+else
+  ok "no must_touch declared (nothing to enforce)"
+fi
+
+# --- 3. the four gates -------------------------------------------------------
+if preflight_skip "cargo fmt"; then
+  :
+else
+step "cargo fmt"
+if cargo fmt --all -- --check >/tmp/fmt.log 2>&1; then ok "cargo fmt --check"
+else bad "cargo fmt --check"; tail -20 /tmp/fmt.log; fi
+
+step "cargo clippy"
+if cargo clippy --all-targets -- -D warnings >/tmp/clippy.log 2>&1; then
+  ok "cargo clippy -D warnings"
+else
+  bad "cargo clippy"; grep -E '^(error|warning)' /tmp/clippy.log | sed -n '1,20p'
+fi
+
+step "cargo test"
+if [ -f "tests/differential_test.rs" ] && [ -f "tests/bootstrap_selfhost_test.rs" ] && [ -f "tests/bootstrap_ship_test.rs" ]; then
+  # Pre-build once so parallel test runners do not contend on Cargo's target lock,
+  # then run the three long-pole integration suites concurrently alongside all fast suites.
+  if ! cargo test --no-run --all-targets >/tmp/test.log 2>&1; then
+    bad "cargo test"; grep -E 'error(\[.*\])?:|FAILED|panicked' /tmp/test.log | sed -n '1,20p'
+  else
+    _fast_args=(--lib --bins)
+    for _tf in tests/*.rs; do
+      [ -f "$_tf" ] || continue
+      _tn="$(basename "$_tf" .rs)"
+      case "$_tn" in
+        differential_test|bootstrap_selfhost_test|bootstrap_ship_test) continue ;;
+      esac
+      _fast_args+=(--test "$_tn")
+    done
+    _trc=0
+    _fail_detail=""
+    timeout 900 cargo test "${_fast_args[@]}" >/tmp/test.fast.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="fast suites (rc=$_rc)"; }
+    if [ "${RBOPS_FULL_SUITE:-0}" = "1" ]; then
+      timeout 3600 cargo test --test differential_test >/tmp/test.diff.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }differential_test (rc=$_rc)"; }
+      timeout 3600 cargo test --test bootstrap_selfhost_test >/tmp/test.self.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }bootstrap_selfhost_test (rc=$_rc)"; }
+      timeout 3600 cargo test --test bootstrap_ship_test >/tmp/test.ship.log 2>&1 || { _rc=$?; _trc=1; _fail_detail="${_fail_detail:+$_fail_detail, }bootstrap_ship_test (rc=$_rc)"; }
+    else
+      echo "[skip] differential_test, bootstrap_selfhost_test, bootstrap_ship_test deferred to nightly_full_test.yml (set RBOPS_FULL_SUITE=1 to run)" > /tmp/test.diff.log
+      : > /tmp/test.self.log
+      : > /tmp/test.ship.log
+    fi
+    cat /tmp/test.fast.log /tmp/test.diff.log /tmp/test.self.log /tmp/test.ship.log >> /tmp/test.log 2>/dev/null || true
+    if [ "$_trc" -eq 0 ]; then
+      PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+      FAILED="$(grep -oE '[0-9]+ failed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+      if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
+      else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
+    else
+      bad "cargo test (${_fail_detail:-unknown})"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+      tail -n 20 /tmp/test.fast.log 2>/dev/null || true
+    fi
+  fi
+elif cargo test --all-targets >/tmp/test.log 2>&1; then
+  PASSED="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  FAILED="$(grep -oE '[0-9]+ failed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  if [ "${PASSED:-0}" -gt 0 ]; then ok "cargo test: ${PASSED} passed, ${FAILED:-0} failed"
+  else bad "cargo test reported 0 passing tests — a suite that cannot fail is not a suite"; fi
+else
+  bad "cargo test"; grep -E 'FAILED|panicked|failures:' /tmp/test.log | sed -n '1,20p'
+fi
+
+step "doc tests"
+cargo test --doc >/tmp/doctest.log 2>&1 || { bad "cargo test --doc"; tail -15 /tmp/doctest.log; }
+fi
+
+# --- 4. examples still run (the language's spec-by-example) ------------------
+if preflight_skip "examples"; then
+  :
+else
+# Do not hide why the build failed: an unbuilt binary used to surface as the
+# useless "rb binary not built".
+if ! cargo build >/tmp/build.log 2>&1; then
+  bad "cargo build"; tail -20 /tmp/build.log
+fi
+RB="./target/debug/rb"
+if [ -x "$RB" ]; then
+  for ex in examples/*.rb modules/*.rb; do
+    [ -f "$ex" ] || continue
+    if timeout 60 "$RB" run "$ex" >/dev/null 2>&1; then
+      ok "runs: $ex"
+      continue
+    fi
+    detail="$(timeout 60 "$RB" run "$ex" 2>&1 | tail -1)"
+    # Was this failure already known at bootstrap time?
+    known="$("$JQ" -r --arg p "$ex" \
+              '.unparseable[]? | select(.path == $p) | .path' "$BASELINE" 2>/dev/null | head -1)"
+    if [ -n "$known" ]; then
+      # Rule 1: touching a baselined file revokes the exemption. A phase cannot
+      # edit a broken file and keep calling it "pre-existing".
+      if printf '%s\n' "$CHANGED" | grep -qxF -- "$ex"; then
+        bad "example still fails AND this phase touched it (baseline revoked): $ex — $detail"
+      else
+        warn "pre-existing failure, baselined, not touched by this phase: $ex — $detail"
+      fi
+    else
+      bad "example fails: $ex — $detail"
+    fi
+  done
+  ok "example sweep done"
+else
+  bad "rb binary missing at $RB after a successful build — check [[bin]] name in Cargo.toml"
+fi
+fi
+
+# --- 5. test policy: edge cases and failure assertions are mandatory ---------
+step "test policy"
+# Re-ensure new untracked files carry intent-to-add in the index right before
+# measuring diff lines so long cargo test runs cannot leave them unindexed.
+git add -N . >/dev/null 2>&1 || true
+# The quota is disjunctive, matching AGENTS.md 3.3: a phase qualifies with
+# >=3 Rust tests OR >=2 Redblue tests. This is deliberately a low floor, not a
+# target — it catches "no verification at all", and sufficiency beyond it is
+# the reviewer's call. A high count once failed a good 5-test phase.
+MIN_RS="$("$JQ" -r '.test_policy.min_rust_tests' "$PHASES" 2>/dev/null)" || MIN_RS=""
+if [ -z "$MIN_RS" ]; then warn "could not read .test_policy.min_rust_tests; using 3"; MIN_RS=3; fi
+MIN_RB="$("$JQ" -r '.test_policy.min_redblue_tests' "$PHASES" 2>/dev/null)" || MIN_RB=""
+if [ -z "$MIN_RB" ]; then warn "could not read .test_policy.min_redblue_tests; using 2"; MIN_RB=2; fi
+# Count the `#[test]` ATTRIBUTE, not a name prefix. Requiring `fn test_`/`fn
+# edge_` meant a test named `modulo_by_zero_is_a_runtime_error` — perfectly
+# clear, perfectly real — did not count toward the quota. phase-007 wrote 16
+# #[test] functions and the quota read 0 because only the 6 edge_-prefixed ones
+# matched. The prefix belongs to the edge_-naming rule below, which enforces it
+# deliberately; the quota should be counting tests.
+NEW_TESTS="$(git diff -U0 "$BASE_REF" -- '*.rs' 2>/dev/null | grep -cE '^\+\s*#\[test\]' )"
+NEW_RB="$(git diff -U0 "$BASE_REF" -- '*.rb' 2>/dev/null | grep -cE '^\+\s*test ' )"
+# Both idioms must be recognised, in BOTH target languages. The quota above is
+# disjunctive (Rust OR Redblue), so these two rules have to be too — otherwise a
+# Redblue-only phase can satisfy the quota and still be told it proved nothing.
+#   Rust:    fn edge_empty_list()          Redblue:  test "edge_empty list"
+# The optional quote is the whole bug: a Redblue test name is a string literal,
+# so `test edge_x` never occurs, and the unquoted-only regex rejected 61 real
+# tests in phase-003 including correctly-named ones.
+EDGE="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null | grep -cE '^\+.*(fn |test +"?)edge_')"
+# Some subsystems have no failure channel to assert on. A linter reports
+# problems as a diagnostics collection; a formatter and an LSP produce documents,
+# not errors. Requiring `is_err`/`should_panic` of them is a category error, and
+# it is not hypothetical: phase-015 (formatter) and phase-016 (linter) were both
+# blocked after burning every attempt on it, while phase-016's tests were
+# asserting failure correctly as `assert_eq!(warnings.len(), 1, ...)`.
+#
+# Such a phase declares `failure_assert: "not_applicable"` and the check is
+# SKIPPED, visibly — never silently passed, and never a global relaxation. The
+# reviewer still judges whether the tests can actually fail, and every
+# error-producing phase keeps the rule at full strength.
+FAILASSERT_MODE="$("$JQ" -r --arg p "$PHASE" '.phases[] | select(.id==$p) | .failure_assert // "required"' "$PHASES" 2>/dev/null)" || FAILASSERT_MODE="required"
+[ -n "$FAILASSERT_MODE" ] || FAILASSERT_MODE="required"
+
+# Failure assertions per language. Rust has is_err/expect_err/should_panic;
+# Redblue has no exceptions and instead has `try ... catch error`, which was
+# missing here entirely — the one construct Redblue offers for asserting a fault.
+# Anchored to the line start so a test whose *data* mentions `catch error` cannot
+# buy a pass.
+#
+# Rust also has the `eval_err` idiom: a helper that evaluates a program
+# expecting an error, followed by `assert!(matches!(e, Error::...))`. Phase-037
+# blocked a 1200-green phase on this rule with 12 such assertions in the diff
+# and zero recognized strings — `let e = eval_err("random_choice([])");
+# assert!(matches!(e, Error::Runtime(_, _)))` asserts a failure is produced as
+# surely as `is_err()` does. Same class as the #[test]-attribute fix (007) and
+# the bilingual rules: the detector was narrower than the language's real
+# failure-asserting idioms. The reviewer remains the ceiling — a bare
+# `let _ = eval_err(x);` with no assertion is gaming, and it reads as gaming.
+if [ "$FAILASSERT_MODE" = "not_applicable" ]; then
+  # Skipped, and said out loud. A silent pass here would be indistinguishable
+  # from the rule being satisfied.
+  warn "failure-assertion rule NOT APPLICABLE to this phase (failure_assert: not_applicable) — the reviewer still judges whether the tests can fail"
+else
+  # Redblue's Error carries a label rather than a Result, so a test that proves
+  # a failure was produced reads `assert_eq!(label(&e), "RuntimeError")` through
+  # a local helper rather than calling is_err() on a Result. Phase-048 blocked on
+  # this with ~10 such assertions (every one documented as "failure asserted" in
+  # its REPORT) and zero recognized strings. Detecting the assertion is what
+  # matters, not which method spells it, so the pattern also accepts a helper
+  # call beside a spelled-out error label: a test cannot buy this by naming a
+  # label in prose, because the label must be quoted inside the matched line.
+  FAILASSERT="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+    | grep -cE '^\+.*(is_err|expect_err|should_panic|eval_err|assert_throws|expect_refusal|assert_stdout_contains|label\(.*\)\s*[,)]|label\(.*==)|Error::(Lexer|Parser|Analyzer|Runtime|Io)|expect .* to fail|^\+[[:space:]]*catch[[:space:]]+error')"
+  if [ "$FAILASSERT" -ge 1 ]; then
+    ok "failure-asserting test present: $FAILASSERT"
+  else
+    bad "no test asserts a failure is produced — mandatory (Rust: is_err()/should_panic; Redblue: try ... catch error)"
+[0m$ [0mgrep -n 'phase-209' -A 40 ../rbops/phases.json | head -80
+4782:      "id": "phase-209",
+4783-      "title": "Expand SSA IR & Native JIT Backend (Full Loops, Unboxed Floats, Calls/Inlining, Windows x86-64)",
+4784-      "severity": "high",
+4785-      "depends_on": [
+4786-        "phase-193"
+4787-      ],
+4788-      "risk": "high",
+4789-      "finding": "src/bytecode/jit.rs currently compiles only exact small-integer ADD/SUB/MUL on Unix x86-64 and falls back to the VM for loops, unboxed floats, function calls, and Windows x86-64. Expanding IR/SRA/JIT coverage is required to reach LuaJIT/V8 dynamic throughput.",
+4790-      "goal": "Extend src/bytecode/ir.rs, src/bytecode/sra.rs, and src/bytecode/jit.rs to JIT-compile full loop control flow, unboxed f64/i64 arithmetic, direct/monomorphic function calls with inlining, and Windows x86-64 ABI trampolines, with verified speedup in docs/PERFORMANCE_HISTORY.md.",
+4791-      "accept": [
+4792-        "Hot integer, float, and direct-call loops execute on the native JIT path with OSR/deopt safety",
+4793-        "scripts/bench_vs_rust.py shows verified speedup on tight_int_loop and call_loop_500k recorded in docs/PERFORMANCE_HISTORY.md",
+4794-        "cargo test and cargo clippy --all-targets -- -D warnings pass cleanly"
+4795-      ],
+4796-      "must_touch": [
+4797-        "src/bytecode/",
+4798-        "tests/",
+4799-        "docs/PERFORMANCE_HISTORY.md"
+4800-      ],
+4801-      "failure_assert": "required",
+4802-      "timeout_min": 120
+4803-    },
+4804-    {
+4805-      "id": "phase-210",
+4806-      "title": "Add AOT Native Machine-Code Backend (rb build --native) Pairing Gradual Typing & Unboxed Specialization",
+4807-      "severity": "high",
+4808-      "depends_on": [
+4809:        "phase-209"
+4810-      ],
+4811-      "risk": "high",
+4812-      "finding": "ROADMAP.md and AGENTS.md slate Milestone 2.0 gradual typing + AOT native compilation to close the remaining gap toward Rust/Go speeds, but no phase after phase-208 scheduled the AOT native backend.",
+4813-      "goal": "Implement rb build --native lowering typed/specialized SSA IR (leveraging phase-166 gradual types and phase-187/209 SRA/specialization) into standalone native executables with unboxed fast paths and runtime fallback.",
+4814-      "accept": [
+4815-        "rb build --native <file.rbl> -o <bin> emits a working native executable that passes all parity tests against rb run",
+4816-        "scripts/bench_vs_rust.py shows measured AOT vs rb run and rustc -O ratios in docs/PERFORMANCE_HISTORY.md",
+4817-        "cargo test and cargo clippy --all-targets -- -D warnings pass cleanly"
+4818-      ],
+4819-      "must_touch": [
+4820-        "src/",
+4821-        "tests/",
+4822-        "docs/PERFORMANCE_HISTORY.md"
+4823-      ],
+4824-      "failure_assert": "required",
+4825-      "timeout_min": 120
+4826-    },
+4827-    {
+4828-      "id": "phase-211",
+4829-      "title": "Add Async/Await Structured Concurrency, Non-Blocking Event Loop, Channels & Mutable Buffers",
+4830-      "severity": "high",
+4831-      "depends_on": [
+4832-        "phase-190",
+4833:        "phase-209"
+4834-      ],
+4835-      "risk": "high",
+4836-      "finding": "src/lexer.rs has no async/await/spawn/channel keywords and List/Record mutations copy on push(), causing list_sum_50k to run 13,117x slower than rustc -O and blocking high-traffic servers.",
+4837-      "goal": "Implement async/await tasks, bounded MPSC channels, non-blocking network/timer event loop integration, and explicit in-place mutable buffers/lists so Redblue handles high-concurrency servers and large traffic without O(N^2) copies.",
+4838-      "accept": [
+4839-        "async to / await / spawn / channel primitives execute cleanly on both interpreter and bytecode VM",
+4840-        "In-place mutable buffer/list append eliminates O(N^2) copying in tight loops",
+4841-        "cargo test and cargo clippy --all-targets -- -D warnings pass cleanly"
+4842-      ],
+4843-      "must_touch": [
+4844-        "src/",
+4845-        "tests/",
+4846-        "SPEC.md"
+4847-      ],
+4848-      "failure_assert": "required",
+4849-      "timeout_min": 120
+4850-    },
+4851-    {
+4852-      "id": "phase-212",
+4853-      "title": "Add OS-Level Windowing, Native Framebuffer/GPU Surface & Input Event Primitives for rbl-gui and rbos",
+4854-      "severity": "high",
+4855-      "depends_on": [
+4856-        "phase-210"
+4857-      ],
+4858-      "risk": "high",
+4859-      "finding": "rbl-gui/gui currently targets TUI, software framebuffer, and WASM command streams because Redblue lacks native OS window creation, surface blit, and pointer/keyboard event stream primitives.",
+4860-      "goal": "Expose native windowing, pixel-surface/GPU present, and non-blocking input event stream primitives (with headless/rbos framebuffer parity and capability checks) so rbl-gui can render OS-level UI.",
+4861-      "accept": [
+[0m$ [0mgit diff --stat HEAD && git diff -- src/bytecode/ir.rs tests/phase_209_jit_expansion_test.rs tests/phase_192_native_jit_test.rs | head -250
+docs/PERFORMANCE_HISTORY.md           |  74 ++++
+ phases/phase-209/REPORT.md            |  70 ++++
+ src/bytecode/ir.rs                    |  15 +-
+ src/bytecode/jit.rs                   | 657 ++++++++++++++++++++++++++++------
+ tests/phase_192_native_jit_test.rs    |   8 +-
+ tests/phase_209_jit_expansion_test.rs | 512 +++++++++++++++++++++++++-
+ 6 files changed, 1191 insertions(+), 145 deletions(-)
+diff --git a/src/bytecode/ir.rs b/src/bytecode/ir.rs
+index c595410..3dd4e58 100644
+--- a/src/bytecode/ir.rs
++++ b/src/bytecode/ir.rs
+@@ -456,15 +456,12 @@ fn lower_block_internal(
+                     });
+                 }
+                 Opcode::DefFunction => {
+-                    let child = block
+-                        .blocks
+-                        .get(instruction.arg as usize)
+-                        .ok_or_else(|| {
+-                            LowerError::Verification(format!(
+-                                "DEF_FUNCTION at offset {offset_u32} names missing block {}",
+-                                instruction.arg
+-                            ))
+-                        })?;
++                    let child = block.blocks.get(instruction.arg as usize).ok_or_else(|| {
++                        LowerError::Verification(format!(
++                            "DEF_FUNCTION at offset {offset_u32} names missing block {}",
++                            instruction.arg
++                        ))
++                    })?;
+                     let result = allocate(&mut next_value);
+                     instructions[block_id].push(IrInstruction {
+                         offset: offset_u32,
+diff --git a/tests/phase_192_native_jit_test.rs b/tests/phase_192_native_jit_test.rs
+index c8b7ad8..796ebd4 100644
+--- a/tests/phase_192_native_jit_test.rs
++++ b/tests/phase_192_native_jit_test.rs
+@@ -947,10 +947,12 @@ fn edge_nested_loop_resets_counter_between_outer_entries() {
+ 
+ #[test]
+ fn edge_boxed_value_limit_is_enforced() {
+-    let source = "set x to 0.1\n\
++    // Floats are recycled unboxed slots, so drive the heap-box table with a
++    // text value created fresh on every loop turn instead of a float.
++    let source = "set text to \"a\"\n\
+          set guard to 0\n\
+-         while x is greater than 0\n\
+-             set x to x + 0.3\n\
++         while guard is less than 100000\n\
++             set text to \"a\" + \"b\"\n\
+              set guard to guard + 1\n\
+          end\n\
+          say guard\n";
+diff --git a/tests/phase_209_jit_expansion_test.rs b/tests/phase_209_jit_expansion_test.rs
+index b365435..386924d 100644
+--- a/tests/phase_209_jit_expansion_test.rs
++++ b/tests/phase_209_jit_expansion_test.rs
+@@ -1,9 +1,13 @@
+ //! Phase 209: expanded SSA IR and native JIT for unboxed floats, direct-call
+ //! inlining, and OSR/deopt safety.
+ 
+-use redblue::bytecode::jit::{compile_chunk_with_backend, BackendKind, JitError};
++use redblue::bytecode::ir::{IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator};
++use redblue::bytecode::jit::{
++    compile_chunk_with_backend, compile_function_with_backend, BackendKind, JitError,
++    MAX_NATIVE_BOXES,
++};
+ use redblue::bytecode::vm::BytecodeVm;
+-use redblue::bytecode::Chunk;
++use redblue::bytecode::{Chunk, Constant, Opcode};
+ use redblue::lexer::Lexer;
+ use redblue::parser;
+ use redblue::{compile_source, run_isolated, Error, Value};
+@@ -46,8 +50,14 @@ fn float_loop_uses_unboxed_f64_fast_path_on_both_backends() {
+          say x\n";
+     let (bytecode_result, bytecode_output) = bytecode_run(source);
+     let (interpreter_result, interpreter_output) = interpreter_run(source);
+-    assert!(bytecode_result.is_ok(), "bytecode must run: {bytecode_result:?}");
+-    assert!(interpreter_result.is_ok(), "interpreter must run: {interpreter_result:?}");
++    assert!(
++        bytecode_result.is_ok(),
++        "bytecode must run: {bytecode_result:?}"
++    );
++    assert!(
++        interpreter_result.is_ok(),
++        "interpreter must run: {interpreter_result:?}"
++    );
+     assert_eq!(bytecode_output, interpreter_output);
+     let chunk = compile(source);
+     for backend in backends() {
+@@ -57,13 +67,20 @@ fn float_loop_uses_unboxed_f64_fast_path_on_both_backends() {
+             .run(&[])
+             .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+         assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+-        assert_eq!(output.value, bytecode_result.as_ref().unwrap().clone(), "{backend:?} value parity");
++        assert_eq!(
++            output.value,
++            bytecode_result.as_ref().unwrap().clone(),
++            "{backend:?} value parity"
++        );
+         assert!(
+             output.stats.float_fast_path_hits > 0,
+             "{backend:?} must execute the unboxed f64 fast path: {:?}",
+             output.stats
+         );
+-        assert_eq!(output.stats.overflow_fallbacks, 0, "{backend:?} float arithmetic must not overflow ints");
++        assert_eq!(
++            output.stats.overflow_fallbacks, 0,
++            "{backend:?} float arithmetic must not overflow ints"
++        );
+         if backend == BackendKind::X86_64Native {
+             assert!(!program.machine_code().is_empty());
+         }
+@@ -80,7 +97,10 @@ fn mixed_int_float_loop_matches_bytecode_and_hits_float_path() {
+          end\n\
+          say x\n";
+     let (bytecode_result, bytecode_output) = bytecode_run(source);
+-    assert!(bytecode_result.is_ok(), "bytecode must run: {bytecode_result:?}");
++    assert!(
++        bytecode_result.is_ok(),
++        "bytecode must run: {bytecode_result:?}"
++    );
+     let chunk = compile(source);
+     for backend in backends() {
+         let program = compile_chunk_with_backend(&chunk, backend)
+@@ -89,7 +109,11 @@ fn mixed_int_float_loop_matches_bytecode_and_hits_float_path() {
+             .run(&[])
+             .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+         assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+-        assert!(output.stats.float_fast_path_hits >= 6, "{backend:?} float hits: {:?}", output.stats);
++        assert!(
++            output.stats.float_fast_path_hits >= 6,
++            "{backend:?} float hits: {:?}",
++            output.stats
++        );
+     }
+ }
+ 
+@@ -106,7 +130,10 @@ fn direct_call_loop_inlines_and_matches_bytecode() {
+          end\n\
+          say total\n";
+     let (bytecode_result, bytecode_output) = bytecode_run(source);
+-    assert!(bytecode_result.is_ok(), "bytecode must run: {bytecode_result:?}");
++    assert!(
++        bytecode_result.is_ok(),
++        "bytecode must run: {bytecode_result:?}"
++    );
+     assert_eq!(bytecode_output, vec!["5000".to_string()]);
+     let chunk = compile(source);
+     for backend in backends() {
+@@ -116,7 +143,11 @@ fn direct_call_loop_inlines_and_matches_bytecode() {
+             .run(&[])
+             .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+         assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+-        assert!(output.stats.int_fast_path_hits > 0, "{backend:?} int hits: {:?}", output.stats);
++        assert!(
++            output.stats.int_fast_path_hits > 0,
++            "{backend:?} int hits: {:?}",
++            output.stats
++        );
+         if backend == BackendKind::X86_64Native {
+             assert!(!program.machine_code().is_empty());
+         }
+@@ -144,10 +175,17 @@ fn edge_float_loop_non_finite_arithmetic_reports_runtime_error() {
+             .expect_err("non-finite float arithmetic must fail instead of producing infinity");
+         match &error {
+             JitError::Runtime(inner) => {
+-                assert!(matches!(inner, Error::Runtime(_, _)), "{backend:?}: {inner:?}");
++                assert!(
++                    matches!(inner, Error::Runtime(_, _)),
++                    "{backend:?}: {inner:?}"
++                );
+                 assert_eq!(inner.label(), "RuntimeError");
+                 assert_eq!(inner.message(), "infinity is not a finite number");
+-                assert_eq!(inner.span(), bytecode_error.span(), "{backend:?} span parity");
++                assert_eq!(
++                    inner.span(),
++                    bytecode_error.span(),
++                    "{backend:?} span parity"
++                );
+             }
+             other => panic!("{backend:?} must surface a runtime error, got {other:?}"),
+         }
+@@ -170,7 +208,10 @@ fn edge_impure_callee_is_refused_before_native_emission() {
+         };
+         match error {
+             JitError::UnsupportedOperation(message) => {
+-                assert!(message.contains("not a pure inlineable function"), "{message}");
++                assert!(
++                    message.contains("not a pure inlineable function"),
++                    "{message}"
++                );
+             }
+             other => panic!("expected UnsupportedOperation, got {other:?}"),
+         }
+@@ -196,11 +237,452 @@ fn edge_osr_float_loop_completes_without_bailout() {
+     let mut osr = BytecodeVm::with_hot_loop_threshold(2);
+     osr.set_echo(false);
+     osr.set_osr_enabled(true);
+-    osr.run(&chunk).unwrap_or_else(|error| panic!("OSR run must succeed: {error}"));
++    osr.run(&chunk)
++        .unwrap_or_else(|error| panic!("OSR run must succeed: {error}"));
+     assert_eq!(osr.take_output(), baseline_output);
+     if BackendKind::native_supported() {
+         assert!(osr.osr_entries() >= 1, "the hot float loop must enter OSR");
+         assert_eq!(osr.osr_bailouts(), 0, "pure float loop must not bail out");
+-        assert!(osr.osr_completions() >= 1, "native OSR must complete the block");
++        assert!(
++            osr.osr_completions() >= 1,
++            "native OSR must complete the block"
++        );
++    }
++}
++
++#[test]
++fn edge_direct_call_value_observation_is_refused() {
++    let source = "to add_one(x)\n\
++             give back x + 1\n\
++         end\n\
++         set f to add_one\n\
++         say 0\n";
++    let chunk = compile(source);
++    for backend in backends() {
++        let error = match compile_chunk_with_backend(&chunk, backend) {
++            Ok(_) => panic!("observing a function value must be refused by {backend:?}"),
++            Err(error) => error,
++        };
++        match error {
++            JitError::UnsupportedOperation(message) => {
++                assert!(
++                    message.contains("observed as a value"),
++                    "{backend:?}: {message}"
++                );
++            }
++            other => panic!("expected UnsupportedOperation from {backend:?}, got {other:?}"),
++        }
++    }
++}
++
++#[test]
++fn edge_multi_block_callee_is_refused_for_inlining() {
++    let source = "to clamp_positive(x)\n\
++             if x is less than 0 then\n\
++                 give back 0\n\
++             end\n\
++             give back x\n\
++         end\n\
++         say clamp_positive(3)\n";
++    let chunk = compile(source);
++    for backend in backends() {
++        let error = match compile_chunk_with_backend(&chunk, backend) {
++            Ok(_) => panic!("a branching callee must be refused by {backend:?}"),
++            Err(error) => error,
++        };
++        match error {
++            JitError::UnsupportedOperation(message) => {
++                assert!(
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n 'IrOp::Call\|fn prepare\|mod native\|ExecutableMemory\|cfg(' src/bytecode/jit.rs | head -100
+86:    /// The Windows x86-64 emitter is kept behind `cfg(windows)` as future
+434:    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+435:    pub(crate) executable: Option<ExecutableMemory>,
+566:                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+570:                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+745:                    IrOp::Call { args, .. } => {
+1047:                IrOp::Call { name, args } => (*name, args.clone()),
+1192:        IrOp::Call { args, .. } | IrOp::LoopSetup { operands: args, .. } => args.clone(),
+1248:                | IrOp::Call { name: constant, .. } => matches_name(*constant),
+1701:            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+1705:            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+1729:            #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+1789:fn prepare(
+1962:                IrOp::Call { name, args } => {
+3159:                IrOp::Call { .. } => {
+3265:#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+3266:mod native {
+3287:    #[cfg(windows)]
+3302:    #[cfg(not(windows))]
+3304:    #[cfg(not(windows))]
+3306:    #[cfg(not(windows))]
+3308:    #[cfg(not(windows))]
+3311:    #[cfg(windows)]
+3313:    #[cfg(windows)]
+3315:    #[cfg(windows)]
+3317:    #[cfg(windows)]
+3320:    pub(crate) struct ExecutableMemory {
+3325:    #[cfg(not(windows))]
+3326:    impl ExecutableMemory {
+3344:            #[cfg(any(
+3353:            #[cfg(not(any(
+3409:    #[cfg(windows)]
+3436:    #[cfg(windows)]
+3437:    impl ExecutableMemory {
+3491:    #[cfg(not(windows))]
+3492:    impl Drop for ExecutableMemory {
+3502:    #[cfg(windows)]
+3503:    impl Drop for ExecutableMemory {
+4001:        #[cfg(windows)]
+4010:        #[cfg(windows)]
+4019:        #[cfg(windows)]
+4027:        #[cfg(windows)]
+4043:                    #[cfg(not(windows))]
+4045:                    #[cfg(windows)]
+4063:                    #[cfg(not(windows))]
+4065:                    #[cfg(windows)]
+4083:                    #[cfg(not(windows))]
+4085:                    #[cfg(windows)]
+4126:    ) -> std::result::Result<(Vec<u8>, ExecutableMemory), JitError> {
+4136:        #[cfg(not(windows))]
+4149:        #[cfg(windows)]
+4263:        #[cfg(windows)]
+4268:        #[cfg(windows)]
+4284:        let executable = ExecutableMemory::new(&code)?;
+4643:            IrOp::Call { .. } => {
+4703:#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+4704:use native::ExecutableMemory;
+4706:#[cfg(test)]
+[0m$ [0msed -n '520,760p' ../rbops/verify.sh
+bad "no test asserts a failure is produced — mandatory (Rust: is_err()/should_panic; Redblue: try ... catch error)"
+  fi
+fi
+
+TEST_POLICY_MODE="$("$JQ" -r --arg p "$PHASE" '.phases[] | select(.id==$p) | .test_policy // "required"' "$PHASES" 2>/dev/null)" || TEST_POLICY_MODE="required"
+[ -n "$TEST_POLICY_MODE" ] || TEST_POLICY_MODE="required"
+if [ "$TEST_POLICY_MODE" = "not_applicable" ]; then
+  warn "test quota and edge_* rule NOT APPLICABLE to this phase (test_policy: not_applicable) — the reviewer still judges documentation and substance"
+else
+  if [ "$NEW_TESTS" -ge "$MIN_RS" ] || [ "$NEW_RB" -ge "$MIN_RB" ]; then
+    ok "test quota met: ${NEW_TESTS} rust / ${NEW_RB} redblue (need ${MIN_RS} or ${MIN_RB})"
+  else
+    bad "test quota not met: ${NEW_TESTS} rust (need ${MIN_RS}) and ${NEW_RB} redblue (need ${MIN_RB}) — see AGENTS.md 3.3"
+  fi
+  [ "$EDGE" -ge 1 ] && ok "edge case test present: $EDGE" \
+    || bad "no test named edge_* — mandatory (Rust: fn edge_foo(); Redblue: test \"edge_foo\")"
+fi
+
+# Same precision rule as the construct scan above: the token must begin the
+# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+
+# --- 6. self-consistency: does the report match reality? --------------------
+step "report honesty"
+if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+  if [ -n "${CLAIM:-}" ]; then
+    # Asymmetric by design. The threat model is FABRICATION: claiming green
+    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+    # that ships bad code — the gate itself measured the real number, so warn
+    # and move on. This distinction once blocked a phase with 59 green tests
+    # over a "0 passing" typo.
+    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+    else
+      ok "reported test count ($CLAIM) matches actual ($REAL)"
+    fi
+  fi
+fi
+
+# --- verdict -----------------------------------------------------------------
+printf '\n'
+if [ "$PREFLIGHT" = "1" ]; then
+  # A preflight PASS is NOT a gate pass, and the exit code says so: 0 means "no
+  # defect found in the cheap half", never "this phase may be marked .done". The
+  # caller (dispatch.sh cmd_run) still runs the full gate after the agent. A
+  # distinct exit code makes it impossible for a preflight to be mistaken for
+  # the real thing by a caller that does not read this banner.
+  if [ "$FAIL" -eq 0 ]; then
+    printf '\033[33m╔══════════════════════════════════════╗\033[0m\n'
+    printf '\033[33m║ PREFLIGHT CLEAN — %-19s ║\033[0m\n' "$PHASE"
+    printf '\033[33m║ diff-based checks only; no build run ║\033[0m\n'
+    printf '\033[33m╚══════════════════════════════════════╝\033[0m\n'
+    exit 0
+  fi
+  printf '\033[31m╔══════════════════════════════════════╗\033[0m\n'
+  printf '\033[31m║ PREFLIGHT FAIL   — %-19s ║\033[0m\n' "$PHASE"
+  printf '\033[31m║ %d diff-based check(s) failed         ║\033[0m\n' "$FAIL"
+  printf '\033[31m╚══════════════════════════════════════╝\033[0m\n'
+  exit 3
+fi
+if [ "$FAIL" -eq 0 ]; then
+  printf '\033[32m╔══════════════════════════════════════╗\033[0m\n'
+  printf '\033[32m║ VERIFY PASS — %-24s ║\033[0m\n' "$PHASE"
+  printf '\033[32m╚══════════════════════════════════════╝\033[0m\n'
+  exit 0
+fi
+printf '\033[31m╔══════════════════════════════════════╗\033[0m\n'
+printf '\033[31m║ VERIFY FAIL — %-24s ║\033[0m\n' "$PHASE"
+printf '\033[31m║ %d check(s) failed                    ║\033[0m\n' "$FAIL"
+printf '\033[31m╚══════════════════════════════════════╝\033[0m\n'
+exit 1
+[0m$ [0mgrep -n 'enum IrOp' -A 140 src/bytecode/ir.rs
+215:pub enum IrOp {
+216-    /// A filler or statement marker; no observable IR effect.
+217-    Nop,
+218-    /// Pushes `constants[arg]`.
+219-    Const(u32),
+220-    /// Reads the named variable.
+221-    Load(u32),
+222-    /// Binds the named variable to a value.
+223-    Store { name: u32, value: ValueId },
+224-    /// Binds a loop header's variable from the active loop sequence.
+225-    StoreLoopVariable(u32),
+226-    /// Releases a named binding after its last use.
+227-    DropBinding(u32),
+228-    /// A binary arithmetic, comparison or membership opcode.
+229-    Binary {
+230-        opcode: Opcode,
+231-        left: ValueId,
+232-        right: ValueId,
+233-    },
+234-    /// A unary `NEG` or `NOT` opcode.
+235-    Unary { opcode: Opcode, operand: ValueId },
+236-    /// A direct function call retained only in the call-aware lowering pass
+237-    /// before direct-call inlining.
+238-    Call { name: u32, args: Vec<ValueId> },
+239-    /// Declares a function value for `DEF_FUNCTION`. `template` indexes the
+240-    /// compile-time function declaration table.
+241-    DefFunction {
+242-        template: u32,
+243-        name: String,
+244-        params: Vec<String>,
+245-    },
+246-    /// Copies one SSA value into a fresh result slot.
+247-    Copy(ValueId),
+248-    /// Discards a stack value.
+249-    Pop(ValueId),
+250-    /// Prints a line to the program output.
+251-    Say(ValueId),
+252-    /// Prints a value in internal form.
+253-    Print(ValueId),
+254-    /// Initializes a loop sequence (`GET_ITER` / `GET_RANGE`).
+255-    LoopSetup {
+256-        opcode: Opcode,
+257-        operands: Vec<ValueId>,
+258-        aux: u32,
+259-    },
+260-    /// Declares a read-only constant binding.
+261-    DeclareConst { name: u32, value: ValueId },
+262-}
+263-
+264-/// How a basic block leaves to another block or returns.
+265-#[derive(Debug, Clone, PartialEq, Eq)]
+266-pub enum IrTerminator {
+267-    /// Unconditional transfer to one block.
+268-    Jump(BlockId),
+269-    /// Pops `condition`: `if_true` when truthy, `if_false` otherwise.
+270-    Branch {
+271-        condition: ValueId,
+272-        if_true: BlockId,
+273-        if_false: BlockId,
+274-    },
+275-    /// Ends the block with an optional value.
+276-    Return(Option<ValueId>),
+277-}
+278-
+279-/// Lowers `block` to verified SSA IR, or explains why it must stay interpreted.
+280-pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, LowerError> {
+281-    lower_block_with_stack_layout(block, constants).map(|(function, _)| function)
+282-}
+283-
+284-/// Lowers `block` to verified SSA IR and records the SSA operand stack
+285-/// immediately before every bytecode instruction.
+286-///
+287-/// The stack layout is used by deoptimization snapshots to reconstruct the
+288-/// bytecode VM's operand stack at the exact instruction a native guard bailed
+289-/// out from. Unreachable instructions keep an empty stack entry.
+290-pub fn lower_block_with_stack_layout(
+291-    block: &Block,
+292-    constants: &[Constant],
+293-) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
+294-    lower_block_internal(block, constants, false)
+295-}
+296-
+297-/// Lowers a block that may contain direct `CALL` instructions, leaving them as
+298-/// [`IrOp::Call`] so the JIT can inline monomorphic targets.
+299-pub fn lower_block_with_calls_with_stack_layout(
+300-    block: &Block,
+301-    constants: &[Constant],
+302-) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
+303-    lower_block_internal(block, constants, true)
+304-}
+305-
+306-fn lower_block_internal(
+307-    block: &Block,
+308-    constants: &[Constant],
+309-    allow_calls: bool,
+310-) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
+311-    let code = &block.code;
+312-    let len = code.len();
+313-    if len > MAX_LOWERED_INSTRUCTIONS {
+314-        return Err(LowerError::TooLarge {
+315-            instructions: len,
+316-            max_instructions: MAX_LOWERED_INSTRUCTIONS,
+317-            blocks: 0,
+318-            max_blocks: MAX_LOWERED_BLOCKS,
+319-        });
+320-    }
+321-    validate_instructions(code, constants, allow_calls)?;
+322-
+323-    let loop_tops = loop_top_stores(code);
+324-    let sites = loop_sites(block);
+325-    let break_targets = break_skip_targets(code, &sites)?;
+326-    let starts = block_starts(code, &break_targets, &sites);
+327-    if starts.len() > MAX_LOWERED_BLOCKS {
+328-        return Err(LowerError::TooLarge {
+329-            instructions: len,
+330-            max_instructions: MAX_LOWERED_INSTRUCTIONS,
+331-            blocks: starts.len(),
+332-            max_blocks: MAX_LOWERED_BLOCKS,
+333-        });
+334-    }
+335-    let block_of = |offset: usize| -> Result<BlockId, LowerError> {
+336-        starts
+337-            .binary_search(&offset)
+338-            .map(|index| index as BlockId)
+339-            .map_err(|_| LowerError::Verification(format!("offset {offset} has no basic block")))
+340-    };
+341-    let block_count = starts.len();
+342-
+343-    let edges = block_edges(code, len, &starts, &break_targets, &block_of)?;
+344-    let depths = stack_depths(code, len, &starts, &loop_tops, &edges, allow_calls)?;
+345-
+346-    let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
+347-    for (from, successors) in edges.iter().enumerate() {
+348-        // Edges from unreachable blocks vanish with them: emitting those
+349-        // blocks empty must not make a live block wait on a dead predecessor.
+350-        if depths[from].is_none() {
+351-            continue;
+352-        }
+353-        for &to in successors {
+354-            let list = &mut predecessors[to as usize];
+355-            if !list.contains(&(from as BlockId)) {
+[0m$ [0mgrep -n 'compile_function\|IrOp::Call' tests/*.rs | head -100
+tests/phase_192_native_jit_test.rs:13:    compile_chunk, compile_chunk_with_backend, compile_function_with_backend, BackendKind,
+tests/phase_192_native_jit_test.rs:294:        let error = match compile_function_with_backend(&bad_constant, &chunk.constants, backend) {
+tests/phase_192_native_jit_test.rs:307:        let error = match compile_function_with_backend(&bad_value, &chunk.constants, backend) {
+tests/phase_192_native_jit_test.rs:337:        match compile_function_with_backend(&bad_phi, &chunk.constants, BackendKind::Portable) {
+tests/phase_192_native_jit_test.rs:510:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:625:            compile_function_with_backend(&function, &constants, backend).unwrap_or_else(|error| {
+tests/phase_192_native_jit_test.rs:1010:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1039:        compile_function_with_backend(&function, &chunk.constants, BackendKind::X86_64Native);
+tests/phase_192_native_jit_test.rs:1040:    let default = compile_function_with_backend(
+tests/phase_192_native_jit_test.rs:1192:        let error = match compile_function_with_backend(&function, &constants, backend) {
+tests/phase_192_native_jit_test.rs:1478:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1486:        let capped = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1532:        compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1543:        let error = match compile_function_with_backend(&permuted, &constants, backend) {
+tests/phase_192_native_jit_test.rs:1802:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1810:        let capped = compile_function_with_backend(&function, &constants, backend)
+tests/phase_209_jit_expansion_test.rs:6:    compile_chunk_with_backend, compile_function_with_backend, BackendKind, JitError,
+tests/phase_209_jit_expansion_test.rs:671:        let program = compile_function_with_backend(&function, &constants, backend)
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1780, limit=270][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=650, limit=180][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=4590, limit=180][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=3090, limit=300][0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '540,720p' tests/phase_209_jit_expansion_test.rs
+let (bytecode_result, _) = bytecode_run(source);
+    let bytecode_error = bytecode_result.expect_err("bytecode must reject text + number");
+    assert_eq!(
+        bytecode_error.span().map(|span| span.line),
+        Some(2),
+        "bytecode error must point at the callee body line"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let error = program
+            .run(&[])
+            .expect_err("type mismatch inside the inlined callee must fail");
+        match &error {
+            JitError::Runtime(inner) => {
+                assert!(
+                    matches!(inner, Error::Runtime(_, _)),
+                    "{backend:?}: {inner:?}"
+                );
+                assert_eq!(inner.label(), bytecode_error.label());
+                assert_eq!(inner.message(), bytecode_error.message());
+                assert_eq!(
+                    inner.span(),
+                    bytecode_error.span(),
+                    "{backend:?} inlined callee span parity"
+                );
+            }
+            other => panic!("{backend:?} must surface a runtime error, got {other:?}"),
+        }
+        assert_eq!(error.label(), bytecode_error.label());
+    }
+}
+
+#[test]
+fn edge_direct_call_two_args_multi_instruction_callee() {
+    let source = "to combine(a, b)\n\
+         give back b * 10 + a\n\
+     end\n\
+     say combine(3, 4)\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert_eq!(bytecode_output, vec!["43".to_string()]);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+    }
+}
+
+#[test]
+fn edge_direct_call_zero_arg_callee_matches_bytecode() {
+    let source = "to answer()\n\
+         give back 40 + 2\n\
+     end\n\
+     say answer()\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert_eq!(bytecode_output, vec!["42".to_string()]);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+    }
+}
+
+#[test]
+fn edge_float_slot_limit_reports_float_limit_not_box_limit() {
+    // Fill every unboxed-float slot with pinned number constants, then force
+    // one more distinct non-integer result. The failure must blame the float
+    // slot table, not the unrelated heap-box table.
+    let mut constants = vec![Constant::Number(0.5); MAX_NATIVE_BOXES];
+    constants[0] = Constant::Number(1.1);
+    let function = IrFunction {
+        name: "main".to_string(),
+        value_count: 3,
+        blocks: vec![IrBlock {
+            id: 0,
+            offset: 0,
+            stack_depth: 0,
+            phis: Vec::new(),
+            instructions: vec![
+                IrInstruction {
+                    offset: 0,
+                    result: Some(0),
+                    op: IrOp::Const(0),
+                },
+                IrInstruction {
+                    offset: 1,
+                    result: Some(1),
+                    op: IrOp::Const(1),
+                },
+                IrInstruction {
+                    offset: 2,
+                    result: Some(2),
+                    op: IrOp::Binary {
+                        opcode: Opcode::Add,
+                        left: 0,
+                        right: 1,
+                    },
+                },
+            ],
+            terminator: IrTerminator::Return(Some(2)),
+        }],
+    };
+    let expected = format!("Native float-slot limit of {MAX_NATIVE_BOXES} reached");
+    for backend in backends() {
+        let program = compile_function_with_backend(&function, &constants, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let error = program
+            .run(&[])
+            .expect_err("an exhausted float-slot table must fail cleanly");
+        match &error {
+            JitError::Runtime(inner) => {
+                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert_eq!(inner.label(), "RuntimeError");
+                assert_eq!(inner.message(), expected);
+            }
+            other => panic!("{backend:?} must surface a float-slot limit, got {other:?}"),
+        }
+        assert_eq!(error.label(), "RuntimeError");
+        assert!(error.is_resource_limit());
+        assert_eq!(error.message(), expected);
+    }
+}
+[0m$ [0msed -n '620,700p' src/bytecode/jit.rs; sed -n '400,590p' src/bytecode/jit.rs
+float_fast_path_hits: state.float_fast_path_hits.max(0) as u64,
+            runtime_calls: state.runtime_calls.max(0) as u64,
+        };
+        Ok(NativeOutput {
+            value,
+            output: std::mem::take(&mut state.output),
+            stats,
+        })
+    }
+
+    /// Rejects an OSR entry whose reachable region reads SSA values defined in
+    /// blocks before the entry. The native value table is zero-initialized at
+    /// OSR entry, so such a value would silently read as `Number(0)`.
+    fn validate_osr_region(
+        &self,
+        entry_block: BlockId,
+        stack_layout: &[Vec<ValueId>],
+    ) -> std::result::Result<(), JitError> {
+        let entry_offset = self
+            .function
+            .blocks
+            .get(entry_block as usize)
+            .map(|block| block.offset)
+            .ok_or_else(|| {
+                JitError::InvalidIr(format!("OSR entry block {entry_block} does not exist"))
+            })?;
+        let mut reachable = vec![false; self.function.blocks.len()];
+        let mut work = vec![entry_block];
+        while let Some(block_id) = work.pop() {
+            let Some(slot) = reachable.get_mut(block_id as usize) else {
+                return Err(JitError::InvalidIr(format!(
+                    "OSR entry region reaches missing block {block_id}"
+                )));
+            };
+            if *slot {
+                continue;
+            }
+            *slot = true;
+            let Some(block) = self.function.blocks.get(block_id as usize) else {
+                return Err(JitError::InvalidIr(format!(
+                    "OSR entry region reaches missing block {block_id}"
+                )));
+            };
+            match &block.terminator {
+                IrTerminator::Jump(target) => work.push(*target),
+                IrTerminator::Branch {
+                    if_true, if_false, ..
+                } => {
+                    work.push(*if_true);
+                    work.push(*if_false);
+                }
+                IrTerminator::Return(_) => {}
+            }
+        }
+
+        let value_count = self.function.value_count as usize;
+        let mut defined = vec![false; value_count];
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            if !reachable[index] {
+                continue;
+            }
+            for phi in &block.phis {
+                let slot = defined.get_mut(phi.result as usize).ok_or_else(|| {
+                    JitError::InvalidIr(format!(
+                        "phi result {} is outside the value table",
+                        phi.result
+                    ))
+                })?;
+                *slot = true;
+            }
+            for instruction in &block.instructions {
+                if let Some(result) = instruction.result {
+                    let slot = defined.get_mut(result as usize).ok_or_else(|| {
+                        JitError::InvalidIr(format!(
+                            "instruction result {result} is outside the value table"
+                        ))
+                    })?;
+                    *slot = true;
+                }
+            }
+        }
+#[derive(Debug)]
+pub struct NativeCallGuard<'a> {
+    session: &'a NativeSession,
+}
+
+impl Drop for NativeCallGuard<'_> {
+    fn drop(&mut self) {
+        let depth = self.session.call_depth.get();
+        self.session.call_depth.set(depth.saturating_sub(1));
+    }
+}
+
+/// A verified function compiled for native or portable execution.
+pub struct NativeProgram {
+    pub(crate) function: IrFunction,
+    pub(crate) constants: Vec<Constant>,
+    pub(crate) var_names: Vec<String>,
+    pub(crate) name_slots: Vec<Option<usize>>,
+    pub(crate) backend: BackendKind,
+    pub(crate) max_phis: usize,
+    pub(crate) machine_code: Vec<u8>,
+    pub(crate) spans: Option<Vec<Span>>,
+    pub(crate) stack_layout: Option<Vec<Vec<ValueId>>>,
+    pub(crate) statement_offsets: BTreeSet<u32>,
+    pub(crate) charge_every_instruction: bool,
+    pub(crate) loop_plan: LoopPlan,
+    pub(crate) max_steps: usize,
+    pub(crate) max_iterations: usize,
+    /// Synthetic inlined-instruction offsets mapped back to their call-site
+    /// bytecode offset for OSR deoptimization snapshots.
+    pub(crate) inline_offsets: BTreeMap<u32, u32>,
+    /// SSA value ids that must stay rooted when a loop header recycles float
+    /// slots, indexed by block id (`None` for blocks without a back edge).
+    pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+    pub(crate) executable: Option<ExecutableMemory>,
+}
+
+impl NativeProgram {
+    /// Which backend this program compiled to.
+    pub fn backend(&self) -> BackendKind {
+        self.backend
+    }
+
+    /// The emitted machine-code bytes, or an empty slice for the portable
+    /// backend.
+    pub fn machine_code(&self) -> &[u8] {
+        &self.machine_code
+    }
+
+    /// The returned SSA value count reserved by this program.
+    pub fn value_count(&self) -> u32 {
+        self.function.value_count
+    }
+
+    /// The step budget charged per source statement and per loop turn.
+    pub fn max_steps(&self) -> usize {
+        self.max_steps
+    }
+
+    /// Sets the native execution step budget for subsequent runs.
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = crate::interpreter::resolve_max_steps_from(Some(max_steps));
+    }
+
+    /// Builder form of [`NativeProgram::set_max_steps`].
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.set_max_steps(max_steps);
+        self
+    }
+
+    /// The per-loop iteration cap enforced for subsequent runs.
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
+    /// Sets the per-loop iteration cap for subsequent runs.
+    pub fn set_max_iterations(&mut self, max_iterations: usize) {
+        self.max_iterations = crate::interpreter::resolve_max_iterations_from(Some(max_iterations));
+    }
+
+    /// Builder form of [`NativeProgram::set_max_iterations`].
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.set_max_iterations(max_iterations);
+        self
+    }
+
+    /// Builder form that sets both the per-loop iteration cap and step budget.
+    pub fn with_limits(mut self, max_iterations: usize, max_steps: usize) -> Self {
+        self.set_max_iterations(max_iterations);
+        self.set_max_steps(max_steps);
+        self
+    }
+
+    /// Runs with a fresh guard session and the given initial bindings.
+    pub fn run(&self, env: &[(String, Value)]) -> std::result::Result<NativeOutput, JitError> {
+        let session = NativeSession::new();
+        self.run_in_session(&session, env)
+    }
+
+    /// Runs under `session`, counting this invocation against its call depth.
+    pub fn run_in_session(
+        &self,
+        session: &NativeSession,
+        env: &[(String, Value)],
+    ) -> std::result::Result<NativeOutput, JitError> {
+        let _guard = session.enter_call(&self.function.name)?;
+        self.execute(env)
+    }
+
+    /// The variable names this program reads and writes.
+    pub fn variable_names(&self) -> &[String] {
+        &self.var_names
+    }
+
+    /// Loop header bytecode offsets in loop-plan index order.
+    pub fn loop_headers(&self) -> &[u32] {
+        &self.loop_plan.headers
+    }
+
+    /// Runs without touching a call-depth session.
+    pub fn execute(&self, env: &[(String, Value)]) -> std::result::Result<NativeOutput, JitError> {
+        let mut state = RuntimeState::from_program(self)?;
+        self.seed_bindings(&mut state, env)?;
+        let mut values = vec![0i64; self.function.value_count as usize + self.max_phis];
+        let result_tag = self.execute_engine(&mut state, &mut values, 0)?;
+        self.finish_output(&mut state, result_tag)
+    }
+
+    fn seed_bindings(
+        &self,
+        state: &mut RuntimeState,
+        env: &[(String, Value)],
+    ) -> std::result::Result<(), JitError> {
+        let binding_span = state.span_for_offset(0);
+        for (slot, name) in self.var_names.iter().enumerate() {
+            if let Some((_, value)) = env.iter().find(|(key, _)| key == name) {
+                let tagged = state.tag_value_at(value.clone(), binding_span);
+                state.var_values[slot] = tagged;
+            }
+        }
+        if let Some(error) = state.error.take() {
+            return Err(JitError::Runtime(error));
+        }
+        Ok(())
+    }
+
+    fn seed_constants(&self, state: &mut RuntimeState, constants: &[String]) {
+        for (slot, name) in self.var_names.iter().enumerate() {
+            if constants.iter().any(|constant| constant == name) {
+                if let Some(flag) = state.constant_flags.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+
+    fn execute_engine(
+        &self,
+        state: &mut RuntimeState,
+        values: &mut [i64],
+        entry_block: BlockId,
+    ) -> std::result::Result<i64, JitError> {
+        match self.backend {
+            BackendKind::Portable => execute_portable(self, state, values, entry_block),
+            BackendKind::X86_64Native => {
+                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+                {
+                    native::execute(self, state, values, entry_block)
+                }
+                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+                {
+                    let _ = (state, values, entry_block);
+                    Err(JitError::UnsupportedPlatform(
+                        "native x86-64 code is not available on this target".to_string(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Collects every bound native variable as a Redblue value, skipping
+    /// variables the native run never touched.
+    fn osr_bindings(
+        &self,
+        state: &RuntimeState,
+        span: Span,
+    ) -> std::result::Result<Vec<(String, Value)>, JitError> {
+        let mut bindings = Vec::new();
+        for (slot, name) in self.var_names.iter().enumerate() {
+            let tag = state.var_values[slot];
+[0m$ [0mgrep -rn "compile_function\|was not inlined\|direct call" tests/ src/bytecode/jit.rs | head -80
+tests/phase_192_native_jit_test.rs:13:    compile_chunk, compile_chunk_with_backend, compile_function_with_backend, BackendKind,
+tests/phase_192_native_jit_test.rs:294:        let error = match compile_function_with_backend(&bad_constant, &chunk.constants, backend) {
+tests/phase_192_native_jit_test.rs:307:        let error = match compile_function_with_backend(&bad_value, &chunk.constants, backend) {
+tests/phase_192_native_jit_test.rs:337:        match compile_function_with_backend(&bad_phi, &chunk.constants, BackendKind::Portable) {
+tests/phase_192_native_jit_test.rs:510:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:625:            compile_function_with_backend(&function, &constants, backend).unwrap_or_else(|error| {
+tests/phase_192_native_jit_test.rs:1010:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1039:        compile_function_with_backend(&function, &chunk.constants, BackendKind::X86_64Native);
+tests/phase_192_native_jit_test.rs:1040:    let default = compile_function_with_backend(
+tests/phase_192_native_jit_test.rs:1192:        let error = match compile_function_with_backend(&function, &constants, backend) {
+tests/phase_192_native_jit_test.rs:1478:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1486:        let capped = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1532:        compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1543:        let error = match compile_function_with_backend(&permuted, &constants, backend) {
+tests/phase_192_native_jit_test.rs:1802:        let program = compile_function_with_backend(&function, &constants, backend)
+tests/phase_192_native_jit_test.rs:1810:        let capped = compile_function_with_backend(&function, &constants, backend)
+tests/phase_209_jit_expansion_test.rs:6:    compile_chunk_with_backend, compile_function_with_backend, BackendKind, JitError,
+tests/phase_209_jit_expansion_test.rs:490:            "inlined direct call must not bail out"
+tests/phase_209_jit_expansion_test.rs:671:        let program = compile_function_with_backend(&function, &constants, backend)
+src/bytecode/jit.rs:1021:/// Inlines direct calls to small single-block pure functions at the IR level.
+src/bytecode/jit.rs:1057:                        "direct call at offset {call_offset} does not name a text constant"
+src/bytecode/jit.rs:1063:                    "direct call to '{callee_name}' at offset {call_offset} has no inlinable declaration"
+src/bytecode/jit.rs:1068:                    "direct call to '{callee_name}' at offset {call_offset} passes {} argument(s), expected {}",
+src/bytecode/jit.rs:1106:/// value is only ever used through inlined direct calls.
+src/bytecode/jit.rs:1143:                    "function declaration '{name}' at offset {} is not used only as a direct call",
+src/bytecode/jit.rs:1275:/// Metadata for the direct call being expanded by [`inline_callee_body`].
+src/bytecode/jit.rs:1615:pub fn compile_function(
+src/bytecode/jit.rs:1619:    compile_function_with_backend(function, constants, default_backend())
+src/bytecode/jit.rs:1631:pub fn compile_function_with_backend(
+src/bytecode/jit.rs:1968:                        "direct call at offset {offset} was not inlined into the native function"
+[0m$ [0mgit log --oneline --all -- src/bytecode/jit.rs | head -20 && git show HEAD:src/bytecode/jit.rs | grep -n 'compile_function_with_backend\|IrOp::Call\|float_values\|recycle_float\|native::compile' | head -50
+a04d0ca rbops: phase-209 checkpoint 1798267709
+9ed16b0 resume phase-209: adopt preserved work
+07e413b rbops: phase-209 (2026-12-26T06:38:45Z)
+01c5f81 fix(jit): allow dead_code on Unix-JIT helper binary_guarded_runtime for Windows -D warnings
+e2d5aeb rbops: phase-193 (2026-12-24T07:14:56Z)
+952b0af fix(jit): qualify IrInstruction to fix Windows unused-import -D warnings error
+8bac684 rbops: phase-193 (2026-12-23T14:01:55Z)
+665b38a rbops: phase-192 (2026-12-23T12:30:02Z)
+93edd2a resume phase-192: adopt preserved work
+a3ae93a rbops: phase-192 (2026-12-23T11:56:17Z)
+1431778 resume phase-192: adopt preserved work
+9a0a90a rbops: phase-192 (2026-12-23T10:21:40Z)
+729:                    IrOp::Call { args, .. } => {
+1004:                IrOp::Call { name, args } => (*name, args.clone()),
+1145:        IrOp::Call { args, .. } | IrOp::LoopSetup { operands: args, .. } => args.clone(),
+1205:                | IrOp::Call { name: constant, .. } => matches_name(*constant),
+1396:    compile_function_with_backend(function, constants, default_backend())
+1408:pub fn compile_function_with_backend(
+1450:                let (machine_code, executable) = native::compile(function, constants, &prepared)?;
+1702:                IrOp::Call { name, args } => {
+2095:        return state.float_values.get((tag >> 3) as usize).copied();
+2124:    /// Base pointer of `float_values`, read by generated code for inline SSE
+2127:    /// Next unused slot in `float_values`; constants reserve the prefix.
+2137:    float_values: Vec<f64>,
+2161:        let float_values = vec![0.0f64; MAX_NATIVE_FLOATS];
+2162:        let float_data = float_values.as_ptr() as *mut f64;
+2179:            float_values,
+2219:                    state.float_values[index] = *number;
+2309:            || index as usize >= self.float_values.len()
+2317:        self.float_values[index as usize] = number;
+2324:        self.float_values.get(slot).copied().ok_or_else(|| {
+2789:                IrOp::Call { .. } => {
+4225:            IrOp::Call { .. } => {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n 'recycle_live\|compute_recycle_live\|rt_recycle\|OFF_FLOAT' src/bytecode/jit.rs
+433:    pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+1449:fn compute_recycle_live_sets(function: &IrFunction) -> Vec<Option<Box<[ValueId]>>> {
+1680:    let recycle_live = compute_recycle_live_sets(function);
+1700:            recycle_live,
+1708:                    native::compile(function, constants, &prepared, &recycle_live)?;
+1725:                    recycle_live,
+1731:                let _ = (prepared, recycle_live, inline_offsets);
+3045:            .recycle_live
+3275:    const OFF_FLOAT_HITS: i32 = 24;
+3276:    const OFF_FLOAT_DATA: i32 = 40;
+3277:    const OFF_FLOAT_COUNT: i32 = 48;
+3278:    const OFF_FLOAT_LIMIT: i32 = 56;
+3279:    const OFF_FLOAT_BASE: i32 = 64;
+3280:    const OFF_FLOAT_FREE_LEN: i32 = 72;
+3281:    const OFF_FLOAT_FREE_DATA: i32 = 80;
+3644:    extern "C" fn rt_recycle(
+4125:        recycle_live: &[Option<Box<[ValueId]>>],
+4180:            if let Some(live) = recycle_live.get(index).and_then(|entry| entry.as_deref()) {
+4182:                emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+4183:                emitter.mov_rm(R15, OFF_FLOAT_BASE, RSI);
+4190:                emitter.call_abs(rt_recycle as *const () as usize);
+4504:                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+4521:                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+4564:                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+4570:                    emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RDX);
+4573:                    emitter.mov_rm(R15, OFF_FLOAT_FREE_DATA, R10);
+4578:                    emitter.add_mem_imm8(R15, OFF_FLOAT_FREE_LEN, 0xFF); // len -= 1
+4582:                    emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+4583:                    emitter.mov_rm(R15, OFF_FLOAT_LIMIT, RSI);
+4586:                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
+4589:                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+4594:                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+[0m$ [0mgit log --oneline -10 --stat -- phases/phase-209/REPORT.md; git diff --numstat HEAD -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs
+539	118	src/bytecode/jit.rs
+497	15	tests/phase_209_jit_expansion_test.rs
+[0m$ [0mgit show --stat a04d0ca --oneline && git show --stat 9ed16b0 --oneline && git diff --stat 01c5f81 -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs tests/phase_192_native_jit_test.rs src/bytecode/mod.rs docs/PERFORMANCE_HISTORY.md && git diff --numstat 01c5f81 -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs tests/phase_192_native_jit_test.rs src/bytecode/mod.rs docs/PERFORMANCE_HISTORY.md
+a04d0ca rbops: phase-209 checkpoint 1798267709
+ src/bytecode/ir.rs                    |  15 +-
+ src/bytecode/jit.rs                   |  60 ++++----
+ tests/phase_209_jit_expansion_test.rs | 270 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 298 insertions(+), 47 deletions(-)
+9ed16b0 resume phase-209: adopt preserved work
+ src/bytecode/ir.rs                    |  104 ++-
+ src/bytecode/jit.rs                   | 1213 ++++++++++++++++++++++++++++++---
+ src/bytecode/mod.rs                   |    2 +-
+ tests/phase_209_jit_expansion_test.rs |  206 ++++++
+ 4 files changed, 1430 insertions(+), 95 deletions(-)
+ docs/PERFORMANCE_HISTORY.md           |   74 ++
+ src/bytecode/ir.rs                    |  101 +-
+ src/bytecode/jit.rs                   | 1674 ++++++++++++++++++++++++++++++---
+ src/bytecode/mod.rs                   |    4 +
+ tests/phase_192_native_jit_test.rs    |    8 +-
+ tests/phase_209_jit_expansion_test.rs |  688 ++++++++++++++
+ 6 files changed, 2432 insertions(+), 117 deletions(-)
+74	0	docs/PERFORMANCE_HISTORY.md
+93	8	src/bytecode/ir.rs
+1568	106	src/bytecode/jit.rs
+4	0	src/bytecode/mod.rs
+5	3	tests/phase_192_native_jit_test.rs
+688	0	tests/phase_209_jit_expansion_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit show 9ed16b0 --stat --oneline | head -10; git show 9ed16b0^ --oneline -1; git diff --numstat 9ed16b0^ -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs src/bytecode/mod.rs tests/phase_192_native_jit_test.rs docs/PERFORMANCE_HISTORY.md
+9ed16b0 resume phase-209: adopt preserved work
+ src/bytecode/ir.rs                    |  104 ++-
+ src/bytecode/jit.rs                   | 1213 ++++++++++++++++++++++++++++++---
+ src/bytecode/mod.rs                   |    2 +-
+ tests/phase_209_jit_expansion_test.rs |  206 ++++++
+ 4 files changed, 1430 insertions(+), 95 deletions(-)
+38395b4 fix(progress): ignore cancelled queue runs in rotation check and label runner-time waste
+diff --git a/scripts/ecosystem_progress.py b/scripts/ecosystem_progress.py
+index ba46689..3abfbc1 100644
+--- a/scripts/ecosystem_progress.py
++++ b/scripts/ecosystem_progress.py
+@@ -600,7 +600,7 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
+     """Verify 1-worker workflow termination on quota, API key rotation, and whether rotated keys load quota."""
+     p = subprocess.run(
+         ["gh", "run", "list", "-R", repo, "-w", "worker.yml", "--status", "completed",
+-         "--limit", str(max_runs), "--json", "databaseId,status,conclusion,createdAt,updatedAt"],
++         "--limit", str(max(25, max_runs * 5)), "--json", "databaseId,status,conclusion,createdAt,updatedAt"],
+         capture_output=True, text=True,
+     )
+     out: dict[str, Any] = {
+@@ -621,7 +621,11 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
+     if p.returncode != 0 or not p.stdout.strip():
+         return out
+     try:
+-        runs = json.loads(p.stdout)[:max_runs]
++        all_runs = json.loads(p.stdout)
++        runs = [
++            r for r in all_runs
++            if not (r.get("conclusion") == "cancelled" and _duration_secs(r.get("createdAt"), r.get("updatedAt")) < 120)
++        ][:max_runs]
+     except Exception:
+         return out
+     if not runs:
+@@ -1246,8 +1250,9 @@ def main() -> int:
+         delta_info["failed_runs_this_window"] = win_failed
+         delta_info["cancelled_runs_this_window"] = win_cancelled
+         delta_info["timed_out_runs_this_window"] = win_timed_out
++        delta_info["total_runner_time_this_window"] = _fmt_secs(win_wasted_secs + win_success_secs)
+         if delta_info.get("window_summary"):
+-            delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} ({win_waste_pct}% waste)"
++            delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} runner-time of {_fmt_secs(win_wasted_secs + win_success_secs)} total ({win_waste_pct}% waste)"
+     rbos_mk = f_rbos_mk.result()
+     rbos_gi = f_rbos_gi.result()
+     model_incidents: dict[str, Any] = {}
+74	0	docs/PERFORMANCE_HISTORY.md
+93	8	src/bytecode/ir.rs
+1568	106	src/bytecode/jit.rs
+1	1	src/bytecode/mod.rs
+5	3	tests/phase_192_native_jit_test.rs
+688	0	tests/phase_209_jit_expansion_test.rs
+[0m$ [0mgit show --stat --oneline 07e413b | head -30; git log --oneline --decorate -8; git show --stat --oneline 01c5f81 | head -20; git merge-base HEAD 07e413b; git diff --numstat 07e413b -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs src/bytecode/mod.rs tests/phase_192_native_jit_test.rs docs/PERFORMANCE_HISTORY.md; git diff --numstat 07e413b^ -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs | head
+07e413b rbops: phase-209 (2026-12-26T06:38:45Z)
+ src/bytecode/ir.rs                    |  104 ++-
+ src/bytecode/jit.rs                   | 1213 ++++++++++++++++++++++++++++++---
+ src/bytecode/mod.rs                   |    2 +-
+ tests/phase_209_jit_expansion_test.rs |  206 ++++++
+ 4 files changed, 1430 insertions(+), 95 deletions(-)
+9ed16b0 (HEAD -> main) resume phase-209: adopt preserved work
+38395b4 (origin/main, origin/HEAD) fix(progress): ignore cancelled queue runs in rotation check and label runner-time waste
+af8b012 feat(progress,ops): track ide/gui/os window+totals, stop WID>max_workers retriggers & update AGENTS.md
+63b4188 fix(ci,ops): remove stale SHA in unreviewed_work_ack_test, fix auditor conflict & cap ide/gui to 6 workers
+5512c8e feat(progress): record last 10 executed workflow runs per repo and add rbl-ide/rbl-os
+c7e5c78 fix(sync): indent rb_ide and rb_gui blocks inside want()
+5ce3319 chore(ops): stop legacy authorss81/rbos-ops workflows, skip model fallback on quota & update AGENTS.md
+a64ff52 fix(sync): indent rbos block inside want('rbos')
+01c5f81 fix(jit): allow dead_code on Unix-JIT helper binary_guarded_runtime for Windows -D warnings
+ src/bytecode/jit.rs | 1 +
+ 1 file changed, 1 insertion(+)
+38395b4ebdfb808f47a2eceb96e7bbd2c263c7cd
+74	0	docs/PERFORMANCE_HISTORY.md
+6	9	src/bytecode/ir.rs
+539	118	src/bytecode/jit.rs
+5	3	tests/phase_192_native_jit_test.rs
+497	15	tests/phase_209_jit_expansion_test.rs
+1568	106	src/bytecode/jit.rs
+688	0	tests/phase_209_jit_expansion_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --numstat 38395b4 -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs src/bytecode/mod.rs tests/phase_192_native_jit_test.rs docs/PERFORMANCE_HISTORY.md; git status --short
+74	0	docs/PERFORMANCE_HISTORY.md
+93	8	src/bytecode/ir.rs
+1568	106	src/bytecode/jit.rs
+1	1	src/bytecode/mod.rs
+5	3	tests/phase_192_native_jit_test.rs
+688	0	tests/phase_209_jit_expansion_test.rs
+ M docs/PERFORMANCE_HISTORY.md
+ A phases/phase-209/REPORT.md
+ M src/bytecode/ir.rs
+ M src/bytecode/jit.rs
+ M tests/phase_192_native_jit_test.rs
+ M tests/phase_209_jit_expansion_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1090,1140p' src/bytecode/ir.rs; sed -n '1279,1450p' src/bytecode/ir.rs
+IrTerminator::Return(_) => {}
+        }
+    }
+    for list in &mut predecessors {
+        list.sort_unstable();
+    }
+    for list in &mut successors {
+        list.sort_unstable();
+    }
+
+    #[derive(Clone, Copy)]
+    struct DefSite {
+        block: usize,
+        position: usize,
+    }
+
+    let definition_sites: usize = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block.phis.len()
+                + block
+                    .instructions
+                    .iter()
+                    .filter(|instruction| {
+                        matches!(
+                            instruction.op,
+                            IrOp::Const(_)
+                                | IrOp::Load(_)
+                                | IrOp::DefFunction { .. }
+                                | IrOp::Copy(_)
+                                | IrOp::Binary { .. }
+                                | IrOp::Unary { .. }
+                                | IrOp::Call { .. }
+                        )
+                    })
+                    .count()
+        })
+        .sum();
+    if function.value_count as usize > definition_sites {
+        return Err(LowerError::Verification(format!(
+            "value_count {} exceeds the {definition_sites} definition site(s) in the function",
+            function.value_count
+        )));
+    }
+    let mut definitions: Vec<Option<DefSite>> = vec![None; function.value_count as usize];
+    let mut define = |value: ValueId, block: usize, position: usize| -> Result<(), LowerError> {
+        let slot = definitions.get_mut(value as usize).ok_or_else(|| {
+            LowerError::Verification(format!(
+                "value {value} is past value_count {}",
+                function.value_count
+    immediate_dominator[0] = Some(0);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in rpo_order.iter().skip(1) {
+            let mut new_dominator = None;
+            for &pred in &predecessors[block] {
+                let pred = pred as usize;
+                if rpo_number[pred] == usize::MAX || immediate_dominator[pred].is_none() {
+                    continue;
+                }
+                new_dominator = Some(match new_dominator {
+                    None => pred,
+                    Some(current) => intersect(pred, current, &immediate_dominator, &rpo_number),
+                });
+            }
+            if let Some(new_dominator) = new_dominator {
+                if immediate_dominator[block] != Some(new_dominator) {
+                    immediate_dominator[block] = Some(new_dominator);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // Build the dominator tree and assign DFS entry/exit times so dominance
+    // queries are O(1): `a` dominates `b` iff `a`'s interval contains `b`'s.
+    let mut dominator_children: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    for (block, dominator) in immediate_dominator.iter().enumerate().skip(1) {
+        if let Some(parent) = *dominator {
+            dominator_children[parent].push(block);
+        }
+    }
+    let mut entry = vec![0usize; block_count];
+    let mut exit = vec![0usize; block_count];
+    let mut timer = 0usize;
+    let mut dominator_dfs: Vec<(usize, usize)> = vec![(0, 0)];
+    entry[0] = timer;
+    timer += 1;
+    while let Some((block, next_child)) = dominator_dfs.last_mut() {
+        let block = *block;
+        if let Some(&child) = dominator_children[block].get(*next_child) {
+            *next_child += 1;
+            entry[child] = timer;
+            timer += 1;
+            dominator_dfs.push((child, 0));
+        } else {
+            exit[block] = timer;
+            dominator_dfs.pop();
+        }
+    }
+    let dominates = |a: usize, b: usize| -> bool {
+        rpo_number[a] != usize::MAX
+            && rpo_number[b] != usize::MAX
+            && entry[a] <= entry[b]
+            && exit[b] <= exit[a]
+    };
+
+    let definition_of = |value: ValueId| -> Result<DefSite, LowerError> {
+        definitions
+            .get(value as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| LowerError::Verification(format!("use of undefined value {value}")))
+    };
+    let check_use = |value: ValueId,
+                     block: usize,
+                     position: usize,
+                     is_phi_input: bool|
+     -> Result<(), LowerError> {
+        let definition = definition_of(value)?;
+        if is_phi_input {
+            if definition.block != block && !dominates(definition.block, block) {
+                return Err(LowerError::Verification(format!(
+                    "value {value} is defined in block {} which does not dominate predecessor \
+                     block {block}",
+                    definition.block
+                )));
+            }
+            return Ok(());
+        }
+        if definition.block == block {
+            if definition.position >= position {
+                return Err(LowerError::Verification(format!(
+                    "value {value} is used before its definition in block {block}"
+                )));
+            }
+        } else if !dominates(definition.block, block) {
+            return Err(LowerError::Verification(format!(
+                "value {value} is defined in block {} which does not dominate block {block}",
+                definition.block
+            )));
+        }
+        Ok(())
+    };
+
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            for &(pred, value) in &phi.inputs {
+                check_use(value, pred as usize, usize::MAX, true)?;
+            }
+        }
+        for (position, instruction) in block.instructions.iter().enumerate() {
+            let position = position + 1;
+            let uses: Vec<ValueId> = match &instruction.op {
+                IrOp::Nop
+                | IrOp::Const(_)
+                | IrOp::Load(_)
+                | IrOp::DefFunction { .. }
+                | IrOp::StoreLoopVariable(_)
+                | IrOp::DropBinding(_) => Vec::new(),
+                IrOp::Copy(value) => vec![*value],
+                IrOp::Store { value, .. } => vec![*value],
+                IrOp::Binary { left, right, .. } => vec![*left, *right],
+                IrOp::Unary { operand, .. } => vec![*operand],
+                IrOp::Call { args, .. } => args.clone(),
+                IrOp::Pop(value)
+                | IrOp::Say(value)
+                | IrOp::Print(value)
+                | IrOp::DeclareConst { value, .. } => vec![*value],
+                IrOp::LoopSetup { operands, .. } => operands.clone(),
+            };
+            for value in uses {
+                check_use(value, block_index, position, false)?;
+            }
+        }
+        let terminator_position = block.instructions.len() + 1;
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } => {
+                check_use(*condition, block_index, terminator_position, false)?;
+            }
+            IrTerminator::Return(Some(value)) => {
+                check_use(*value, block_index, terminator_position, false)?;
+            }
+            IrTerminator::Return(None) => {}
+        }
+    }
+
+    Ok(())
+}
+[0m$ [0msed -n '1,120p' tests/phase_209_jit_expansion_test.rs
+//! Phase 209: expanded SSA IR and native JIT for unboxed floats, direct-call
+//! inlining, and OSR/deopt safety.
+
+use redblue::bytecode::ir::{IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator};
+use redblue::bytecode::jit::{
+    compile_chunk_with_backend, compile_function_with_backend, BackendKind, JitError,
+    MAX_NATIVE_BOXES,
+};
+use redblue::bytecode::vm::BytecodeVm;
+use redblue::bytecode::{Chunk, Constant, Opcode};
+use redblue::lexer::Lexer;
+use redblue::parser;
+use redblue::{compile_source, run_isolated, Error, Value};
+
+fn compile(source: &str) -> Chunk {
+    compile_source(source).unwrap_or_else(|error| panic!("{source:?} must compile: {error}"))
+}
+
+fn backends() -> Vec<BackendKind> {
+    let mut backends = vec![BackendKind::Portable];
+    if BackendKind::native_supported() {
+        backends.insert(0, BackendKind::X86_64Native);
+    }
+    backends
+}
+
+fn bytecode_run(source: &str) -> (Result<Value, Error>, Vec<String>) {
+    let chunk = compile(source);
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let result = vm.run(&chunk);
+    (result, vm.take_output())
+}
+
+fn interpreter_run(source: &str) -> (Result<Value, Error>, Vec<String>) {
+    let tokens = Lexer::tokenize(source).unwrap_or_else(|error| panic!("lex failed: {error}"));
+    let program = parser::parse(tokens).unwrap_or_else(|error| panic!("parse failed: {error}"));
+    let (mut vm, result) = run_isolated(&program);
+    (result, vm.take_output())
+}
+
+#[test]
+fn float_loop_uses_unboxed_f64_fast_path_on_both_backends() {
+    let source = "set x to 0.1\n\
+         set i to 0\n\
+         while i is less than 10\n\
+             set x to x + 0.3\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    let (interpreter_result, interpreter_output) = interpreter_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert!(
+        interpreter_result.is_ok(),
+        "interpreter must run: {interpreter_result:?}"
+    );
+    assert_eq!(bytecode_output, interpreter_output);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+        assert!(
+            output.stats.float_fast_path_hits > 0,
+            "{backend:?} must execute the unboxed f64 fast path: {:?}",
+            output.stats
+        );
+        assert_eq!(
+            output.stats.overflow_fallbacks, 0,
+            "{backend:?} float arithmetic must not overflow ints"
+        );
+        if backend == BackendKind::X86_64Native {
+            assert!(!program.machine_code().is_empty());
+        }
+    }
+}
+
+#[test]
+fn mixed_int_float_loop_matches_bytecode_and_hits_float_path() {
+    let source = "set x to 0.5\n\
+         set i to 0\n\
+         while i is less than 6\n\
+             set x to i + x\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert!(
+            output.stats.float_fast_path_hits >= 6,
+            "{backend:?} float hits: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+[0m$ [0msed -n '1420,1510p' src/bytecode/jit.rs; sed -n '3020,3075p' src/bytecode/jit.rs; sed -n '3620,3685p' src/bytecode/jit.rs
+return_line = line;
+            }
+            IrOp::Pop(_) => {}
+            _ => return None,
+        }
+    }
+    let mapped_return = *map.get(&returned)?;
+    if let Some(expected) = site.result {
+        if mapped_return != expected {
+            emit.push(
+                &mut out,
+                site,
+                return_line,
+                Some(expected),
+                IrOp::Copy(mapped_return),
+            );
+        }
+    }
+    Some(out)
+}
+
+/// Computes the SSA values that must stay rooted when each loop header
+/// recycles unboxed float slots.
+///
+/// A float slot is only reused after every variable binding, every live SSA
+/// value, and the constant pool have been scanned for tags that still point at
+/// it. Only blocks that are the target of a back edge (loop headers) need a
+/// live set: executing a loop is the only way a run can allocate an unbounded
+/// number of float values.
+fn compute_recycle_live_sets(function: &IrFunction) -> Vec<Option<Box<[ValueId]>>> {
+    let block_count = function.blocks.len();
+    let mut loop_headers = BTreeSet::new();
+    for block in &function.blocks {
+        let mut mark_edge = |target: BlockId| {
+            if target <= block.id && (target as usize) < block_count {
+                loop_headers.insert(target);
+            }
+        };
+        match &block.terminator {
+            IrTerminator::Jump(target) => mark_edge(*target),
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                mark_edge(*if_true);
+                mark_edge(*if_false);
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+    if loop_headers.is_empty() {
+        return vec![None; block_count];
+    }
+
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    let mut upward_uses: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            defs[block_index].insert(phi.result);
+        }
+        for instruction in &block.instructions {
+            for operand in ir_op_operands(&instruction.op) {
+                if !defs[block_index].contains(&operand) {
+                    upward_uses[block_index].insert(operand);
+                }
+            }
+            if let Some(result) = instruction.result {
+                defs[block_index].insert(result);
+            }
+        }
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } => {
+                if !defs[block_index].contains(condition) {
+                    upward_uses[block_index].insert(*condition);
+                }
+            }
+            IrTerminator::Return(Some(value)) => {
+                if !defs[block_index].contains(value) {
+                    upward_uses[block_index].insert(*value);
+                }
+            }
+            IrTerminator::Return(None) => {}
+        }
+    }
+
+    let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    loop {
+        let mut changed = false;
+        for block_index in (0..block_count).rev() {
+            let block = &function.blocks[block_index];
+            let mut live_out: BTreeSet<ValueId> = BTreeSet::new();
+        copies.push(phi.result);
+    }
+    for (index, result) in copies.into_iter().enumerate() {
+        let value = values[scratch_base + index];
+        let slot = values
+            .get_mut(result as usize)
+            .ok_or_else(|| JitError::InvalidIr(format!("phi result {result} is out of range")))?;
+        *slot = value;
+    }
+    Ok(())
+}
+
+fn execute_portable(
+    program: &NativeProgram,
+    state: &mut RuntimeState,
+    values: &mut [i64],
+    entry_block: BlockId,
+) -> std::result::Result<i64, JitError> {
+    let function = &program.function;
+    let mut current_block: BlockId = entry_block;
+    loop {
+        let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
+            JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
+        })?;
+        if let Some(live) = program
+            .recycle_live
+            .get(current_block as usize)
+            .and_then(|entry| entry.as_deref())
+        {
+            state.recycle_float_slots(values, live);
+        }
+        if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
+            let span = state.span_for_offset(block.offset);
+            loop_turn_runtime(state, loop_index as u32, span);
+            if state.error_flag != 0 {
+                return Ok(0);
+            }
+        }
+        for instruction in &block.instructions {
+            let span = state.span_for_offset(instruction.offset);
+            if program.charge_every_instruction
+                || program.statement_offsets.contains(&instruction.offset)
+            {
+                charge_step_runtime(state, span);
+                if state.error_flag != 0 {
+                    return Ok(0);
+                }
+            }
+            match &instruction.op {
+                IrOp::Nop | IrOp::Pop(_) => {}
+                IrOp::Const(index) => {
+                    let tag = *state.constants.get(*index as usize).ok_or_else(|| {
+                        JitError::InvalidIr(format!("constant {index} is out of range"))
+                    })?;
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = tag;
+            unknown_var_runtime(state, slot, span)
+        })
+    }
+
+    extern "C" fn rt_step(offset: u32, ctx: *mut RuntimeState) -> i64 {
+        ffi_guard(ctx, offset, charge_step_runtime)
+    }
+
+    extern "C" fn rt_loop_turn(loop_index: u32, offset: u32, ctx: *mut RuntimeState) -> i64 {
+        ffi_guard(ctx, offset, |state, span| {
+            loop_turn_runtime(state, loop_index, span)
+        })
+    }
+
+    extern "C" fn rt_loop_reset(loop_index: u32, ctx: *mut RuntimeState) -> i64 {
+        if ctx.is_null() {
+            return 0;
+        }
+        // SAFETY: generated code passes the live RuntimeState pointer it was
+        // invoked with; no Rust reference aliases it across the call.
+        let state = unsafe { &mut *ctx };
+        loop_reset_runtime(state, loop_index)
+    }
+
+    extern "C" fn rt_recycle(
+        values: *mut i64,
+        live: *const u32,
+        live_len: usize,
+        ctx: *mut RuntimeState,
+    ) -> i64 {
+        if ctx.is_null() || values.is_null() || (live.is_null() && live_len != 0) {
+            return 0;
+        }
+        // SAFETY: generated code passes the live values table and a static
+        // list of value ids produced by liveness analysis for this program.
+        let state = unsafe { &mut *ctx };
+        let values = unsafe { std::slice::from_raw_parts(values, state.value_capacity) };
+        let live = if live_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(live, live_len) }
+        };
+        state.recycle_float_slots(values, live);
+        0
+    }
+
+    extern "C" fn rt_return_offset(offset: u32, ctx: *mut RuntimeState) -> i64 {
+        if ctx.is_null() {
+            return 0;
+        }
+        // SAFETY: generated code passes the live RuntimeState pointer it was
+        // invoked with; no Rust reference aliases it across the call.
+        let state = unsafe { &mut *ctx };
+        state.return_offset = Some(offset);
+        0
+    }
+
+    struct Patch {
+        at: usize,
+        label: usize,
+    }
+
+    struct Emitter {
+        bytes: Vec<u8>,
+        labels: Vec<Option<usize>>,
+        patches: Vec<Patch>,
+[0m$ [0msed -n '4480,4605p' src/bytecode/jit.rs
+emitter.mov_rr(RSI, RAX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(left_is_int);
+                    let right_is_int = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x85, right_is_int);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(right_is_int);
+
+                    // Convert both operands to XMM0/XMM1 as unboxed `f64`.
+                    let left_float = emitter.new_label();
+                    let left_done = emitter.new_label();
+                    emitter.test_ri32(RAX, 1);
+                    emitter.jcc_label(0x84, left_float);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM0, RSI);
+                    emitter.jmp_label(left_done);
+                    emitter.bind(left_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM0, R10, 0);
+                    emitter.bind(left_done);
+
+                    let right_float = emitter.new_label();
+                    let right_done = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x84, right_float);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM1, RSI);
+                    emitter.jmp_label(right_done);
+                    emitter.bind(right_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM1, R10, 0);
+                    emitter.bind(right_done);
+
+                    match op_id {
+                        0 => emitter.sse_binary(0x58, XMM0, XMM1),
+                        1 => emitter.sse_binary(0x5C, XMM0, XMM1),
+                        _ => emitter.sse_binary(0x59, XMM0, XMM1),
+                    }
+
+                    // A non-finite result must take the runtime path so the
+                    // exact `Error::Runtime` message and span are produced.
+                    emitter.movq_gpr_xmm(R10, XMM0);
+                    emitter.mov_ri(R8, 0x7ff0_0000_0000_0000_u64 as i64);
+                    emitter.mov_rr(R9, R10);
+                    emitter.and_rr(R9, R8);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x84, runtime_fallback);
+
+                    // Encode an exact safe integer result inline, like
+                    // `tag_value_at`, so long loops do not consume float slots
+                    // for values that are integers.
+                    let allocate_float = emitter.new_label();
+                    emitter.mov_ri(R8, i64::MIN);
+                    emitter.cmp_rr(R10, R8);
+                    emitter.jcc_label(0x84, allocate_float); // -0.0 keeps its sign
+                    emitter.cvttsd2si(R9, XMM0);
+                    emitter.cvtsi2sd(XMM1, R9);
+                    emitter.ucomisd(XMM0, XMM1);
+                    emitter.jcc_label(0x85, allocate_float); // not integral
+                    emitter.mov_ri(R8, MAX_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8F, allocate_float);
+                    emitter.mov_ri(R8, MIN_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8C, allocate_float);
+                    emitter.mov_rr(RAX, R9);
+                    emitter.shl_ri(RAX, 1);
+                    emitter.or_ri8(RAX, 1);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(allocate_float);
+                    let allocate_new = emitter.new_label();
+                    let have_float_slot = emitter.new_label();
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RDX);
+                    emitter.test_rr(RDX, RDX);
+                    emitter.jcc_label(0x84, allocate_new); // jz: free stack empty
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.mov_rm(R10, -8, RDX);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_FREE_LEN, 0xFF); // len -= 1
+                    emitter.jmp_label(have_float_slot);
+
+                    emitter.bind(allocate_new);
+                    emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                    emitter.mov_rm(R15, OFF_FLOAT_LIMIT, RSI);
+                    emitter.cmp_rr(RDX, RSI);
+                    emitter.jcc_label(0x8D, runtime_fallback); // jge cap
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
+
+                    emitter.bind(have_float_slot);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_mem_xmm(R10, 0, XMM0);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.mov_rr(RAX, RDX);
+                    emitter.shl_ri(RAX, 3);
+                    emitter.or_ri8(RAX, TAG_FLOAT as u8);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(guarded_fallback);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '300,380p' tests/phase_209_jit_expansion_test.rs; grep -n 'recycle\|float' docs/PERFORMANCE_HISTORY.md | tail -30
+other => panic!("expected UnsupportedOperation from {backend:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn edge_negative_fractional_float_loop_matches_bytecode() {
+    let source = "set x to -0.75\n\
+         set i to 0\n\
+         while i is less than 5\n\
+             set x to x - 0.25\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert!(
+            output.stats.float_fast_path_hits > 0,
+            "{backend:?} negative float loop must use the f64 fast path: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+fn edge_zero_iteration_float_loop_has_no_float_fast_path_hits() {
+    let source = "set x to 0.5\n\
+         set i to 0\n\
+         while i is less than 0\n\
+             set x to x + 0.25\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert_eq!(bytecode_output, vec!["0.5".to_string()]);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.stats.float_fast_path_hits, 0,
+            "{backend:?} must not execute the loop body: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+fn edge_float_loop_integer_results_match_bytecode() {
+    let source = "set x to 0.5\n\
+         set i to 0\n\
+         while i is less than 4\n\
+             set x to x + 1\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+30:| **176** | *SIMD Vectorization (AVX2/NEON)*| Matrix dot products, vector addition, array filters | *Pending S17* | *Pending S17* | Target: $\ge 8.0\times$ | Target: $+87.5\%$ | Exact 64-bit float precision |
+36:| **209** | *Expanded SSA IR & Native JIT (unboxed f64/i64, inlined calls, full loops)* | `tight_int_loop` (1M iterations) and `call_loop_500k` (500k direct calls) through bytecode VM / portable IR / x86-64 native JIT (debug, same machine) | Native hit `Native boxed-value limit of 65536 reached` before finishing; portable 1335.04 ms / 709.44 ms; bytecode 5013.57 ms / 4579.83 ms | Native 524.44 ms / 270.01 ms (3-run medians) | **$2.55\times$ / $2.63\times$ vs portable; $9.56\times$ / $16.96\times$ vs bytecode** | tight int **+60.7%** vs portable / **+89.5%** vs bytecode; call loop **+61.9%** vs portable / **+94.1%** vs bytecode | Outputs `499999500000` and `500000` match bytecode/interpreter on both backends; 19 `phase_209_jit_expansion_test` tests green; unboxed bool + recycled float slots keep long int/float/call loops under the 65,536 cap |
+110:  discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless. See
+599:  one-element matrix tests; float results are plain `f64` operations with the
+800:  recycled at loop headers from a liveness root set (variable bindings, live
+801:  SSA values, and the constant pool), so long float loops reuse a bounded slot
+803:  a float-slot limit error rather than a boxed-value one. Inlined callee
+830:  70,000-iteration float loop now also completes on both backends by recycling
+831:  float slots at the loop header; before recycling it exhausted the 65,536
+832:  monotonic float-slot table around iteration 65,536.
+845:  pins unboxed float paths, mixed int/float loops, direct-call inlining on
+847:  long int, float, and inlined-call loops over the 65,536 slot budget, inlined
+848:  callee runtime error span parity, OSR float/direct-call completion,
+849:  non-finite float runtime errors, the float-slot limit message when slots are
+852:  (boxed-value limit re-pinned with fresh text boxing rather than float slots)
+[0m$ [0mgrep -n 'edge_long\|while\|MAX_NATIVE_BOXES\|float_slot' tests/phase_209_jit_expansion_test.rs | head -100; sed -n '380,540p' tests/phase_209_jit_expansion_test.rs
+7:    MAX_NATIVE_BOXES,
+46:         while i is less than 10\n\
+94:         while i is less than 6\n\
+127:         while i is less than 5000\n\
+161:         while i is less than 1100\n\
+225:         while i is less than 8\n\
+309:         while i is less than 5\n\
+339:         while i is less than 0\n\
+370:         while i is less than 4\n\
+397:fn edge_long_int_loop_exceeds_native_box_budget_without_exhausting_it() {
+400:         while i < 70000\n\
+428:fn edge_long_inlined_call_loop_exceeds_native_box_budget_without_exhausting_it() {
+434:         while i < 70000\n\
+463:         while i is less than 200\n\
+500:fn edge_long_float_loop_exceeds_native_box_budget_without_exhausting_it() {
+503:         while i < 70000\n\
+631:fn edge_float_slot_limit_reports_float_limit_not_box_limit() {
+635:    let mut constants = vec![Constant::Number(0.5); MAX_NATIVE_BOXES];
+669:    let expected = format!("Native float-slot limit of {MAX_NATIVE_BOXES} reached");
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert!(
+            output.stats.float_fast_path_hits > 0,
+            "{backend:?} mixed integer/float loop must use the fast path: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+fn edge_long_int_loop_exceeds_native_box_budget_without_exhausting_it() {
+    let source = "set total to 0\n\
+         set i to 0\n\
+         while i < 70000\n\
+             set total to total + i\n\
+             set i to i + 1\n\
+         end\n\
+         say total\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert_eq!(bytecode_output, vec!["2449965000".to_string()]);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program.run(&[]).unwrap_or_else(|error| {
+            panic!("{backend:?} long int loop must not exhaust the box budget: {error}")
+        });
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert!(
+            output.stats.int_fast_path_hits > 0,
+            "{backend:?} long int loop must use the int fast path: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+fn edge_long_inlined_call_loop_exceeds_native_box_budget_without_exhausting_it() {
+    let source = "to add_one(x)\n\
+             give back x + 1\n\
+         end\n\
+         set total to 0\n\
+         set i to 0\n\
+         while i < 70000\n\
+             set total to add_one(total)\n\
+             set i to i + 1\n\
+         end\n\
+         say total\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    assert_eq!(bytecode_output, vec!["70000".to_string()]);
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program.run(&[]).unwrap_or_else(|error| {
+            panic!("{backend:?} long inlined call loop must not exhaust the box budget: {error}")
+        });
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+    }
+}
+
+#[test]
+fn edge_osr_direct_call_loop_inlines_and_completes_natively() {
+    let source = "to add_one(x)\n\
+             give back x + 1\n\
+         end\n\
+         set total to 0\n\
+         set i to 0\n\
+         while i is less than 200\n\
+             set total to add_one(total)\n\
+             set i to i + 1\n\
+         end\n\
+         say total\n";
+    let chunk = compile(source);
+    let mut baseline = BytecodeVm::new();
+    baseline.set_echo(false);
+    baseline
+        .run(&chunk)
+        .unwrap_or_else(|error| panic!("baseline must run: {error}"));
+    let baseline_output = baseline.take_output();
+    assert_eq!(baseline_output, vec!["200".to_string()]);
+    let mut osr = BytecodeVm::with_hot_loop_threshold(2);
+    osr.set_echo(false);
+    osr.set_osr_enabled(true);
+    osr.run(&chunk)
+        .unwrap_or_else(|error| panic!("OSR direct-call run must succeed: {error}"));
+    assert_eq!(osr.take_output(), baseline_output);
+    if BackendKind::native_supported() {
+        assert!(
+            osr.osr_entries() >= 1,
+            "the hot direct-call loop must enter OSR"
+        );
+        assert_eq!(
+            osr.osr_bailouts(),
+            0,
+            "inlined direct call must not bail out"
+        );
+        assert!(
+            osr.osr_completions() >= 1,
+            "native OSR must complete the direct-call block"
+        );
+    }
+}
+
+#[test]
+fn edge_long_float_loop_exceeds_native_box_budget_without_exhausting_it() {
+    let source = "set x to 0.1\n\
+         set i to 0\n\
+         while i < 70000\n\
+             set x to x + 0.3\n\
+             set i to i + 1\n\
+         end\n\
+         say x\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program.run(&[]).unwrap_or_else(|error| {
+            panic!("{backend:?} long float loop must recycle float slots: {error}")
+        });
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+        assert!(
+            output.stats.float_fast_path_hits > 0,
+            "{backend:?} long float loop must use the unboxed f64 path: {:?}",
+            output.stats
+        );
+    }
+}
+
+#[test]
+fn edge_inlined_callee_runtime_error_reports_callee_span() {
+    let source = "to add_one(x)\n\
+         give back x + 1\n\
+     end\n\
+     say add_one(\"a\")\n";
+    let (bytecode_result, _) = bytecode_run(source);
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n 'float_limit\|float_base\|float_count\|float_free_len\|float_recycle' src/bytecode/jit.rs
+2396:    float_count: i64,
+2398:    float_limit: i64,
+2401:    float_base: i64,
+2403:    float_free_len: i64,
+2458:            float_count: reserved_constants as i64,
+2459:            float_limit: MAX_NATIVE_FLOATS as i64,
+2460:            float_base: reserved_constants as i64,
+2461:            float_free_len: 0,
+2601:        let index = if self.float_free_len > 0 {
+2602:            let position = (self.float_free_len - 1) as usize;
+2604:            self.float_free_len -= 1;
+2607:            let index = self.float_count;
+2608:            let limit = self.float_limit;
+2616:            self.float_count = index + 1;
+2633:        if self.float_count <= self.float_base {
+2664:        let base = self.float_base.max(0) as usize;
+2665:        let count = (self.float_count.max(0) as usize).min(mark_len);
+2677:        self.float_free_len = free_len as i64;
+[0m$ [0mgrep -n 'any(unix, windows)' -n src/bytecode/jit.rs; grep -n 'cfg(windows)\|cfg(not(windows))' src/bytecode/jit.rs
+434:    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+566:                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+570:                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+1701:            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+1705:            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+1729:            #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+3265:#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+4703:#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+86:    /// The Windows x86-64 emitter is kept behind `cfg(windows)` as future
+3287:    #[cfg(windows)]
+3302:    #[cfg(not(windows))]
+3304:    #[cfg(not(windows))]
+3306:    #[cfg(not(windows))]
+3308:    #[cfg(not(windows))]
+3311:    #[cfg(windows)]
+3313:    #[cfg(windows)]
+3315:    #[cfg(windows)]
+3317:    #[cfg(windows)]
+3325:    #[cfg(not(windows))]
+3409:    #[cfg(windows)]
+3436:    #[cfg(windows)]
+3491:    #[cfg(not(windows))]
+3502:    #[cfg(windows)]
+4001:        #[cfg(windows)]
+4010:        #[cfg(windows)]
+4019:        #[cfg(windows)]
+4027:        #[cfg(windows)]
+4043:                    #[cfg(not(windows))]
+4045:                    #[cfg(windows)]
+4063:                    #[cfg(not(windows))]
+4065:                    #[cfg(windows)]
+4083:                    #[cfg(not(windows))]
+4085:                    #[cfg(windows)]
+4136:        #[cfg(not(windows))]
+4149:        #[cfg(windows)]
+4263:        #[cfg(windows)]
+4268:        #[cfg(windows)]
+[0m$ [0msed -n '3800,3920p' src/bytecode/jit.rs
+self.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+        }
+
+        fn test_rr(&mut self, left: u8, right: u8) {
+            self.push(Self::rex_w(right, left));
+            self.push(0x85);
+            self.push(0xC0 | ((right & 7) << 3) | (left & 7));
+        }
+
+        fn test_eax_eax(&mut self) {
+            self.push(0x85);
+            self.push(0xC0);
+        }
+
+        fn test_ri32(&mut self, reg: u8, immediate: i32) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0xF7);
+            self.push(0xC0 | (reg & 7)); // /0: test r/m64, imm32
+            self.push_i32(immediate);
+        }
+
+        fn cmp_rr(&mut self, left: u8, right: u8) {
+            self.push(Self::rex_w(right, left));
+            self.push(0x39);
+            self.push(0xC0 | ((right & 7) << 3) | (left & 7));
+        }
+
+        fn cmp_ri32(&mut self, reg: u8, immediate: i32) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0x81);
+            self.push(0xF8 | (reg & 7));
+            self.push_i32(immediate);
+        }
+
+        fn sar_ri(&mut self, reg: u8, shift: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0xC1);
+            self.push(0xF8 | (reg & 7));
+            self.push(shift);
+        }
+
+        fn or_ri8(&mut self, reg: u8, immediate: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0x83);
+            self.push(0xC8 | (reg & 7));
+            self.push(immediate);
+        }
+
+        fn and_ri8(&mut self, reg: u8, immediate: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0x83);
+            self.push(0xE0 | (reg & 7));
+            self.push(immediate);
+        }
+
+        fn shl_ri(&mut self, reg: u8, shift: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0xC1);
+            self.push(0xE0 | (reg & 7));
+            self.push(shift);
+        }
+
+        fn rex_rb(reg_field: u8, rm_field: u8) -> Option<u8> {
+            let rex =
+                0x40 | if reg_field >= 8 { 0x04 } else { 0 } | if rm_field >= 8 { 0x01 } else { 0 };
+            Some(rex).filter(|byte| *byte != 0x40)
+        }
+
+        /// Scalar double SSE2 arithmetic (`addsd`/`subsd`/`mulsd`).
+        fn sse_binary(&mut self, opcode: u8, dst: u8, src: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(dst, src) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(opcode);
+            self.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+        }
+
+        fn movsd_xmm_mem(&mut self, xmm: u8, base: u8, displacement: i32) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x10);
+            self.push(0x80 | ((xmm & 7) << 3) | (base & 7));
+            self.push_i32(displacement);
+        }
+
+        fn movsd_mem_xmm(&mut self, base: u8, displacement: i32, xmm: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x11);
+[0m$ [0mgrep -n 'fn jcc_label\|fn cmp_rr\|fn test_rr\|enum Jcc\|0x8E\|0x8C\|0x85' src/bytecode/jit.rs | head -60
+3803:        fn test_rr(&mut self, left: u8, right: u8) {
+3805:            self.push(0x85);
+3810:            self.push(0x85);
+3825:        fn cmp_rr(&mut self, left: u8, right: u8) {
+3984:        fn jcc_label(&mut self, condition: u8, label: usize) {
+4185:                emitter.jcc_label(0x8E, skip_recycle); // jle: no dynamic floats
+4346:        emitter.jcc_label(0x85, *error_label); // jnz
+4380:                emitter.jcc_label(0x85, ok); // jne
+4464:                    emitter.jcc_label(0x8C, overflow); // jl
+4479:                    emitter.jcc_label(0x85, left_is_int);
+4483:                    emitter.jcc_label(0x85, guarded_fallback);
+4487:                    emitter.jcc_label(0x85, right_is_int);
+4491:                    emitter.jcc_label(0x85, guarded_fallback);
+4554:                    emitter.jcc_label(0x85, allocate_float); // not integral
+4560:                    emitter.jcc_label(0x8C, allocate_float);
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -430,9 +430,9 @@
+     pub(crate) inline_offsets: BTreeMap<u32, u32>,
+     /// SSA value ids that must stay rooted when a loop header recycles float
+     /// slots, indexed by block id (`None` for blocks without a back edge).
+     pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+-    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++    #[cfg(all(unix, target_arch = "x86_64"))]
+     pub(crate) executable: Option<ExecutableMemory>,
+ }
+ 
+ impl NativeProgram {
+@@ -562,9 +562,9 @@
+     ) -> std::result::Result<i64, JitError> {
+         match self.backend {
+             BackendKind::Portable => execute_portable(self, state, values, entry_block),
+             BackendKind::X86_64Native => {
+-                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++                #[cfg(all(unix, target_arch = "x86_64"))]
+                 {
+                     native::execute(self, state, values, entry_block)
+                 }
+                 #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+@@ -1697,13 +1697,13 @@
+             max_steps,
+             max_iterations,
+             inline_offsets,
+             recycle_live,
+-            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++            #[cfg(all(unix, target_arch = "x86_64"))]
+             executable: None,
+         }),
+         BackendKind::X86_64Native => {
+-            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++            #[cfg(all(unix, target_arch = "x86_64"))]
+             {
+                 let (machine_code, executable) =
+                     native::compile(function, constants, &prepared, &recycle_live)?;
+                 Ok(NativeProgram {
+@@ -3261,9 +3261,9 @@
+ // ---------------------------------------------------------------------------
+ // x86-64 native emitter, executable page, and C-ABI trampolines
+ // ---------------------------------------------------------------------------
+ 
+-#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++#[cfg(all(unix, target_arch = "x86_64"))]
+ mod native {
+     use super::*;
+     use std::ffi::c_void;
+     use std::ptr;
+@@ -4699,9 +4699,9 @@
+             })
+     }
+ }
+ 
+-#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
++#[cfg(all(unix, target_arch = "x86_64"))]
+ use native::ExecutableMemory;
+ 
+ #[cfg(test)]
+ mod tests {
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -566,9 +566,9 @@
+                 #[cfg(all(unix, target_arch = "x86_64"))]
+                 {
+                     native::execute(self, state, values, entry_block)
+                 }
+-                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
++                #[cfg(not(all(unix, target_arch = "x86_64")))]
+                 {
+                     let _ = (state, values, entry_block);
+                     Err(JitError::UnsupportedPlatform(
+                         "native x86-64 code is not available on this target".to_string(),
+@@ -1725,9 +1725,9 @@
+                     recycle_live,
+                     executable: Some(executable),
+                 })
+             }
+-            #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
++            #[cfg(not(all(unix, target_arch = "x86_64")))]
+             {
+                 let _ = (prepared, recycle_live, inline_offsets);
+                 Err(JitError::UnsupportedPlatform(
+                     "native x86-64 code is not available on this target".to_string(),
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -1627,13 +1627,27 @@
+     }
+ }
+ 
+ /// Compiles a verified IR function with an explicitly selected backend.
++///
++/// The direct-call inliner only runs for source-backed lowering through
++/// [`compile_block`] / [`compile_chunk_with_backend`]. A hand-built IR function
++/// that still contains [`IrOp::Call`] is rejected here rather than reaching the
++/// backend without having gone through inlining.
+ pub fn compile_function_with_backend(
+     function: &IrFunction,
+     constants: &[Constant],
+     backend: BackendKind,
+ ) -> std::result::Result<NativeProgram, JitError> {
++    for block in &function.blocks {
++        for instruction in &block.instructions {
++            if matches!(instruction.op, IrOp::Call { .. }) {
++                return Err(JitError::UnsupportedOperation(
++                    "lower through compile_block/compile_chunk for call inlining".to_string(),
++                ));
++            }
++        }
++    }
+     compile_internal(function, constants, backend, CompileSource::none())
+ }
+ 
+ /// Source-level metadata attached to a compiled function when it comes from a
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -54,8 +54,14 @@
+ /// Mask selecting the low-bit tag class of a runtime value.
+ const TAG_FLOAT_MASK: i64 = 7;
+ /// Largest number of unboxed float slots a native program may reserve.
+ const MAX_NATIVE_FLOATS: usize = MAX_NATIVE_BOXES;
++/// Initial unboxed-float capacity added beyond the constant prefix, and the
++/// minimum lazy-growth chunk allocated on first dynamic float creation.
++const FLOAT_SLOT_RESERVE: usize = 256;
++/// Number of new dynamic float slots that must be allocated before a loop
++/// header retries liveness-based slot recycling.
++const FLOAT_RECYCLE_BATCH: i64 = 64;
+ /// Largest integer exactly representable in a Redblue `f64` (`2^53`).
+ const MAX_SAFE_INT: i64 = 1 << 53;
+ /// Smallest integer exactly representable in a Redblue `f64` (`-2^53`).
+ const MIN_SAFE_INT: i64 = -(1 << 53);
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -2422,8 +2422,10 @@
+     /// Number of slots available on the recycled float free stack.
+     float_free_len: i64,
+     /// Base pointer of the fixed-size recycled float slot stack.
+     float_free_data: *mut i64,
++    /// Dynamic float-slot count at which a loop header should attempt recycle.
++    float_recycle_at: i64,
+     error: Option<Error>,
+     trap: Option<TrapKind>,
+     output: Vec<String>,
+     output_bytes: usize,
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -3300,8 +3300,9 @@
+     const OFF_FLOAT_LIMIT: i32 = 56;
+     const OFF_FLOAT_BASE: i32 = 64;
+     const OFF_FLOAT_FREE_LEN: i32 = 72;
+     const OFF_FLOAT_FREE_DATA: i32 = 80;
++    const OFF_FLOAT_RECYCLE_AT: i32 = 88;
+ 
+     const RAX: u8 = 0;
+     const RCX: u8 = 1;
+     const RDX: u8 = 2;
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -2463,26 +2463,49 @@
+ }
+ 
+ impl RuntimeState {
+     fn from_program(program: &NativeProgram) -> std::result::Result<Self, JitError> {
+-        let float_values = vec![0.0f64; MAX_NATIVE_FLOATS];
+-        let float_data = float_values.as_ptr() as *mut f64;
+-        let mut float_free_slots = vec![0i64; MAX_NATIVE_FLOATS];
++        let float_const_slots = program
++            .constants
++            .iter()
++            .enumerate()
++            .fold(0usize, |slots, (index, constant)| {
++                if let Constant::Number(number) = constant {
++                    if index < MAX_NATIVE_FLOATS
++                        && number.is_finite()
++                        && exact_tag_int(*number).is_none()
++                    {
++                        return slots.max(index + 1);
++                    }
++                }
++                slots
++            });
++        let initial_float_capacity = if float_const_slots == 0 {
++            0
++        } else {
++            float_const_slots
++                .saturating_add(FLOAT_SLOT_RESERVE)
++                .min(MAX_NATIVE_FLOATS)
++        };
++        let mut float_values = vec![0.0f64; initial_float_capacity];
++        let float_data = float_values.as_mut_ptr();
++        let mut float_free_slots = vec![0i64; initial_float_capacity];
+         let float_free_data = float_free_slots.as_mut_ptr();
+-        let float_mark = vec![0u32; MAX_NATIVE_FLOATS];
+-        let reserved_constants = program.constants.len().min(MAX_NATIVE_FLOATS);
++        let float_mark = vec![0u32; initial_float_capacity];
+         let mut state = Self {
+             error_flag: 0,
+             int_fast_path_hits: 0,
+             overflow_fallbacks: 0,
+             float_fast_path_hits: 0,
+             runtime_calls: 0,
+             float_data,
+-            float_count: reserved_constants as i64,
+-            float_limit: MAX_NATIVE_FLOATS as i64,
+-            float_base: reserved_constants as i64,
++            float_count: float_const_slots as i64,
++            float_limit: initial_float_capacity as i64,
++            float_base: float_const_slots as i64,
+             float_free_len: 0,
+             float_free_data,
++            float_recycle_at: (float_const_slots as i64 + FLOAT_RECYCLE_BATCH)
++                .min(MAX_NATIVE_FLOATS as i64),
+             error: None,
+             trap: None,
+             output: Vec::new(),
+             output_bytes: 0,
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -2634,8 +2634,35 @@
+         self.boxes.push(boxed);
+         pointer
+     }
+ 
++    /// Grows the unboxed float tables lazily up to [`MAX_NATIVE_FLOATS`] and
++    /// refreshes the pointers read by generated SSE code.
++    fn ensure_float_capacity(&mut self, needed: usize) -> bool {
++        if needed > MAX_NATIVE_FLOATS {
++            return false;
++        }
++        if needed <= self.float_values.len() {
++            return true;
++        }
++        let current = self.float_values.len();
++        let target = current
++            .saturating_mul(2)
++            .max(needed)
++            .max(FLOAT_SLOT_RESERVE)
++            .min(MAX_NATIVE_FLOATS);
++        if target < needed {
++            return false;
++        }
++        self.float_values.resize(target, 0.0);
++        self.float_free_slots.resize(target, 0);
++        self.float_mark.resize(target, 0);
++        self.float_data = self.float_values.as_mut_ptr();
++        self.float_free_data = self.float_free_slots.as_mut_ptr();
++        self.float_limit = target as i64;
++        true
++    }
++
+     /// Reserves an unboxed `f64` slot and returns its tag.
+     ///
+     /// Loop headers recycle slots that are no longer reachable from variable
+     /// bindings, live SSA values, or the constant pool, so a long-running loop
+@@ -2649,16 +2676,22 @@
+             self.float_free_len -= 1;
+             slot
+         } else {
+             let index = self.float_count;
+-            let limit = self.float_limit;
+-            if index < 0 || index >= limit || index as usize >= self.float_values.len() {
++            if index < 0 || index as usize >= MAX_NATIVE_FLOATS {
+                 self.set_error(Error::Limit(
+                     format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                     span,
+                 ));
+                 return TAG_NOTHING;
+             }
++            if !self.ensure_float_capacity(index as usize + 1) {
++                self.set_error(Error::Limit(
++                    format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
++                    span,
++                ));
++                return TAG_NOTHING;
++            }
+             self.float_count = index + 1;
+             index
+         };
+         if index < 0 || index as usize >= self.float_values.len() {
+@@ -2671,8 +2704,25 @@
+         self.float_values[index as usize] = number;
+         (index << 3) | TAG_FLOAT
+     }
+ 
++    /// Whether a loop header should rebuild the float free stack now.
++    ///
++    /// Recycling is deferred while the free stack still has reusable slots and
++    /// until the dynamic slot count has grown past the next watermark, instead
++    /// of rescanning every binding and live SSA value on every loop turn.
++    fn should_recycle_float_slots(&self) -> bool {
++        self.float_count > self.float_base
++            && self.float_free_len == 0
++            && self.float_count >= self.float_recycle_at
++    }
++
++    fn maybe_recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
++        if self.should_recycle_float_slots() {
++            self.recycle_float_slots(values, live);
++        }
++    }
++
+     /// Rebuilds the float free stack from slots no longer referenced by a
+     /// variable binding, a live SSA value, or the constant pool.
+     fn recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
+         if self.float_count <= self.float_base {
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -2769,8 +2769,12 @@
+                 }
+             }
+         }
+         self.float_free_len = free_len as i64;
++        self.float_recycle_at = self
++            .float_count
++            .saturating_add(FLOAT_RECYCLE_BATCH)
++            .min(MAX_NATIVE_FLOATS as i64);
+     }
+ 
+     fn float_at(&self, tag: i64, span: Span) -> RedblueResult<f64> {
+         let slot = (tag >> 3) as usize;
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -3144,9 +3144,9 @@
+             .recycle_live
+             .get(current_block as usize)
+             .and_then(|entry| entry.as_deref())
+         {
+-            state.recycle_float_slots(values, live);
++            state.maybe_recycle_float_slots(values, live);
+         }
+         if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
+             let span = state.span_for_offset(block.offset);
+             loop_turn_runtime(state, loop_index as u32, span);
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -3758,9 +3758,9 @@
+             &[][..]
+         } else {
+             unsafe { std::slice::from_raw_parts(live, live_len) }
+         };
+-        state.recycle_float_slots(values, live);
++        state.maybe_recycle_float_slots(values, live);
+         0
+     }
+ 
+     extern "C" fn rt_return_offset(offset: u32, ctx: *mut RuntimeState) -> i64 {
+
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -4282,8 +4282,14 @@
+                 emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                 emitter.mov_rm(R15, OFF_FLOAT_BASE, RSI);
+                 emitter.cmp_rr(RDX, RSI);
+                 emitter.jcc_label(0x8E, skip_recycle); // jle: no dynamic floats
++                emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RSI);
++                emitter.test_rr(RSI, RSI);
++                emitter.jcc_label(0x85, skip_recycle); // jnz: free slots remain
++                emitter.mov_rm(R15, OFF_FLOAT_RECYCLE_AT, RSI);
++                emitter.cmp_rr(RDX, RSI);
++                emitter.jcc_label(0x8C, skip_recycle); // jl: below watermark
+                 emitter.mov_arg_rr(0, RBX);
+                 emitter.mov_arg_ri(1, live.as_ptr() as usize as i64);
+                 emitter.mov_arg_ri(2, live.len() as i64);
+                 emitter.mov_arg_rr(3, R15);
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_209_jit_expansion_test.rs
+Index: tests/phase_209_jit_expansion_test.rs
+===================================================================
+--- tests/phase_209_jit_expansion_test.rs
++++ tests/phase_209_jit_expansion_test.rs
+@@ -1,11 +1,13 @@
+ //! Phase 209: expanded SSA IR and native JIT for unboxed floats, direct-call
+ //! inlining, and OSR/deopt safety.
+ 
+-use redblue::bytecode::ir::{IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator};
++use redblue::bytecode::ir::{
++    verify_function, IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator,
++};
+ use redblue::bytecode::jit::{
+-    compile_chunk_with_backend, compile_function_with_backend, BackendKind, JitError,
+-    MAX_NATIVE_BOXES,
++    compile_chunk_with_backend, compile_function, compile_function_with_backend, BackendKind,
++    JitError, MAX_NATIVE_BOXES,
+ };
+ use redblue::bytecode::vm::BytecodeVm;
+ use redblue::bytecode::{Chunk, Constant, Opcode};
+ use redblue::lexer::Lexer;
+
+[0m← [0mEdit tests/phase_209_jit_expansion_test.rs
+Index: tests/phase_209_jit_expansion_test.rs
+===================================================================
+--- tests/phase_209_jit_expansion_test.rs
++++ tests/phase_209_jit_expansion_test.rs
+@@ -277,8 +277,52 @@
+     }
+ }
+ 
+ #[test]
++fn edge_public_compile_function_rejects_uninlined_call() {
++    let constants = vec![Constant::Text("helper".to_string())];
++    let function = IrFunction {
++        name: "main".to_string(),
++        value_count: 1,
++        blocks: vec![IrBlock {
++            id: 0,
++            offset: 0,
++            stack_depth: 0,
++            phis: Vec::new(),
++            instructions: vec![IrInstruction {
++                offset: 0,
++                result: Some(0),
++                op: IrOp::Call {
++                    name: 0,
++                    args: Vec::new(),
++                },
++            }],
++            terminator: IrTerminator::Return(Some(0)),
++        }],
++    };
++    verify_function(&function).expect("retained Call IR must still verify");
++    let expected = "lower through compile_block/compile_chunk for call inlining";
++    for backend in backends() {
++        let error = compile_function_with_backend(&function, &constants, backend)
++            .expect_err("public IR compilation must reject an uninlined Call");
++        match error {
++            JitError::UnsupportedOperation(message) => {
++                assert!(message.contains(expected), "{backend:?}: {message}");
++            }
++            other => panic!("expected UnsupportedOperation from {backend:?}, got {other:?}"),
++        }
++    }
++    let error = compile_function(&function, &constants)
++        .expect_err("default compile_function must reject an uninlined Call");
++    match error {
++        JitError::UnsupportedOperation(message) => {
++            assert!(message.contains(expected), "{message}");
++        }
++        other => panic!("expected UnsupportedOperation from default backend, got {other:?}"),
++    }
++}
++
++#[test]
+ fn edge_multi_block_callee_is_refused_for_inlining() {
+     let source = "to clamp_positive(x)\n\
+              if x is less than 0 then\n\
+                  give back 0\n\
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all && cargo test --test phase_209_jit_expansion_test
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0277][0m[1m: `NativeProgram` doesn't implement `std::fmt::Debug`[0m
+   [1m[94m--> [0mtests/phase_209_jit_expansion_test.rs:306:14
+    [1m[94m|[0m
+[1m[94m306[0m [1m[94m|[0m             .expect_err("public IR compilation must reject an uninlined Call");
+    [1m[94m|[0m              [1m[91m^^^^^^^^^^[0m [1m[91mthe trait `std::fmt::Debug` is not implemented for `NativeProgram`[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: required by a bound in `std::result::Result::<T, E>::expect_err`
+   [1m[94m--> [0m/rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/result.rs:1292:4
+
+[1m[91merror[E0277][0m[1m: `NativeProgram` doesn't implement `std::fmt::Debug`[0m
+   [1m[94m--> [0mtests/phase_209_jit_expansion_test.rs:315:10
+    [1m[94m|[0m
+[1m[94m315[0m [1m[94m|[0m         .expect_err("default compile_function must reject an uninlined Call");
+    [1m[94m|[0m          [1m[91m^^^^^^^^^^[0m [1m[91mthe trait `std::fmt::Debug` is not implemented for `NativeProgram`[0m
+    [1m[94m|[0m
+[1m[92mnote[0m: required by a bound in `std::result::Result::<T, E>::expect_err`
+   [1m[94m--> [0m/rustc/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25/library/core/src/result.rs:1292:4
+
+[1mFor more information about this error, try `rustc --explain E0277`.[0m
+[1m[91merror[0m: could not compile `redblue` (test "phase_209_jit_expansion_test") due to 2 previous errors
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_209_jit_expansion_test.rs
+Index: tests/phase_209_jit_expansion_test.rs
+===================================================================
+--- tests/phase_209_jit_expansion_test.rs
++++ tests/phase_209_jit_expansion_test.rs
+@@ -301,19 +301,23 @@
+     };
+     verify_function(&function).expect("retained Call IR must still verify");
+     let expected = "lower through compile_block/compile_chunk for call inlining";
+     for backend in backends() {
+-        let error = compile_function_with_backend(&function, &constants, backend)
+-            .expect_err("public IR compilation must reject an uninlined Call");
++        let error = match compile_function_with_backend(&function, &constants, backend) {
++            Ok(_) => panic!("{backend:?} must reject an uninlined Call"),
++            Err(error) => error,
++        };
+         match error {
+             JitError::UnsupportedOperation(message) => {
+                 assert!(message.contains(expected), "{backend:?}: {message}");
+             }
+             other => panic!("expected UnsupportedOperation from {backend:?}, got {other:?}"),
+         }
+     }
+-    let error = compile_function(&function, &constants)
+-        .expect_err("default compile_function must reject an uninlined Call");
++    let error = match compile_function(&function, &constants) {
++        Ok(_) => panic!("default compile_function must reject an uninlined Call"),
++        Err(error) => error,
++    };
+     match error {
+         JitError::UnsupportedOperation(message) => {
+             assert!(message.contains(expected), "{message}");
+         }
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all && cargo test --test phase_209_jit_expansion_test
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 6.72s
+[1m[92m     Running[0m tests/phase_209_jit_expansion_test.rs (target/debug/build/redblue/43b9fcda2f72bfec/out/phase_209_jit_expansion_test-43b9fcda2f72bfec)
+
+running 20 tests
+test edge_direct_call_value_observation_is_refused ... ok
+test edge_direct_call_zero_arg_callee_matches_bytecode ... ok
+test edge_direct_call_two_args_multi_instruction_callee ... ok
+test edge_float_loop_integer_results_match_bytecode ... ok
+test edge_impure_callee_is_refused_before_native_emission ... ok
+test edge_inlined_callee_runtime_error_reports_callee_span ... ok
+test edge_float_loop_non_finite_arithmetic_reports_runtime_error ... ok
+test edge_float_slot_limit_reports_float_limit_not_box_limit ... ok
+test direct_call_loop_inlines_and_matches_bytecode ... ok
+test edge_multi_block_callee_is_refused_for_inlining ... ok
+test edge_negative_fractional_float_loop_matches_bytecode ... ok
+test edge_osr_direct_call_loop_inlines_and_completes_natively ... ok
+test edge_osr_float_loop_completes_without_bailout ... ok
+test edge_public_compile_function_rejects_uninlined_call ... ok
+test edge_zero_iteration_float_loop_has_no_float_fast_path_hits ... ok
+3.0999999999999996
+test float_loop_uses_unboxed_f64_fast_path_on_both_backends ... ok
+test mixed_int_float_loop_matches_bytecode_and_hits_float_path ... ok
+test edge_long_float_loop_exceeds_native_box_budget_without_exhausting_it ... ok
+test edge_long_int_loop_exceeds_native_box_budget_without_exhausting_it ... ok
+test edge_long_inlined_call_loop_exceeds_native_box_budget_without_exhausting_it ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n 'RuntimeState {' src/bytecode/jit.rs; grep -n 'any(unix, windows)' src/bytecode/jit.rs || true; grep -n 'Windows x86-64\|Win64' src/bytecode/jit.rs | head -20
+2406:struct RuntimeState {
+2465:impl RuntimeState {
+92:    /// The Windows x86-64 emitter is kept behind `cfg(windows)` as future
+4252:            // Win64 passes values/vars/constants/state in rcx, rdx, r8, r9 and
+4264:            emitter.sub_rsp_imm8(32); // reserve Win64 shadow space
+[0m$ [0mgit diff --stat HEAD; git diff --numstat 38395b4 -- docs/PERFORMANCE_HISTORY.md src/bytecode/ir.rs src/bytecode/jit.rs src/bytecode/mod.rs tests/phase_192_native_jit_test.rs tests/phase_209_jit_expansion_test.rs phases/phase-209/REPORT.md
+docs/PERFORMANCE_HISTORY.md           |  74 ++++
+ phases/phase-209/REPORT.md            |  70 +++
+ src/bytecode/ir.rs                    |  15 +-
+ src/bytecode/jit.rs                   | 790 ++++++++++++++++++++++++++++------
+ tests/phase_192_native_jit_test.rs    |   8 +-
+ tests/phase_209_jit_expansion_test.rs | 562 +++++++++++++++++++++++-
+ 6 files changed, 1361 insertions(+), 158 deletions(-)
+74	0	docs/PERFORMANCE_HISTORY.md
+70	0	phases/phase-209/REPORT.md
+93	8	src/bytecode/ir.rs
+1667	98	src/bytecode/jit.rs
+1	1	src/bytecode/mod.rs
+5	3	tests/phase_192_native_jit_test.rs
+738	0	tests/phase_209_jit_expansion_test.rs
+[0m$ [0mcargo test --test phase_192_native_jit_test && cargo test --test phase_193_osr_deopt_test
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.44s
+[1m[92m     Running[0m tests/phase_192_native_jit_test.rs (target/debug/build/redblue/23c66d73939ef5c1/out/phase_192_native_jit_test-23c66d73939ef5c1)
+
+running 28 tests
+2
+-6
+3
+test edge_empty_and_negative_loop_programs_agree ... ok
+test edge_initial_bindings_use_slot_names_not_sorted_names ... ok
+test edge_constant_declaration_reassignment_and_drop_parity ... ok
+test edge_back_edge_step_budget_stops_runaway_loop ... ok
+test edge_ir_only_straight_line_charges_step_budget ... ok
+test edge_invalid_ir_is_rejected_before_mapping_code ... ok
+9007199254740992
+18014398509481984
+-9007199254740992
+-9007199254740992
+81129638414606680000000000000000
+test edge_integer_overflow_falls_back_to_runtime_without_wrapping ... ok
+test edge_loop_without_back_edge_after_statement_still_charges_turns_and_cap ... ok
+test edge_loop_iteration_cap_matches_bytecode_vm ... ok
+test edge_native_backend_unsupported_platform_contract ... ok
+test edge_nested_loop_break_resets_inner_counter_between_outer_entries ... ok
+test edge_nested_loop_resets_counter_between_outer_entries ... ok
+test edge_permuted_block_order_is_rejected_consistently ... ok
+test edge_recursion_depth_trap_is_a_clean_runtime_error ... ok
+test edge_repeat_header_with_multiple_conditional_back_edges_compiles ... ok
+test edge_oversized_ir_is_refused_before_emission ... ok
+test edge_returned_value_without_say_matches_bytecode_vm ... ok
+test edge_runtime_errors_keep_message_and_label ... ok
+test edge_session_depth_guard_resets_after_successful_runs ... ok
+test edge_runtime_error_spans_and_display_match_bytecode_vm ... ok
+test edge_skip_in_loop_lowers_and_matches_bytecode_vm ... ok
+test edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry ... ok
+test edge_unsupported_opcode_is_reported_without_execution ... ok
+test edge_type_mismatch_and_missing_variable_errors_are_preserved ... ok
+héllo 😀
+0
+9007199254740992
+-9007199254740992
+0
+ok
+56
+test edge_loop_without_back_edge_still_charges_turns_and_cap ... ok
+test edge_zero_loop_unicode_and_safe_integer_boundaries_agree ... ok
+test native_jit_matches_interpreter_and_bytecode_vm ... ok
+test edge_boxed_value_limit_is_enforced ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.36s
+[1m[92m     Running[0m tests/phase_193_osr_deopt_test.rs (target/debug/build/redblue/0e846687c235ef00/out/phase_193_osr_deopt_test-0e846687c235ef00)
+
+running 20 tests
+test edge_osr_error_preserves_output_emitted_natively_before_limit ... ok
+test edge_numeric_overflow_deopt_reconstructs_vm_frame ... ok
+test edge_bailout_inside_nested_loop_preserves_iteration_caps ... ok
+test edge_osr_rejects_unknown_entry_offset ... ok
+test edge_osr_loop_cap_matches_baseline_at_boundary ... ok
+test edge_osr_loop_uses_preheader_bindings_without_zero_substitution ... ok
+test edge_osr_preserves_constant_bindings_across_native_entry ... ok
+test edge_osr_returns_native_declared_constant_after_deopt ... ok
+test edge_osr_skips_called_function_frames_and_returns_to_caller ... ok
+test edge_osr_skips_nested_try_catch_function_frame_and_preserves_frames ... ok
+test edge_osr_skips_function_frame_parameters_and_loop_shadowing ... ok
+test edge_osr_unsupported_error_label_is_distinct_from_invalid_ir ... ok
+test edge_osr_unsupported_header_falls_back_and_caches_rejection ... ok
+test edge_repeat_until_loop_enters_osr_and_completes_with_vm_parity ... ok
+test edge_single_iteration_loop_enters_osr_at_threshold_boundary ... ok
+test edge_unicode_text_locals_survive_repeated_bailouts ... ok
+test edge_zero_iteration_loop_never_enters_osr ... ok
+test edge_repeated_bailouts_preserve_locals_and_iterations ... ok
+test osr_hot_loop_completes_with_vm_parity ... ok
+test edge_osr_step_limit_matches_baseline_across_budget_boundaries ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -88,11 +88,12 @@
+ 
+ impl BackendKind {
+     /// Whether this build can emit native x86-64 machine code.
+     ///
+-    /// The Windows x86-64 emitter is kept behind `cfg(windows)` as future
+-    /// groundwork but is not activated until a Windows CI job compiles and
+-    /// runs the native suite; only Unix x86-64 is currently verified.
++    /// The native module and its executable-memory page are compiled only on
++    /// Unix x86-64; the Windows x86-64 emitter source remains `cfg(windows)`
++    /// groundwork and is not compiled until a Windows CI job can exercise the
++    /// native suite.
+     pub const fn native_supported() -> bool {
+         cfg!(all(unix, target_arch = "x86_64"))
+     }
+ }
+
+[0m$ [0mcargo fmt --all && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[0m[1m: clamp-like pattern without using clamp function[0m
+    [1m[94m--> [0msrc/bytecode/jit.rs:2650:22
+     [1m[94m|[0m
+[1m[94m2650[0m [1m[94m|[0m           let target = current
+     [1m[94m|[0m [1m[91m ______________________^[0m
+[1m[94m2651[0m [1m[94m|[0m [1m[91m|[0m             .saturating_mul(2)
+[1m[94m2652[0m [1m[94m|[0m [1m[91m|[0m             .max(needed)
+[1m[94m2653[0m [1m[94m|[0m [1m[91m|[0m             .max(FLOAT_SLOT_RESERVE)
+[1m[94m2654[0m [1m[94m|[0m [1m[91m|[0m             .min(MAX_NATIVE_FLOATS);
+     [1m[94m|[0m [1m[91m|___________________________________^[0m
+     [1m[94m|[0m
+     [1m[94m= [0m[1mnote[0m: clamp will panic if max < min
+     [1m[94m= [0m[1mhelp[0m: for further information visit https://clippy.rust-lang.org/rust-1.101.0/index.html#manual_clamp
+     [1m[94m= [0m[1mnote[0m: `-D clippy::manual-clamp` implied by `-D warnings`
+     [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[allow(clippy::manual_clamp)]`
+[1m[96mhelp[0m: replace with clamp
+     [1m[94m|[0m
+[1m[94m2650[0m [92m~ [0m        let target = [92mcurrent[0m
+[1m[94m2651[0m [92m+             .saturating_mul(2)[0m
+[1m[94m2652[0m [92m~             .max(needed).clamp(FLOAT_SLOT_RESERVE, MAX_NATIVE_FLOATS)[0m;
+     [1m[94m|[0m
+
+[1m[91merror[0m: could not compile `redblue` (lib) due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[91merror[0m: could not compile `redblue` (lib test) due to 1 previous error
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bytecode/jit.rs
+Index: src/bytecode/jit.rs
+===================================================================
+--- src/bytecode/jit.rs
++++ src/bytecode/jit.rs
+@@ -2649,10 +2649,9 @@
+         let current = self.float_values.len();
+         let target = current
+             .saturating_mul(2)
+             .max(needed)
+-            .max(FLOAT_SLOT_RESERVE)
+-            .min(MAX_NATIVE_FLOATS);
++            .clamp(FLOAT_SLOT_RESERVE, MAX_NATIVE_FLOATS);
+         if target < needed {
+             return false;
+         }
+         self.float_values.resize(target, 0.0);
+
+[0m$ [0mcargo fmt --all && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings
+[1m[92m   Compiling[0m redblue v0.49.1 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 8.99s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --test phase_192_native_jit_test > /tmp/opencode/phase209-192.log 2>&1; rc=$?; grep -E '^test result|^error|FAILED' /tmp/opencode/phase209-192.log | tail -20; exit $rc
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+[0m$ [0mcargo test --test phase_209_jit_expansion_test > /tmp/opencode/phase209-test.log 2>&1; rc=$?; grep -E '^test result|^error|FAILED' /tmp/opencode/phase209-test.log | tail -20; exit $rc
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+[0m$ [0mcargo test --lib > /tmp/opencode/phase209-lib.log 2>&1; rc=$?; grep -E '^test result|^error|FAILED' /tmp/opencode/phase209-lib.log | tail -20; exit $rc
+test result: ok. 1015 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.14s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --numstat 38395b4 -- docs/PERFORMANCE_HISTORY.md src/bytecode/ir.rs src/bytecode/jit.rs src/bytecode/mod.rs tests/phase_192_native_jit_test.rs tests/phase_209_jit_expansion_test.rs; git diff --numstat HEAD -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs
+74	0	docs/PERFORMANCE_HISTORY.md
+93	8	src/bytecode/ir.rs
+1667	98	src/bytecode/jit.rs
+1	1	src/bytecode/mod.rs
+5	3	tests/phase_192_native_jit_test.rs
+738	0	tests/phase_209_jit_expansion_test.rs
+659	131	src/bytecode/jit.rs
+547	15	tests/phase_209_jit_expansion_test.rs
+[0m$ [0mgit diff HEAD --stat; git status --short
+docs/PERFORMANCE_HISTORY.md           |  74 ++++
+ phases/phase-209/REPORT.md            |  70 +++
+ src/bytecode/ir.rs                    |  15 +-
+ src/bytecode/jit.rs                   | 790 ++++++++++++++++++++++++++++------
+ tests/phase_192_native_jit_test.rs    |   8 +-
+ tests/phase_209_jit_expansion_test.rs | 562 +++++++++++++++++++++++-
+ 6 files changed, 1361 insertions(+), 158 deletions(-)
+ M docs/PERFORMANCE_HISTORY.md
+ A phases/phase-209/REPORT.md
+ M src/bytecode/ir.rs
+ M src/bytecode/jit.rs
+ M tests/phase_192_native_jit_test.rs
+ M tests/phase_209_jit_expansion_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit diff --numstat 38395b4 9ed16b0 -- src/bytecode/jit.rs tests/phase_209_jit_expansion_test.rs src/bytecode/ir.rs tests/phase_192_native_jit_test.rs src/bytecode/mod.rs; git diff --numstat 07e413b^ 07e413b -- src/bytecode/jit.rs; git show -s --format='%P' 07e413b; git show -s --format='%P' 9ed16b0; git log --oneline --all --graph -12
+96	8	src/bytecode/ir.rs
+1127	86	src/bytecode/jit.rs
+1	1	src/bytecode/mod.rs
+206	0	tests/phase_209_jit_expansion_test.rs
+1127	86	src/bytecode/jit.rs
+38395b4ebdfb808f47a2eceb96e7bbd2c263c7cd
+38395b4ebdfb808f47a2eceb96e7bbd2c263c7cd
+* a04d0ca rbops: phase-209 checkpoint 1798267709
+* 9ed16b0 resume phase-209: adopt preserved work
+| * 07e413b rbops: phase-209 (2026-12-26T06:38:45Z)
+|/  
+* 38395b4 fix(progress): ignore cancelled queue runs in rotation check and label runner-time waste
+* af8b012 feat(progress,ops): track ide/gui/os window+totals, stop WID>max_workers retriggers & update AGENTS.md
+* 63b4188 fix(ci,ops): remove stale SHA in unreviewed_work_ack_test, fix auditor conflict & cap ide/gui to 6 workers
+* 5512c8e feat(progress): record last 10 executed workflow runs per repo and add rbl-ide/rbl-os
+* c7e5c78 fix(sync): indent rb_ide and rb_gui blocks inside want()
+* 5ce3319 chore(ops): stop legacy authorss81/rbos-ops workflows, skip model fallback on quota & update AGENTS.md
+* a64ff52 fix(sync): indent rbos block inside want('rbos')
+* 31a2402 fix(sync): indent p_pkgs block inside if args.init_targets
+* 63d5470 fix(sync): indent rb-apps-org/apps block inside want('apps')
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgit rev-parse --short HEAD; git branch --show-current; git log -1 --oneline; git diff --numstat 38395b4 HEAD -- src/bytecode/jit.rs; git diff --numstat HEAD -- src/bytecode/jit.rs; git diff --numstat 38395b4 -- src/bytecode/jit.rs
+9ed16b0
+main
+9ed16b0 resume phase-209: adopt preserved work
+1127	86	src/bytecode/jit.rs
+659	131	src/bytecode/jit.rs
+1667	98	src/bytecode/jit.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mfor t in bytecode_test bytecode_vm_test phase_191_hot_loop_ir_test; do cargo test --test "$t" > "/tmp/opencode/$t.log" 2>&1 || { grep -E '^test result|FAILED|^error' "/tmp/opencode/$t.log" | tail -20; exit 1; }; printf '%s: ' "$t"; grep -E '^test result' "/tmp/opencode/$t.log" | tail -1; done
+bytecode_test: test result: ok. 53 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+bytecode_vm_test: test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.18s
+phase_191_hot_loop_ir_test: test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -3,11 +3,12 @@
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
+ | src/bytecode/ir.rs | +93 −8 | Call-aware lowering retains `CALL` as `IrOp::Call` and `DEF_FUNCTION` declarations (with template metadata and `Copy`) for the JIT inlining pass while the default lowering still rejects unsupported opcodes |
+-| src/bytecode/jit.rs | +539 −118 | Direct-call inliner with callee source-span offsets and declaration pruning before IR verification; liveness-based float-slot recycling at loop headers; unboxed `f64` slots (`TAG_FLOAT`) with SSE2 arithmetic and exact safe-integer results; unboxed booleans (`TAG_BOOL`) so long loop conditions do not exhaust the monotonic box budget; call-aware `compile_block` so OSR inlines direct-call loops; SysV x86-64 emission activated on Unix only (Win64 scaffolding remains cfg-gated and inactive until Windows CI runs it) |
++| src/bytecode/jit.rs | +1667 −98 | Direct-call inliner with callee source-span offsets and declaration pruning before IR verification; explicit public-API rejection of uninlined `IrOp::Call` with inlining guidance; lazily grown unboxed float tables sized from float constants plus a modest reserve; liveness-based float-slot recycling gated on an empty free stack and a dynamic-slot watermark; unboxed `f64` slots (`TAG_FLOAT`) with SSE2 arithmetic and exact safe-integer results; unboxed booleans (`TAG_BOOL`) so long loop conditions do not exhaust the monotonic box budget; call-aware `compile_block` so OSR inlines direct-call loops; native module and `ExecutableMemory` compiled strictly on Unix x86-64 (Win64 `cfg(windows)` source remains dormant scaffolding until Windows CI compiles it) |
+ | src/bytecode/mod.rs | +1 −1 | Exposes the expanded JIT module surface |
+-| tests/phase_209_jit_expansion_test.rs | +497 −15 | 19 integration tests for float loops, mixed numeric loops, zero-/two-arg multi-instruction direct-call inlining, inlined callee error spans, OSR float/direct-call completion, long int/float/call-loop slot-budget safety, non-finite float failures, and refusal of impure/branching/value-observed callees |
++| tests/phase_209_jit_expansion_test.rs | +738 −0 | 20 integration tests for float loops, mixed numeric loops, zero-/two-arg multi-instruction direct-call inlining, inlined callee error spans, OSR float/direct-call completion, long int/float/call-loop slot-budget safety, non-finite float failures, refusal of impure/branching/value-observed callees, and public `compile_function*` rejection of retained `IrOp::Call` |
++| tests/phase_192_native_jit_test.rs | +5 −3 | Re-pins the boxed-value limit test to fresh text boxes now that floats use recycled unboxed slots |
+ | docs/PERFORMANCE_HISTORY.md | +74 | Phase 209 cumulative table row and detailed same-machine measurements, including `scripts/bench_vs_rust.py` results and JIT-vs-portable/vs-bytecode timings |
+ 
+ ## Tests added
+ | Test | Edge class covered |
+
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -30,8 +30,9 @@
+ | edge_float_slot_limit_reports_float_limit_not_box_limit | failure assertion: genuinely exhausted float-slot table reports the float-slot limit message, not the boxed-value limit |
+ | edge_inlined_callee_runtime_error_reports_callee_span | failure assertion: error inside inlined callee reports callee body span, not call site |
+ | edge_direct_call_two_args_multi_instruction_callee | two-argument callee with multiple sequential SSA instructions and argument order |
+ | edge_direct_call_zero_arg_callee_matches_bytecode | zero-argument callee inlining parity |
++| edge_public_compile_function_rejects_uninlined_call | failure assertion: verified hand-built IR containing retained `IrOp::Call` is rejected by both public `compile_function` entry points with inlining guidance |
+ | edge_osr_direct_call_loop_inlines_and_completes_natively | OSR + direct-call inlining completion without bailout |
+ 
+ ## Edge-case matrix coverage
+ - empty: covered by `edge_zero_iteration_float_loop_has_no_float_fast_path_hits` (loop body executes zero times).
+
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -51,15 +51,15 @@
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --lib | 1015 passed, 0 failed |
+-| cargo test --test phase_209_jit_expansion_test | 19 passed, 0 failed |
++| cargo test --test phase_209_jit_expansion_test | 20 passed, 0 failed |
+ | cargo test --test phase_192_native_jit_test | 28 passed, 0 failed |
+ | cargo test --test phase_193_osr_deopt_test | 20 passed, 0 failed |
+ | cargo test --test bytecode_test | 53 passed, 0 failed |
+ | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+ | cargo test --test phase_191_hot_loop_ir_test | 31 passed, 0 failed |
+-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass (8 new rust tests, 8 edge_*); build gates skipped under preflight |
++| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass; build gates skipped under preflight |
+ 
+ ## Invariants touched
+ - Native and portable backends now execute unboxed `f64` arithmetic with `TAG_FLOAT` and exact integer re-encoding, and unboxed booleans with `TAG_BOOL`; loop headers recycle float slots from a liveness root set, so long int, float, and inlined-call loops above 65,536 iterations no longer fail with boxed-value or float-slot limits.
+ - Direct calls to pure single-block functions are inlined before verification/native emission for both full-chunk compilation and OSR block compilation; impure, branching, value-observed, and arity-mismatched callees are refused cleanly. Inlined instructions retain callee source spans (synthetic offsets mapped back to the call offset for OSR deopt), so runtime errors report the callee body line.
+
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -60,11 +60,11 @@
+ | cargo test --test phase_191_hot_loop_ir_test | 31 passed, 0 failed |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass; build gates skipped under preflight |
+ 
+ ## Invariants touched
+-- Native and portable backends now execute unboxed `f64` arithmetic with `TAG_FLOAT` and exact integer re-encoding, and unboxed booleans with `TAG_BOOL`; loop headers recycle float slots from a liveness root set, so long int, float, and inlined-call loops above 65,536 iterations no longer fail with boxed-value or float-slot limits.
+-- Direct calls to pure single-block functions are inlined before verification/native emission for both full-chunk compilation and OSR block compilation; impure, branching, value-observed, and arity-mismatched callees are refused cleanly. Inlined instructions retain callee source spans (synthetic offsets mapped back to the call offset for OSR deopt), so runtime errors report the callee body line.
+-- `BackendKind::native_supported()` remains restricted to Unix x86-64; the Win64 ABI/external-page scaffolding stays cfg-gated groundwork and is never activated by a cfg-only change until a Windows CI job compiles and runs the native suite. Unix behavior remains SysV ABI + `mmap`/`mprotect`.
++- Native and portable backends now execute unboxed `f64` arithmetic with `TAG_FLOAT` and exact integer re-encoding, and unboxed booleans with `TAG_BOOL`; float tables are allocated lazily from the float constant prefix plus a modest reserve and grow on demand, while loop headers recycle float slots from a liveness root set only after the free stack empties and the dynamic-slot watermark is crossed, so long int, float, and inlined-call loops above 65,536 iterations complete without boxed-value or float-slot limit failures and integer-only programs do not allocate float tables.
++- Direct calls to pure single-block functions are inlined before verification/native emission for both full-chunk compilation and OSR block compilation; impure, branching, value-observed, and arity-mismatched callees are refused cleanly. Inlined instructions retain callee source spans (synthetic offsets mapped back to the call offset for OSR deopt), so runtime errors report the callee body line. Public `compile_function` / `compile_function_with_backend` reject a verified hand-built IR function that still contains `IrOp::Call` with `UnsupportedOperation("lower through compile_block/compile_chunk for call inlining")`.
++- `BackendKind::native_supported()` and the native module (`native::compile`, `native::execute`, and `ExecutableMemory`) are compiled strictly on Unix x86-64; the Win64 ABI/external-page source stays dormant `cfg(windows)` groundwork and is not compiled until a Windows CI job exercises the native suite. Unix behavior remains SysV ABI + `mmap`/`mprotect`.
+ - Runtime error labels, messages, spans, output buffering, step/loop caps, and OSR deoptimization snapshots remain shared with the bytecode VM. `edge_boxed_value_limit_is_enforced` now drives the heap-box cap with fresh text boxes instead of recycled float slots while keeping the exact boxed-value limit assertion.
+ 
+ ## Known gaps / follow-ups
+ - Inlining intentionally covers only pure single-block callees; branching/recursive and multi-block callees are refused and remain on the VM fallback path. Multi-block callee inlining is a future optimization phase.
+
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -67,6 +67,6 @@
+ - Runtime error labels, messages, spans, output buffering, step/loop caps, and OSR deoptimization snapshots remain shared with the bytecode VM. `edge_boxed_value_limit_is_enforced` now drives the heap-box cap with fresh text boxes instead of recycled float slots while keeping the exact boxed-value limit assertion.
+ 
+ ## Known gaps / follow-ups
+ - Inlining intentionally covers only pure single-block callees; branching/recursive and multi-block callees are refused and remain on the VM fallback path. Multi-block callee inlining is a future optimization phase.
+-- The Windows x86-64 ABI emitter is `cfg(windows)`-gated and no Windows CI job compiles/runs it yet, so `native_supported()` is intentionally Unix-only and explicit `X86_64Native` requests on Windows return `UnsupportedPlatform`; its Unix counterpart and portable backend are fully exercised here.
++- The Windows x86-64 ABI emitter remains dormant `cfg(windows)` source inside the Unix-only native module boundary, and no Windows CI job compiles/runs it yet, so `native_supported()` is intentionally Unix-only, Windows builds do not compile `native`/`ExecutableMemory`, and explicit `X86_64Native` requests on Windows return `UnsupportedPlatform`; its Unix counterpart and portable backend are fully exercised here.
+ - `rb run` CLI still uses the tree-walking interpreter unless OSR/JIT is invoked through the bytecode/native library API and VM settings; full CLI automatic JIT tiering remains a later phase.
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209"
+[1m== manifest[0m
+  [32mPASS[0m phase phase-209 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-193 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-209/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +1363 -158 (min +5)
+  [32mPASS[0m implementation touched src/bytecode/ (must_touch: src/bytecode/ tests/ docs/PERFORMANCE_HISTORY.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 12
+  [32mPASS[0m test quota met: 14 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 14
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1015 passing, actual run has 4866 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1015) does not exceed actual (4866)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-209           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-209/REPORT.md
+Index: phases/phase-209/REPORT.md
+===================================================================
+--- phases/phase-209/REPORT.md
++++ phases/phase-209/REPORT.md
+@@ -57,9 +57,9 @@
+ | cargo test --test phase_193_osr_deopt_test | 20 passed, 0 failed |
+ | cargo test --test bytecode_test | 53 passed, 0 failed |
+ | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+ | cargo test --test phase_191_hot_loop_ir_test | 31 passed, 0 failed |
+-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass; build gates skipped under preflight |
++| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass (14 new rust tests, 14 edge_*); build gates skipped under preflight |
+ 
+ ## Invariants touched
+ - Native and portable backends now execute unboxed `f64` arithmetic with `TAG_FLOAT` and exact integer re-encoding, and unboxed booleans with `TAG_BOOL`; float tables are allocated lazily from the float constant prefix plus a modest reserve and grow on demand, while loop headers recycle float slots from a liveness root set only after the free stack empties and the dynamic-slot watermark is crossed, so long int, float, and inlined-call loops above 65,536 iterations complete without boxed-value or float-slot limit failures and integer-only programs do not allocate float tables.
+ - Direct calls to pure single-block functions are inlined before verification/native emission for both full-chunk compilation and OSR block compilation; impure, branching, value-observed, and arity-mismatched callees are refused cleanly. Inlined instructions retain callee source spans (synthetic offsets mapped back to the call offset for OSR deopt), so runtime errors report the callee body line. Public `compile_function` / `compile_function_with_backend` reject a verified hand-built IR function that still contains `IrOp::Call` with `UnsupportedOperation("lower through compile_block/compile_chunk for call inlining")`.
+
+[0m$ [0mRBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | tail -25
+[32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +1363 -158 (min +5)
+  [32mPASS[0m implementation touched src/bytecode/ (must_touch: src/bytecode/ tests/ docs/PERFORMANCE_HISTORY.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 12
+  [32mPASS[0m test quota met: 14 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 14
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1015 passing, actual run has 4866 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1015) does not exceed actual (4866)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-209           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+Implemented fixes for phase-209 review findings:
+
+1. **[MAJOR] Uninlined `IrOp::Call` rejected in public API** — `compile_function_with_backend` now scans verified IR and returns `JitError::UnsupportedOperation("lower through compile_block/compile_chunk for call inlining")`; added `edge_public_compile_function_rejects_uninlined_call` covering both `compile_function` and `compile_function_with_backend`.
+2. **[MINOR] Strict Unix x86-64 native gating** — updated all native module, `ExecutableMemory`, and backend cfg gates from `any(unix, windows)` to `all(unix, target_arch = "x86_64")`.
+3. **[MINOR] Lazy float table allocation** — `RuntimeState::from_program` sizes float tables from the float constant prefix plus a modest reserve, allocating nothing for integer-only programs and growing on demand up to the existing cap.
+4. **[MINOR] Gated float-slot recycling** — loop headers now recycle only when the free stack is empty and the dynamic-slot watermark is crossed, instead of scanning all roots on every iteration; added `float_recycle_at` to `RuntimeState` and mirrored the check in the portable evaluator.
+5. **[MINOR] Stale report updated** — regenerated `REPORT.md` diff counts from the phase base commit, added the new test row and `phase_192` test change, and refreshed gate/preflight results.
+
+Gates run and passing:
+- `cargo fmt --all -- --check`
+- `cargo clippy --all-targets -- -D warnings`
+- `cargo test --lib` — 1015 passed
+- `cargo test --test phase_209_jit_expansion_test` — 20 passed
+- `cargo test --test phase_192_native_jit_test` — 28 passed
+- `cargo test --test phase_193_osr_deopt_test` — 20 passed
+- `cargo test --test bytecode_test` — 53 passed
+- `cargo test --test bytecode_vm_test` — 86 passed
+- `cargo test --test phase_191_hot_loop_ir_test` — 31 passed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209"` — preflight clean (`14 new rust tests, 14 edge_*`)

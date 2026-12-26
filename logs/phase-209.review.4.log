@@ -1,0 +1,33 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the current state of `jit.rs` around the newly added float-slot, inlining, and cfg logic, and cross-check the modified tests.
+[0m✱ [0mGrep "TAG_FLOAT|MAX_NATIVE_FLOATS|recycle|float_slots|native_supported|inline_direct_calls|prune_function_declarations|ExecutableMemory" [90min src/bytecode/jit.rs · 79 matches[0m
+[0m✱ [0mGrep "cfg\(all\(|cfg\(windows|cfg\(unix" [90min src/bytecode/jit.rs · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Five calls used. Let me read the key new runtime sections (encodings, float-slot recycling, and compile gating).
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=35, limit=80][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1900, limit=110][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2850, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2600, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Key areas to verify: whether inline SSE allocation respects the lazily-grown float capacity, whether the recycling liveness set is actually complete, and whether the modified phase_192 assertion was weakened.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1678, limit=140][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2800, limit=60][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=3340, limit=70][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=4760, limit=190][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the inlining/dominance logic and the re-pinned phase_192 assertion.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1440, limit=240][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1250, limit=190][0m
+[0m✱ [0mGrep "boxed_value_limit|65536|Limit|max_boxes|fresh" [90min tests/phase_192_native_jit_test.rs · 16 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/bytecode/ir.rs:743 — `Opcode::DefFunction` was added unconditionally to `validate_instructions`, and the lowering arm (`Opcode::DefFunction => { … IrOp::DefFunction { … } }`, hunk at ir.rs:455) plus `stack_effect`'s `Opcode::DefFunction` arm are likewise unconditional with respect to `allow_calls`. The non-call-aware/default lowering (`lower_block`, `lower_block_with_stack_layout`) therefore stops rejecting a block containing a function declaration and emits a verified `IrOp::DefFunction` result. But `RuntimeState` (src/bytecode/jit.rs:2663-2688) has no function/template table, and `IrOp::DefFunction` is treated as an operand-less no-op in `prepare`/portable execution; the paired `STORE` then writes whatever stale tag (initially `TAG_NOTHING`) is in the value slot instead of a function value. This turns a previously clean `UnsupportedOpcode` error into silently wrong execution for any API caller that lowers with the default pass (the import at jit.rs:29 shows a live caller still uses `lower_block_with_stack_layout`; I could not verify whether that caller is reachable from Redblue source, so this is MAJOR, not BLOCKER) — Fix: gate `Opcode::DefFunction` on `allow_calls` in `validate_instructions`, `stack_effect`, and the lowering `match` so default lowering keeps returning `LowerError::UnsupportedOpcode { opcode: DefFunction }`.
+
+2. [MAJOR] src/bytecode/jit.rs:2984 — The new float-slot liveness root set marks live SSA values (`for &value_id in live { … }`) and phi results (jit.rs:1794-1796), but no test exercises a float that survives recycling *only* through an SSA value or phi at a loop header. All the long-float/call-loop tests from REPORT.md carry their accumulator in a variable binding (covered by the `self.var_values` scan at jit.rs:2981) or in the constant pool (jit.rs:2978); the liveness propagation at jit.rs:1685-1800, including `ir_op_operands` for each opcode and phi-input propagation, would still pass every listed test if it were deleted or wrong. This is a new branch with no test on either side (AGENTS.md §3.2/§5). A wrong live set would silently clobber a live unboxed float and produce a wrong numeric result — Fix: add a test (hand-built IR is acceptable, as with `edge_public_compile_function_rejects_uninlined_call`) where a float defined before/at a loop header is used after a back edge and across >65,536 iterations so recycling occurs while it must remain rooted, asserting parity with bytecode/portable.
+
+3. [MINOR] phases/phase-209/REPORT.md:66 — The Gates table row `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209"` records `(14 new rust tests, 14 edge_*)`, but the same REPORT's Tests-added table lists 25 tests (22 named `edge_*`) and the row above says `phase_209_jit_expansion_test | 25 passed`. The preflight output was captured against an earlier snapshot (the committed 206-line test file), not against the final 933-line tree, so the documented gate evidence does not match the final diff the way AGENTS.md §4 requires — Fix: re-run preflight on the final tree and paste its actual counts.
+
+4. [MINOR] src/bytecode/jit.rs:3594 — The Windows x86-64 emitter remains behind `#[cfg(windows)]` blocks (e.g., jit.rs:3617, 3641-3647, 4331-4415, 4479, 4599-4604) nested inside `mod native`, which is itself gated `#[cfg(all(unix, target_arch = "x86_64"))]` at jit.rs:3594. Those blocks therefore compile on no target at all (on Windows `mod native` is excluded; on Unix `cfg(windows)` is false), so the shipped Win64 scaffolding is permanently unchecked dead code that can accumulate compile errors, while `BackendKind::native_supported()` (jit.rs:97) returns false on Windows and the phase title still advertises “Windows x86-64” — Fix: either remove the dormant Win64 emitter source from this phase, or gate it on a target that actually compiles it (e.g., `cfg(all(target_arch = "x86_64", not(unix)))` with the module itself enabled on that target plus a CI job), and drop “Windows” from the title until it is exercised.
+
+REVIEW VERDICT: FINDINGS 4

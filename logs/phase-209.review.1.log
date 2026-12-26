@@ -1,0 +1,39 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the changed JIT and test code systematically, starting with the inliner and float fast paths.
+[0m✱ [0mGrep "TAG_FLOAT|TAG_BOOL|float_fast_path_hits|MAX_NATIVE_FLOATS|inline_direct_calls" [90min src/bytecode/jit.rs · 31 matches[0m
+[0m→ [0mRead tests/phase_209_jit_expansion_test.rs [90m[limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_209_jit_expansion_test.rs [90m[offset=200, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2280, limit=220][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "IrOp::Copy|Opcode::Call|UnsupportedOpcode|lower_block_with_calls|defined|undefined" [90min src/bytecode/ir.rs · 22 matches[0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1150, limit=250][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2499, limit=280][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2070, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "float_data|FLOAT_DATA|offset_of|0x18|FIELD_OFFSET|STATE_" [90min src/bytecode/jit.rs · 7 matches[0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=4040, limit=240][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "MAX_NATIVE_BOXES|fn run\(|fn execute_native|struct ExecutableMemory|VirtualAlloc|VirtualProtect" [90min src/bytecode/jit.rs · 15 matches[0m
+[0m✱ [0mGrep "Opcode::Call" [90min src/bytecode · 28 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "cfg\(windows\)|cfg\(not\(windows\)\)|fn mov_arg_|shadow|sub_rsp|add_rsp|32, RSP|RSP, 32|rsp" [90min src/bytecode/jit.rs · 42 matches[0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=2960, limit=260][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=3660, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "verify_function\(|fn compile_internal" [90min src/bytecode/jit.rs · 3 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [MAJOR] src/bytecode/jit.rs:2320 (allocate_float) — Unboxed `f64` slots are allocated monotonically and never reused, capped at `MAX_NATIVE_FLOATS = MAX_NATIVE_BOXES = 65_536` (line 57, line 2322–2333); the native emitter does the same `float_count` bump and falls back to the runtime once `float_count >= float_limit` (lines 4176–4191). A valid program such as `set x to 0.1; set i to 0; while i < 70000; set x to x + 0.3; set i to i + 1; end; say x` completes in `BytecodeVm` but errors with `Error::Limit("Native boxed-value limit of 65536 reached")` on both `BackendKind::Portable` and `BackendKind::X86_64Native` around iteration 65,536. Phase 209's REPORT.md and docs/PERFORMANCE_HISTORY.md claim "long loops above 65,536 iterations no longer fail with a boxed-value limit", but only the int loop and the inlined-call loop are tested (`tests/phase_209_jit_expansion_test.rs:393` onward); the long-float-loop case is missing. Concrete fix: recycle float slots by SSA-value liveness / per-iteration scratch (or at minimum compute the live set per block and reuse dead slots), and add an explicit `edge_long_float_loop_exceeds_native_box_budget_without_exhausting_it` test that runs 70,000 iterations and asserts bytecode parity. Also note the error message misattributes the overflow to "boxed-value limit" rather than float-slot exhaustion (line 2325).
+
+2. [MAJOR] src/bytecode/jit.rs:1303 (also 1319, 1334, 1351) — Every instruction produced by `inline_callee_body` is stamped with `offset: call_offset`, i.e. the caller's `CALL` bytecode offset. Spans are built from main-block instruction offsets (`jit.rs:967-970`), so any runtime error raised inside an inlined callee (e.g. `to f(x) give back x + 1 end; say f("a")` → type mismatch, or a non-finite float result inside the callee) now reports the *call site* line instead of the callee body line that the bytecode VM / tree-walker reports. `edge_float_loop_non_finite_arithmetic_reports_runtime_error` (tests:154) only pins span parity for main-body arithmetic, not inlined callees. Concrete fix: carry source line/offset metadata from the callee's lowered instructions (the callee `IrBlock`/instructions already have real offsets from `lower_block`) into the emitted `IrInstruction`s and extend `spans` with callee lines, or refuse to inline when the callee body can raise runtime errors; add a test asserting `JitError::Runtime(Error::Runtime(_, span))` span equals the bytecode error span for a failing inlined callee.
+
+3. [MAJOR] src/bytecode/jit.rs:80 — `BackendKind::native_supported()` was widened from `cfg!(all(unix, target_arch = "x86_64"))` to `cfg!(all(any(unix, windows), target_arch = "x86_64"))`, enabling the entire new Win64 code path (`ExecutableMemory` at lines 3054–3156, argument placement at 3665–3713, prologue at 3771–3790) which the Linux gate never compiles and the REPORT itself admits "could not be executed on this Linux runner". `tests/phase_209_jit_expansion_test.rs:17` and all backend loops key off `native_supported()`, so on x86_64-windows this untested unsafe machine-code emitter (ABI registers, shadow space, `VirtualAlloc`/`VirtualProtect`) becomes the exercised path with no compile or run verification. Concrete fix: keep `native_supported()` restricted to Unix until a Windows CI job compiles and runs the native tests (or add that job in this phase), so an unverified JIT path is never activated by a cfg-only change.
+
+4. [MINOR] tests/phase_209_jit_expansion_test.rs:117 — The inliner is only exercised with a one-parameter, single-instruction callee (`to add_one(x) give back x + 1`). Zero-argument callees, multi-argument callees, and multi-instruction callee bodies (where `next_value` allocates several fresh SSA ids and `map` must thread intermediate results) have no test, so argument-index mapping (`args.get(index)`) and sequential SSA remapping are unpinned. Add `edge_direct_call_two_args_multi_instruction_callee` and a zero-arg callee test comparing native/portable output against `BytecodeVm`.
+
+REVIEW VERDICT: FINDINGS 4
