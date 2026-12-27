@@ -1,0 +1,40 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the changed files, starting with the smaller ones and grepping for risk patterns in the reactor.
+[0m✱ [0mGrep "run_io_batch|run_blocking_io|TaskBatch|completion|wait_events|signal|park" [90min src/scheduler.rs · 22 matches[0m
+[0m✱ [0mGrep "run_blocking_io|run_io_batch|reactor|files.read|network.get|network.post" [90min src/runtime.rs · 34 matches[0m
+[0m✱ [0mGrep "unwrap\(|expect\(|panic!|unreachable!|todo!|unimplemented!|unsafe|\[0\]|\[i\]|as usize|as i32" [90min src/reactor.rs · 62 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me read the core scheduler and runtime changes.
+[0m→ [0mRead src/scheduler.rs [90m[offset=920, limit=140][0m
+[0m→ [0mRead src/reactor.rs [90m[offset=1, limit=120][0m
+[0m→ [0mRead src/runtime.rs [90m[offset=6880, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+I need to trace the completion and wait paths. Let me locate the core methods and read `TaskBatch`.
+[0m→ [0mRead src/scheduler.rs [90m[offset=1240, limit=180][0m
+[0m✱ [0mGrep "fn (wait_events|park|event_wait|cancel|signal|complete|fire|push_outcome|evict|parked|wake|handle_main)" [90min src/reactor.rs · 13 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Now the reactor core logic (cancel/signal/park/wait_events).
+[0m→ [0mRead src/reactor.rs [90m[offset=330, limit=200][0m
+[0m→ [0mRead src/reactor.rs [90m[offset=530, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the rest of `wait_events` and the `State` implementation (outcome eviction, timers).
+[0m→ [0mRead src/reactor.rs [90m[offset=150, limit=180][0m
+[0m→ [0mRead src/reactor.rs [90m[offset=729, limit=150][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me inspect the epoll/kqueue wait loops for negative-return handling and buffer indexing.
+[0m→ [0mRead src/reactor.rs [90m[offset=1240, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check for fd cleanup (Drop impls / close calls) in the reactor backends, a critical resource-leak concern.
+[0m✱ [0mGrep "impl Drop|fn drop|libc::close|CloseHandle|epoll_fd|kqueue_fd|close\(" [90min src/reactor.rs · 39 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I've inspected the core wait/park/cancel/signal paths, the scheduler batch completion logic, the runtime blocking-I/O wrapper, and the epoll/kqueue/unix backend. I must stop tool use now (budget exhausted) and synthesize.
+
+FINDINGS:
+1. [BLOCKER] src/reactor.rs:712-727 — `wait_events` removes each token's outcome from `state.outcomes` (line 715) and pushes it into a local `events` vector, but when a later token in the same `ready_tokens` batch yields `Outcome::Closed` (lines 720-723) it executes `return Err(ReactorError::ClosedHandle)` and discards `events`. Because the earlier tokens' outcomes were already removed and their `active` entries were already deleted when the outcomes were recorded (e.g., `collect_due_timers` at 304-313, `apply_stream_events` at 414-441), those earlier readiness/cancellation events are permanently lost: a later `park` on such a token finds no outcome and no active handle and returns `ClosedHandle`, and an unattended cancellation is never observable. Reachable on every non-Linux/Android target the phase explicitly claims to support (kqueue/poll fallback/Windows, where `Outcome::Closed` exists and is produced on `POLLNVAL`/closed sockets). Fix: never drop the already-removed outcomes — patch `state.outcomes.insert(token, Outcome::Closed)` back on `Err`, or better, make the `Closed` check before removing anything / return the closed token's error after the other events, or collect `ready_tokens` first and only remove as you return. — VERIFIED: traced exact path src/reactor.rs:714-726 (line 715 `state.outcomes.remove(&token)` precedes line 722 `return Err(ReactorError::ClosedHandle)`); not runnable on this Linux runner because `Outcome::Closed` is cfg'd out there.
+
+2. [MINOR] src/scheduler.rs:967 — `run_io_batch` constructs a brand-new `Reactor::new()` (and `manual` handle) on every call, and `run_blocking_io` (src/runtime.rs:6912-6913) calls it for every `files.read`/`network.get`/`network.post`. Each call pays `epoll_create1`/`kqueue`/`pipe2` per wait iteration, and this contradicts the phase REPORT's Test-matrix claim of "a single shared event loop" (resource_limit row) — the event loop is per-call, not shared. Not a correctness bug (Drop does close the backend fds, src/reactor.rs:1608-1622), but it is an unbounded-in-rate fd/syscall churn and an inaccurate report claim. Fix: keep one process-wide shared `Reactor` (e.g., a `OnceLock<Reactor>`) and register a manual token per call, or correct the REPORT claim.
+
+3. [MINOR] src/scheduler.rs:967-974 and 993-1004 — the two fallback branches (`Reactor::new()` failure -> `run_batch`, `reactor.manual()` failure -> `run_batch`) and the `reactor_failed` path after `wait_events` returns `Err` are new branches with no test on either side; the REPORT's 23 integration tests and 4 unit tests do not exercise any failure injection in `run_io_batch`. These are hard to inject (fd exhaustion) and may deserve an explicit N/A in REPORT rather than silence; a deterministic seam (e.g., injectable backend factory) would let the fallback be pinned. — VERIFIED: read src/scheduler.rs:967-1004; the 23-test list in REPORT.md contains no `run_io_batch` failure-path test.
+
+REVIEW VERDICT: FINDINGS 3

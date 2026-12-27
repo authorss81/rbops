@@ -1,0 +1,2242 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/reactor.rs [90m[limit=1200][0m
+[0m→ [0mRead tests/phase_170_reactor_test.rs 
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs 
+[0m$ [0mls phases/phase-170 && cat phases/phase-170/REPORT.md && cat phases/phase-170/FINDINGS.md 2>/dev/null || true
+REPORT.md
+# Phase 170 — Integrate Non-Blocking Async I/O Event Poller & Reactor Loop
+
+## Evidence reproduced
+- `grep -rn "reactor\|epoll\|kqueue\|IOCP" src` matched no reactor implementation before this phase.
+- `cargo test --test phase_170_reactor_test async_timer_wakes_parked_fiber` failed with `unresolved import redblue::reactor` because no async timer or stream readiness primitive existed.
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| src/reactor.rs | +1087 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with self-pipe waker, Unix `poll` fallback, non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported`, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers and readiness flags |
+| src/lib.rs | +1 | Registers `pub mod reactor;` |
+| tests/phase_170_reactor_test.rs | +390 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` fiber tasks |
+| phases/phase-170/REPORT.md | +60 | Phase evidence report |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| async_timer_wakes_parked_fiber | Parked fiber wakes on timer deadline without early firing or hanging |
+| edge_zero_millisecond_timer_and_zero_timeout_poll | 0ms timeout/timer boundary and non-blocking zero-timeout poll |
+| edge_already_closed_handle_is_refused | Already-closed descriptors and cancelled/fired/consumed handle refusals |
+| edge_cancellation_before_readiness_wakes_waiter_promptly | Cancellation before timer readiness wakes parked waiter promptly |
+| edge_cancellation_before_socket_readiness_wakes_waiter | Cancellation before stream readiness wakes waiter without peer activity |
+| edge_timeout_fires_without_hanging_the_waiter | Bounded park and `wait_events` timeouts return cleanly |
+| edge_multiple_timers_wake_in_deadline_order | Multiple timers fire in deadline order via `wait_events` |
+| edge_socket_readiness_wakes_parked_fiber_and_supports_nonblocking_read | Non-blocking Unix socket readable/writable readiness wakes waiter and payload reads cleanly |
+| edge_duplicate_stream_registration_is_refused_and_reusable_after_fire | Duplicate descriptor refusal, cancellation reuse, and non-reused tokens |
+| edge_handles_and_wakeup_surface_are_bounded | Live handle bound refusal and slot reuse after cancel |
+| edge_scheduler_fiber_parks_on_reactor_and_wakes_on_timeout_or_cancel | Reactor timer/cancellation integration with `Scheduler` fiber tasks |
+| reactor::tests::edge_zero_delay_timer_is_due_immediately | Unit: zero-delay timer is due immediately |
+| reactor::tests::edge_interest_and_readiness_flags_compose | Unit: interest and readiness flag composition |
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 1029 passed, 0 failed, 0 ignored |
+| cargo test --test phase_170_reactor_test | 11 passed, 0 failed, 0 ignored |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" | PREFLIGHT CLEAN — manifest, report, diff hygiene, test policy pass; fmt/examples skipped by preflight |
+
+## Invariants touched
+- No Redblue language syntax, `Value` variants, parser, analyzer, or engine error enum changed; new Rust runtime API only: `redblue::reactor::*`.
+- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through the self-pipe wake path.
+
+## Test matrix coverage
+- empty: covered by empty `wait_events` timeout returning no events and zero-length timer queue.
+- singleton: covered by single timer wakeup, one-slot stream registration, and one-shot token completion.
+- boundary: covered by 0ms timer, zero-timeout poll, `MAX_HANDLES` exact bound plus one, and event ordering at token boundaries.
+- out_of_bounds: covered by negative/non-open descriptors and one handle past `MAX_HANDLES` refused cleanly.
+- type_mismatch: N/A at runtime — the Rust reactor API is statically typed (`Interest`, `Token`, `ReactorEvent`); no dynamic language surface was added.
+- numeric_boundary: covered by zero-duration timer/timeout and timer overflow checked via `Instant::checked_add`; no floating-point arithmetic.
+- unicode: N/A — reactor tokens/descriptors/timers carry no text payload; error strings are static ASCII diagnostics.
+- nesting_recursion: N/A — reactor operations are flat handle registrations; no recursive call path exists.
+- duplicate_missing_keys: covered by duplicate descriptor registration refusal and missing/closed handle refusal.
+- malformed_input: covered by negative descriptor, duplicate registration, and closed handle rejections.
+- resource_limit: covered by `MAX_HANDLES`, `MAX_COMPLETED_OUTCOMES`, bounded wait timeout, and single-thread event loop with no per-wait thread creation.
+
+## Known gaps / follow-ups
+- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives and scheduler integration, leaving stdlib call-site rewiring to a follow-up phase.
+- Non-Unix stream readiness returns `ReactorError::Unsupported`; Windows IOCP integration remains a follow-up when the platform backend is exercised.
+[0m$ [0mgrep -rn "wait_events\|Reactor\|reactor" src tests examples modules 2>/dev/null | head -100
+src/lib.rs:36:pub mod reactor;
+src/reactor.rs:1://! Non-blocking async timer and stream readiness reactor.
+src/reactor.rs:4://! registers a monotonic timer or a stream file descriptor with the reactor and
+src/reactor.rs:6://! ready. The reactor itself never spins: on Linux it waits in `epoll_wait`,
+src/reactor.rs:13://! park on it fail with [`ReactorError::ClosedHandle`]. A park timeout does not
+src/reactor.rs:17://! records a cancellation outcome and writes one byte to the reactor's self
+src/reactor.rs:18://! pipe, waking a parked fiber with [`ReactorError::Cancelled`] instead of
+src/reactor.rs:29:/// The largest number of live (active) handles one reactor accepts.
+src/reactor.rs:32:/// The largest number of unconsumed handle outcomes the reactor remembers.
+src/reactor.rs:34:/// Outcomes are consumed by [`Reactor::park`] or [`Reactor::wait_events`]. If a
+src/reactor.rs:42:/// of the reactor but return [`ReactorError::Unsupported`] for stream
+src/reactor.rs:46:/// A one-shot handle minted by the reactor.
+src/reactor.rs:101:/// One event produced by the reactor.
+src/reactor.rs:103:pub enum ReactorEvent {
+src/reactor.rs:110:impl ReactorEvent {
+src/reactor.rs:114:            ReactorEvent::TimerFired { token } | ReactorEvent::Ready { token, .. } => token,
+src/reactor.rs:119:/// Failures reported by the reactor.
+src/reactor.rs:121:pub enum ReactorError {
+src/reactor.rs:130:    /// The descriptor is already watched by this reactor.
+src/reactor.rs:146:impl fmt::Display for ReactorError {
+src/reactor.rs:149:            ReactorError::Io { operation, message } => {
+src/reactor.rs:150:                write!(formatter, "reactor {operation} failed: {message}")
+src/reactor.rs:152:            ReactorError::ClosedHandle => {
+src/reactor.rs:153:                write!(formatter, "the reactor handle is closed or unknown")
+src/reactor.rs:155:            ReactorError::AlreadyRegistered => {
+src/reactor.rs:158:                    "the descriptor is already registered with this reactor"
+src/reactor.rs:161:            ReactorError::Timeout => write!(formatter, "the reactor wait timed out"),
+src/reactor.rs:162:            ReactorError::Cancelled => {
+src/reactor.rs:165:                    "the reactor handle was cancelled before readiness"
+src/reactor.rs:168:            ReactorError::TooManyHandles { max } => {
+src/reactor.rs:171:                    "the reactor handle limit of {max} has been reached"
+src/reactor.rs:174:            ReactorError::TimerOverflow => {
+src/reactor.rs:180:            ReactorError::HandleSpaceExhausted => {
+src/reactor.rs:181:                write!(formatter, "the reactor token space is exhausted")
+src/reactor.rs:183:            ReactorError::Unsupported => {
+src/reactor.rs:193:impl std::error::Error for ReactorError {}
+src/reactor.rs:208:    Ready(ReactorEvent),
+src/reactor.rs:231:    fn allocate_token(&mut self) -> Result<Token, ReactorError> {
+src/reactor.rs:235:            .ok_or(ReactorError::HandleSpaceExhausted)?;
+src/reactor.rs:264:                    self.record_outcome(token, Outcome::Ready(ReactorEvent::TimerFired { token }));
+src/reactor.rs:296:    fn cancel(&self, token: Token) -> Result<(), ReactorError> {
+src/reactor.rs:302:                .ok_or(ReactorError::ClosedHandle)?;
+src/reactor.rs:346:                Outcome::Ready(ReactorEvent::Ready { token, readiness }),
+src/reactor.rs:352:/// A non-blocking timer and stream readiness reactor.
+src/reactor.rs:354:/// Create one with [`Reactor::new`], register timers with [`Reactor::timer`]
+src/reactor.rs:355:/// and stream descriptors with [`Reactor::register_stream`], then park a fiber
+src/reactor.rs:356:/// on one handle with [`Reactor::park`] or drive a scheduler loop with
+src/reactor.rs:357:/// [`Reactor::wait_events`]. Cloneable [`ReactorHandle`] values let other
+src/reactor.rs:358:/// threads cancel a registration or wake the reactor.
+src/reactor.rs:359:pub struct Reactor {
+src/reactor.rs:363:impl Reactor {
+src/reactor.rs:364:    /// Creates a reactor with its OS event backend and self-pipe waker.
+src/reactor.rs:365:    pub fn new() -> Result<Self, ReactorError> {
+src/reactor.rs:375:    /// A cloneable handle that can cancel registrations or wake the reactor.
+src/reactor.rs:376:    pub fn handle(&self) -> ReactorHandle {
+src/reactor.rs:377:        ReactorHandle {
+src/reactor.rs:386:    pub fn timer(&self, delay: Duration) -> Result<Token, ReactorError> {
+src/reactor.rs:390:    /// Registers a timer, alias for [`Reactor::timer`].
+src/reactor.rs:391:    pub fn register_timer(&self, delay: Duration) -> Result<Token, ReactorError> {
+src/reactor.rs:394:            .ok_or(ReactorError::TimerOverflow)?;
+src/reactor.rs:398:                return Err(ReactorError::TooManyHandles { max: MAX_HANDLES });
+src/reactor.rs:410:    pub fn readable(&self, fd: RawDescriptor) -> Result<Token, ReactorError> {
+src/reactor.rs:419:    ) -> Result<Token, ReactorError> {
+src/reactor.rs:421:            return Err(ReactorError::ClosedHandle);
+src/reactor.rs:426:                return Err(ReactorError::TooManyHandles { max: MAX_HANDLES });
+src/reactor.rs:429:                return Err(ReactorError::AlreadyRegistered);
+src/reactor.rs:444:    /// clean [`ReactorError::ClosedHandle`]. Cancellation wakes any parked
+src/reactor.rs:445:    /// waiter so it observes [`ReactorError::Cancelled`] promptly.
+src/reactor.rs:446:    pub fn cancel(&self, token: Token) -> Result<(), ReactorError> {
+src/reactor.rs:458:    /// handle stays live and [`ReactorError::Timeout`] is returned so the
+src/reactor.rs:461:    /// [`ReactorError::Cancelled`]; a handle that is no longer active returns
+src/reactor.rs:462:    /// [`ReactorError::ClosedHandle`].
+src/reactor.rs:467:    ) -> Result<ReactorEvent, ReactorError> {
+src/reactor.rs:477:                        Outcome::Cancelled => Err(ReactorError::Cancelled),
+src/reactor.rs:481:                    return Err(ReactorError::ClosedHandle);
+src/reactor.rs:490:                    return Err(ReactorError::Timeout);
+src/reactor.rs:518:    /// point a fiber scheduler loop calls to turn reactor readiness into wakeups
+src/reactor.rs:520:    pub fn wait_events(
+src/reactor.rs:523:    ) -> Result<Vec<ReactorEvent>, ReactorError> {
+src/reactor.rs:588:/// A cloneable control handle for a [`Reactor`].
+src/reactor.rs:590:pub struct ReactorHandle {
+src/reactor.rs:594:impl ReactorHandle {
+src/reactor.rs:596:    pub fn cancel(&self, token: Token) -> Result<(), ReactorError> {
+src/reactor.rs:606:impl fmt::Debug for Reactor {
+src/reactor.rs:608:        formatter.debug_struct("Reactor").finish_non_exhaustive()
+src/reactor.rs:612:impl fmt::Debug for ReactorHandle {
+src/reactor.rs:615:            .debug_struct("ReactorHandle")
+src/reactor.rs:625:    use super::{Interest, RawDescriptor, ReactorError, Token};
+src/reactor.rs:659:    fn create_wake_pipe() -> Result<(i32, i32), ReactorError> {
+src/reactor.rs:662:            return Err(ReactorError::Io {
+src/reactor.rs:673:                return Err(ReactorError::Io {
+src/reactor.rs:733:        pub(super) fn new() -> Result<Self, ReactorError> {
+src/reactor.rs:738:                    return Err(ReactorError::Io {
+src/reactor.rs:766:                    return Err(ReactorError::Io {
+src/reactor.rs:805:        ) -> Result<(), ReactorError> {
+src/reactor.rs:815:                    Some(libc::EBADF) => ReactorError::ClosedHandle,
+src/reactor.rs:816:                    Some(libc::EEXIST) => ReactorError::AlreadyRegistered,
+src/reactor.rs:817:                    _ => ReactorError::Io {
+src/reactor.rs:832:        ) -> Result<(), ReactorError> {
+src/reactor.rs:837:                    return Err(ReactorError::ClosedHandle);
+[0m$ [0mrustup target list --installed; rustc --version; git status --short; git log --oneline -5
+x86_64-unknown-linux-gnu
+rustc 1.101.0 (4fe83d837 2026-12-22)
+ A phases/phase-170/REPORT.md
+ M src/lib.rs
+ A src/reactor.rs
+ A tests/phase_170_reactor_test.rs
+90e47dc chore(release): bump minor v0.51.0 (phase-169)
+38494ea chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+4edf539 resume phase-169: adopt preserved work
+77e09ab chore(release): bump minor v0.50.0 (phase-168)
+e40acfd chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls phases | tail -20; find ../rbops -maxdepth 2 -iname '*170*' 2>/dev/null | head -20
+phase-189
+phase-191
+phase-192
+phase-193
+phase-195
+phase-196
+phase-197
+phase-198
+phase-199
+phase-200
+phase-201
+phase-202
+phase-203
+phase-204
+phase-205
+phase-206
+phase-207
+phase-208
+phase-209
+phase-214
+[0m$ [0mpython3 - <<'PY'
+import json
+for p in ['../rbops/phases.json','rbops/phases.json']:
+    try:
+        d=json.load(open(p))
+    except Exception as e:
+        continue
+    phases=d.get('phases',d) if isinstance(d,dict) else d
+    if isinstance(phases,dict): phases=phases.values()
+    for ph in phases:
+        if isinstance(ph,dict) and str(ph.get('id')) in ('170','phase-170'):
+            print(json.dumps(ph,indent=2))
+PY
+{
+  "id": "phase-170",
+  "title": "Integrate Non-Blocking Async I/O Event Poller & Reactor Loop",
+  "severity": "major",
+  "depends_on": [
+    "phase-168"
+  ],
+  "risk": "high",
+  "finding": "docs/FUTURE_ROADMAP_AND_DEFERRED.md:472-476; file/network helpers block worker threads synchronously without reactor timer/IO readiness integration.",
+  "goal": "Add async timer and non-blocking stream readiness reactor primitives integrating cleanly with Redblue fibers.",
+  "accept": [
+    "Local async timer & socket reads yield cleanly and wake on readiness",
+    "Timeouts fire cleanly without hanging threads indefinitely",
+    "edge_* tests cover 0ms timeout, already-closed handle, and cancellation before readiness"
+  ],
+  "must_touch": [
+    "src/",
+    "tests/"
+  ],
+  "failure_assert": "required",
+  "timeout_min": 150
+}
+> build · deepseek-v4.1-flash-free
+I'll fix the reactor backend and tests. First, let me make the core changes to `src/reactor.rs`.
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -3,24 +3,24 @@
+ //! Phase 170 connects the fiber runtime to an OS event multiplexer. A fiber
+ //! registers a monotonic timer or a stream file descriptor with the reactor and
+ //! parks on the returned [`Token`] until the timer expires or the stream is
+ //! ready. The reactor itself never spins: on Linux it waits in `epoll_wait`,
+-//! other Unix targets use `poll`, and a self-pipe waker lets another thread
+-//! cancel a handle or wake a parked fiber immediately.
++//! other Unix targets use `poll`, and per-waiter wake pipes let another thread
++//! cancel a handle or wake every parked fiber immediately.
+ //!
+ //! **Handles are one-shot capabilities.** Registering a timer or stream mints a
+ //! fresh [`Token`] that is never reused. Once the handle fires, is cancelled,
+ //! or its outcome is consumed it is closed, and later attempts to cancel or
+ //! park on it fail with [`ReactorError::ClosedHandle`]. A park timeout does not
+ //! close the handle, so a caller can retry after a bounded wait.
+ //!
+ //! **Cancellation before readiness is prompt.** Cancelling an active handle
+-//! records a cancellation outcome and writes one byte to the reactor's self
+-//! pipe, waking a parked fiber with [`ReactorError::Cancelled`] instead of
+-//! leaving it blocked until the remote peer acts. Handles are bounded by
+-//! [`MAX_HANDLES`], and completed cancellation/readiness outcomes by
+-//! [`MAX_COMPLETED_OUTCOMES`], so a program that opens and drops timers in a
+-//! loop cannot exhaust memory.
++//! records a cancellation outcome and writes a wake byte to every parked
++//! waiter's own wake pipe, waking the waiter for that token with
++//! [`ReactorError::Cancelled`] instead of leaving it blocked until the remote
++//! peer acts. Handles are bounded by [`MAX_HANDLES`], and completed
++//! cancellation/readiness outcomes by [`MAX_COMPLETED_OUTCOMES`], so a program
++//! that opens and drops timers in a loop cannot exhaust memory.
+ 
+ use std::collections::{BTreeMap, BTreeSet, HashMap};
+ use std::fmt;
+ use std::sync::{Arc, Mutex};
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -44,10 +44,11 @@
+ pub type RawDescriptor = i32;
+ 
+ /// A one-shot handle minted by the reactor.
+ ///
+-/// Tokens are opaque and never reused. `u64::MAX` is reserved as the exhaustion
+-/// boundary so a forged or stale token can never alias another registration.
++/// Tokens are opaque and never reused. Tokens occupy the lower half of the
++/// `u64` space; the upper half is reserved for internal wake descriptors, so a
++/// forged or stale token can never alias another registration or wake event.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct Token(u64);
+ 
+ impl Token {
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -209,14 +209,19 @@
+     Ready(ReactorEvent),
+     Cancelled,
+ }
+ 
++/// The high bit of the descriptor tag space is reserved for internal wake
++/// descriptors so wake events can never collide with user-visible tokens.
++const INTERNAL_TAG_BASE: u64 = 1 << 63;
++
+ struct State {
+     next_token: u64,
+     active: HashMap<Token, Handle>,
+     streams: HashMap<RawDescriptor, Token>,
+     timers: BTreeSet<(Instant, Token)>,
+     outcomes: BTreeMap<Token, Outcome>,
++    parked: HashMap<Token, usize>,
+ }
+ 
+ impl State {
+     fn new() -> Self {
+@@ -225,20 +230,28 @@
+             active: HashMap::new(),
+             streams: HashMap::new(),
+             timers: BTreeSet::new(),
+             outcomes: BTreeMap::new(),
++            parked: HashMap::new(),
+         }
+     }
+ 
+     fn allocate_token(&mut self) -> Result<Token, ReactorError> {
+         let raw = self.next_token;
++        if raw >= INTERNAL_TAG_BASE {
++            return Err(ReactorError::HandleSpaceExhausted);
++        }
+         let next = raw
+             .checked_add(1)
+             .ok_or(ReactorError::HandleSpaceExhausted)?;
+         self.next_token = next;
+         Ok(Token::from_raw(raw))
+     }
+ 
++    fn is_parked(&self, token: Token) -> bool {
++        self.parked.contains_key(&token)
++    }
++
+     fn record_outcome(&mut self, token: Token, outcome: Outcome) {
+         self.outcomes.insert(token, outcome);
+         while self.outcomes.len() > MAX_COMPLETED_OUTCOMES {
+             let first = match self.outcomes.keys().next().copied() {
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -362,8 +362,25 @@
+         }
+     }
+ }
+ 
++struct ParkRegistration {
++    inner: Arc<Inner>,
++    token: Token,
++}
++
++impl Drop for ParkRegistration {
++    fn drop(&mut self) {
++        let mut state = self.inner.lock_state();
++        if let Some(count) = state.parked.get_mut(&self.token) {
++            *count = count.saturating_sub(1);
++            if *count == 0 {
++                state.parked.remove(&self.token);
++            }
++        }
++    }
++}
++
+ /// A non-blocking timer and stream readiness reactor.
+ ///
+ /// Create one with [`Reactor::new`], register timers with [`Reactor::timer`]
+ /// and stream descriptors with [`Reactor::register_stream`], then park a fiber
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -495,21 +495,35 @@
+         &self,
+         token: Token,
+         timeout: Option<Duration>,
+     ) -> Result<ReactorEvent, ReactorError> {
++        let registration = {
++            let mut state = self.inner.lock_state();
++            let count = state.parked.entry(token).or_insert(0);
++            *count += 1;
++            ParkRegistration {
++                inner: Arc::clone(&self.inner),
++                token,
++            }
++        };
+         let start = Instant::now();
+         let mut polled_zero = false;
+         loop {
++            let generation = self.inner.backend.generation();
+             let snapshot = {
+                 let mut state = self.inner.lock_state();
+                 state.collect_due_timers(Instant::now());
+                 if let Some(outcome) = state.outcomes.remove(&token) {
++                    drop(state);
++                    drop(registration);
+                     return match outcome {
+                         Outcome::Ready(event) => Ok(event),
+                         Outcome::Cancelled => Err(ReactorError::Cancelled),
+                     };
+                 }
+                 if !state.active.contains_key(&token) {
++                    drop(state);
++                    drop(registration);
+                     return Err(ReactorError::ClosedHandle);
+                 }
+                 let elapsed = start.elapsed();
+                 let limit_hit = match timeout {
+@@ -517,8 +531,10 @@
+                     Some(limit) => elapsed >= limit,
+                     None => false,
+                 };
+                 if limit_hit {
++                    drop(state);
++                    drop(registration);
+                     return Err(ReactorError::Timeout);
+                 }
+                 let remaining = timeout.map(|limit| limit.saturating_sub(elapsed));
+                 if timeout.is_some_and(|limit| limit.is_zero()) {
+@@ -533,12 +549,18 @@
+                 let wait = min_timeout(remaining, next_timer);
+                 (wait, state.stream_snapshot())
+             };
+             let (wait, snapshot) = snapshot;
+-            let events = self.inner.backend.wait(wait, &snapshot)?;
+-            let mut state = self.inner.lock_state();
+-            state.collect_due_timers(Instant::now());
+-            self.inner.apply_stream_events(&mut state, events);
++            let events = self.inner.backend.wait(generation, wait, &snapshot)?;
++            let had_events = !events.is_empty();
++            {
++                let mut state = self.inner.lock_state();
++                state.collect_due_timers(Instant::now());
++                self.inner.apply_stream_events(&mut state, events);
++            }
++            if had_events {
++                self.inner.backend.wake();
++            }
+         }
+     }
+ 
+     /// Waits until at least one handle fires, or `timeout` elapses.
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -564,29 +564,33 @@
+     }
+ 
+     /// Waits until at least one handle fires, or `timeout` elapses.
+     ///
+-    /// Ready outcomes are returned in ascending token order and consumed;
+-    /// cancellation outcomes are left for a parked waiter. An empty vector
+-    /// means the timeout elapsed without any ready event. This is the entry
+-    /// point a fiber scheduler loop calls to turn reactor readiness into wakeups
+-    /// for the fibers that registered the handles.
++    /// Ready outcomes are returned in ascending token order and consumed. A
++    /// ready outcome whose token currently has a thread parked in
++    /// [`Reactor::park`] is left for that waiter, so mixed `park` and
++    /// `wait_events` use never steals an event; cancellation outcomes are also
++    /// left for a parked waiter. An empty vector means the timeout elapsed
++    /// without any ready event. This is the entry point a fiber scheduler loop
++    /// calls to turn reactor readiness into wakeups for the fibers that
++    /// registered the handles.
+     pub fn wait_events(
+         &self,
+         timeout: Option<Duration>,
+     ) -> Result<Vec<ReactorEvent>, ReactorError> {
+         let start = Instant::now();
+         let mut polled_zero = false;
+         loop {
++            let generation = self.inner.backend.generation();
+             let wait = {
+                 let mut state = self.inner.lock_state();
+                 state.collect_due_timers(Instant::now());
+                 let ready_tokens: Vec<Token> = state
+                     .outcomes
+                     .iter()
+                     .filter_map(|(token, outcome)| match outcome {
+-                        Outcome::Ready(_) => Some(*token),
+-                        Outcome::Cancelled => None,
++                        Outcome::Ready(_) if !state.is_parked(*token) => Some(*token),
++                        Outcome::Ready(_) | Outcome::Cancelled => None,
+                     })
+                     .collect();
+                 if !ready_tokens.is_empty() {
+                     let mut events = Vec::with_capacity(ready_tokens.len());
+@@ -620,12 +624,18 @@
+                 let snapshot = state.stream_snapshot();
+                 (wait, snapshot)
+             };
+             let (wait, snapshot) = wait;
+-            let events = self.inner.backend.wait(wait, &snapshot)?;
+-            let mut state = self.inner.lock_state();
+-            state.collect_due_timers(Instant::now());
+-            self.inner.apply_stream_events(&mut state, events);
++            let events = self.inner.backend.wait(generation, wait, &snapshot)?;
++            let had_events = !events.is_empty();
++            {
++                let mut state = self.inner.lock_state();
++                state.collect_due_timers(Instant::now());
++                self.inner.apply_stream_events(&mut state, events);
++            }
++            if had_events {
++                self.inner.backend.wake();
++            }
+         }
+     }
+ }
+ 
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -681,27 +681,65 @@
+ }
+ 
+ #[cfg(unix)]
+ mod backend {
++    use std::collections::BTreeMap;
+     use std::io;
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::sync::Mutex;
+     use std::time::Duration;
+ 
+-    use super::{Interest, RawDescriptor, ReactorError, Token};
++    use super::{Interest, RawDescriptor, ReactorError, Token, INTERNAL_TAG_BASE};
+ 
+     #[cfg(target_os = "linux")]
+     pub(super) struct Backend {
+         epoll_fd: i32,
+-        wake_read: i32,
+-        wake_write: i32,
++        generation: AtomicU64,
++        next_waiter: AtomicU64,
++        waiters: Mutex<BTreeMap<u64, RawDescriptor>>,
+     }
+ 
+     #[cfg(all(unix, not(target_os = "linux")))]
+     pub(super) struct Backend {
+-        wake_read: i32,
+-        wake_write: i32,
++        generation: AtomicU64,
++        next_waiter: AtomicU64,
++        waiters: Mutex<BTreeMap<u64, RawDescriptor>>,
+     }
+ 
+-    #[cfg(target_os = "linux")]
++    struct WaitRegistration<'a> {
++        backend: &'a Backend,
++        tag: u64,
++        read_fd: i32,
++        write_fd: i32,
++    }
++
++    impl Drop for WaitRegistration<'_> {
++        fn drop(&mut self) {
++            {
++                let mut waiters = self
++                    .backend
++                    .waiters
++                    .lock()
++                    .unwrap_or_else(|poisoned| poisoned.into_inner());
++                waiters.remove(&self.tag);
++            }
++            unsafe {
++                #[cfg(target_os = "linux")]
++                {
++                    let _ = libc::epoll_ctl(
++                        self.backend.epoll_fd,
++                        libc::EPOLL_CTL_DEL,
++                        self.read_fd,
++                        std::ptr::null_mut(),
++                    );
++                }
++                libc::close(self.read_fd);
++                libc::close(self.write_fd);
++            }
++        }
++    }
++
++    #[cfg(unix)]
+     fn set_nonblocking(fd: i32) -> io::Result<()> {
+         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+         if flags < 0 {
+             return Err(io::Error::last_os_error());
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -797,19 +797,8 @@
+             }
+         }
+     }
+ 
+-    fn drain_wake(fd: i32) {
+-        let mut buffer = [0u8; 64];
+-        loop {
+-            let read =
+-                unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len()) };
+-            if read <= 0 {
+-                break;
+-            }
+-        }
+-    }
+-
+     #[cfg(target_os = "linux")]
+     fn interest_mask(interest: Interest) -> u32 {
+         let mut mask = (libc::EPOLLRDHUP | libc::EPOLLERR | libc::EPOLLHUP) as u32;
+         if interest.is_readable() {
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -829,62 +829,70 @@
+                         operation: "epoll_create1",
+                         message: io::Error::last_os_error().to_string(),
+                     });
+                 }
+-                let (wake_read, wake_write) = match create_wake_pipe() {
+-                    Ok(pair) => pair,
+-                    Err(error) => {
+-                        unsafe {
+-                            libc::close(epoll_fd);
+-                        }
+-                        return Err(error);
+-                    }
+-                };
+-                let mut wake_event = libc::epoll_event {
+-                    events: libc::EPOLLIN as u32,
+-                    u64: 0,
+-                };
+-                let added = unsafe {
+-                    libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, wake_read, &mut wake_event)
+-                };
+-                if added < 0 {
+-                    let error = io::Error::last_os_error();
+-                    unsafe {
+-                        libc::close(epoll_fd);
+-                        libc::close(wake_read);
+-                        libc::close(wake_write);
+-                    }
+-                    return Err(ReactorError::Io {
+-                        operation: "epoll_ctl wake pipe",
+-                        message: error.to_string(),
+-                    });
+-                }
+                 Ok(Self {
+                     epoll_fd,
+-                    wake_read,
+-                    wake_write,
++                    generation: AtomicU64::new(0),
++                    next_waiter: AtomicU64::new(1),
++                    waiters: Mutex::new(BTreeMap::new()),
+                 })
+             }
+             #[cfg(all(unix, not(target_os = "linux")))]
+             {
+-                let (wake_read, wake_write) = create_wake_pipe()?;
+                 Ok(Self {
+-                    wake_read,
+-                    wake_write,
++                    generation: AtomicU64::new(0),
++                    next_waiter: AtomicU64::new(1),
++                    waiters: Mutex::new(BTreeMap::new()),
+                 })
+             }
+         }
+ 
++        pub(super) fn generation(&self) -> u64 {
++            self.generation.load(Ordering::Acquire)
++        }
++
+         pub(super) fn wake(&self) {
++            self.generation.fetch_add(1, Ordering::AcqRel);
++            let waiters = self
++                .waiters
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
+             let byte = 1u8;
+-            let written = unsafe {
+-                libc::write(
+-                    self.wake_write,
+-                    (&byte as *const u8).cast::<libc::c_void>(),
+-                    1,
+-                )
++            for fd in waiters.values() {
++                let _ = unsafe {
++                    libc::write(*fd, (&byte as *const u8).cast::<libc::c_void>(), 1)
++                };
++            }
++        }
++
++        fn prepare_waiter(
++            &self,
++            observed_generation: u64,
++        ) -> Result<Option<WaitRegistration<'_>>, ReactorError> {
++            if self.generation.load(Ordering::Acquire) != observed_generation {
++                return Ok(None);
++            }
++            let (read_fd, write_fd) = create_wake_pipe()?;
++            let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
++            let tag = INTERNAL_TAG_BASE | (id & (INTERNAL_TAG_BASE - 1));
++            let registration = WaitRegistration {
++                backend: self,
++                tag,
++                read_fd,
++                write_fd,
+             };
+-            let _ = written;
++            let mut waiters = self
++                .waiters
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            if self.generation.load(Ordering::Acquire) != observed_generation {
++                drop(waiters);
++                return Ok(None);
++            }
++            waiters.insert(tag, write_fd);
++            drop(waiters);
++            Ok(Some(registration))
+         }
+ 
+         #[cfg(target_os = "linux")]
+         pub(super) fn register(
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -955,11 +955,34 @@
+ 
+         #[cfg(target_os = "linux")]
+         pub(super) fn wait(
+             &self,
++            observed_generation: u64,
+             timeout: Option<Duration>,
+             _streams: &[(Token, RawDescriptor, Interest)],
+         ) -> Result<Vec<(Token, super::Readiness)>, ReactorError> {
++            let registration = match self.prepare_waiter(observed_generation)? {
++                Some(registration) => registration,
++                None => return Ok(Vec::new()),
++            };
++            let mut wake_event = libc::epoll_event {
++                events: libc::EPOLLIN as u32,
++                u64: registration.tag,
++            };
++            let added = unsafe {
++                libc::epoll_ctl(
++                    self.epoll_fd,
++                    libc::EPOLL_CTL_ADD,
++                    registration.read_fd,
++                    &mut wake_event,
++                )
++            };
++            if added < 0 {
++                return Err(ReactorError::Io {
++                    operation: "epoll_ctl add wake",
++                    message: io::Error::last_os_error().to_string(),
++                });
++            }
+             let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+             let ready = unsafe {
+                 libc::epoll_wait(
+                     self.epoll_fd,
+@@ -979,30 +1002,37 @@
+                 });
+             }
+             let mut collected = Vec::with_capacity(ready as usize);
+             for event in events.iter().take(ready as usize) {
+-                if event.u64 == 0 {
+-                    drain_wake(self.wake_read);
+-                } else {
+-                    collected.push((
+-                        Token::from_raw(event.u64),
+-                        readiness_from_epoll(event.events),
+-                    ));
++                if event.u64 & INTERNAL_TAG_BASE != 0 {
++                    // A broadcast wake (our own or another waiter's pipe) means
++                    // shared state may have changed; return promptly so the
++                    // caller re-checks outcomes before waiting again.
++                    continue;
+                 }
++                collected.push((
++                    Token::from_raw(event.u64),
++                    readiness_from_epoll(event.events),
++                ));
+             }
+             collected.sort_by_key(|(token, _)| token.get());
+             Ok(collected)
+         }
+ 
+         #[cfg(all(unix, not(target_os = "linux")))]
+         pub(super) fn wait(
+             &self,
++            observed_generation: u64,
+             timeout: Option<Duration>,
+             streams: &[(Token, RawDescriptor, Interest)],
+         ) -> Result<Vec<(Token, super::Readiness)>, ReactorError> {
++            let registration = match self.prepare_waiter(observed_generation)? {
++                Some(registration) => registration,
++                None => return Ok(Vec::new()),
++            };
+             let mut poll_fds = Vec::with_capacity(streams.len() + 1);
+             poll_fds.push(libc::pollfd {
+-                fd: self.wake_read,
++                fd: registration.read_fd,
+                 events: libc::POLLIN,
+                 revents: 0,
+             });
+             for (_, fd, interest) in streams {
+@@ -1037,11 +1067,8 @@
+                 });
+             }
+             let mut collected = Vec::new();
+             if ready > 0 {
+-                if poll_fds[0].revents & libc::POLLIN != 0 {
+-                    drain_wake(self.wake_read);
+-                }
+                 for (index, (token, _, _)) in streams.iter().enumerate() {
+                     let revents = poll_fds[index + 1].revents;
+                     if revents == 0 {
+                         continue;
+@@ -1056,15 +1083,13 @@
+             Ok(collected)
+         }
+     }
+ 
++    #[cfg(target_os = "linux")]
+     impl Drop for Backend {
+         fn drop(&mut self) {
+             unsafe {
+-                #[cfg(target_os = "linux")]
+                 libc::close(self.epoll_fd);
+-                libc::close(self.wake_read);
+-                libc::close(self.wake_write);
+             }
+         }
+     }
+ }
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -1095,9 +1095,8 @@
+ }
+ 
+ #[cfg(not(unix))]
+ mod backend {
+-    use std::io;
+     use std::sync::{Condvar, Mutex};
+     use std::time::{Duration, Instant};
+ 
+     use super::{Interest, RawDescriptor, ReactorError, Token};
+@@ -1114,8 +1113,16 @@
+                 wake: Condvar::new(),
+             })
+         }
+ 
++        pub(super) fn generation(&self) -> u64 {
++            let generation = self
++                .generation
++                .lock()
++                .unwrap_or_else(|poisoned| poisoned.into_inner());
++            *generation
++        }
++
+         pub(super) fn wake(&self) {
+             let mut generation = self
+                 .generation
+                 .lock()
+@@ -1136,19 +1143,21 @@
+         pub(super) fn deregister(&self, _fd: RawDescriptor) {}
+ 
+         pub(super) fn wait(
+             &self,
++            observed_generation: u64,
+             timeout: Option<Duration>,
+             _streams: &[(Token, RawDescriptor, Interest)],
+         ) -> Result<Vec<(Token, super::Readiness)>, ReactorError> {
+-            let generation = self
++            let deadline = match timeout {
++                Some(duration) => Instant::now().checked_add(duration),
++                None => None,
++            };
++            let mut generation = self
+                 .generation
+                 .lock()
+                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+-            let observed = *generation;
+-            let deadline = timeout.map(|duration| Instant::now() + duration);
+-            let mut generation = generation;
+-            while *generation == observed {
++            while *generation == observed_generation {
+                 if let Some(deadline) = deadline {
+                     let remaining = deadline.saturating_duration_since(Instant::now());
+                     if remaining.is_zero() {
+                         break;
+@@ -1167,9 +1176,8 @@
+                         .wait(generation)
+                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                 }
+             }
+-            let _ = io::ErrorKind::WouldBlock;
+             Ok(Vec::new())
+         }
+     }
+ }
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo check --lib 2>&1 | tail -60
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 5.00s
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_170_reactor_test.rs
+Index: tests/phase_170_reactor_test.rs
+===================================================================
+--- tests/phase_170_reactor_test.rs
++++ tests/phase_170_reactor_test.rs
+@@ -76,13 +76,20 @@
+         reactor.readable(-1),
+         Err(ReactorError::ClosedHandle),
+         "a negative descriptor is refused as closed"
+     );
++    #[cfg(unix)]
+     assert_eq!(
+         reactor.register_stream(1_000_000, Interest::ReadWrite),
+         Err(ReactorError::ClosedHandle),
+         "a descriptor that is not open is refused as closed"
+     );
++    #[cfg(not(unix))]
++    assert_eq!(
++        reactor.register_stream(1_000_000, Interest::ReadWrite),
++        Err(ReactorError::Unsupported),
++        "stream readiness is cleanly unsupported off Unix"
++    );
+ 
+     let timer = reactor
+         .timer(Duration::from_secs(60))
+         .expect("timer registers");
+
+[0m← [0mEdit tests/phase_170_reactor_test.rs
+Index: tests/phase_170_reactor_test.rs
+===================================================================
+--- tests/phase_170_reactor_test.rs
++++ tests/phase_170_reactor_test.rs
+@@ -150,42 +150,64 @@
+         "cancellation must wake the waiter promptly, not at the timer deadline: {elapsed:?}"
+     );
+ }
+ 
++#[cfg(unix)]
+ #[test]
+ fn edge_cancellation_before_socket_readiness_wakes_waiter() {
+-    #[cfg(unix)]
+-    {
+-        let reactor = Reactor::new().expect("reactor starts");
+-        let (server, _client) = UnixStream::pair().expect("socket pair opens");
+-        server
+-            .set_nonblocking(true)
+-            .expect("server socket becomes non-blocking");
+-        let token = reactor
+-            .readable(server.as_raw_fd())
+-            .expect("socket registers for readable readiness");
+-        let handle = reactor.handle();
+-        let canceller = thread::spawn(move || {
+-            thread::sleep(Duration::from_millis(30));
+-            handle.cancel(token)
+-        });
+-        let started = Instant::now();
+-        let result = reactor.park(token, Some(Duration::from_secs(5)));
+-        let elapsed = started.elapsed();
+-        assert_eq!(
+-            canceller.join().expect("canceller joins"),
+-            Ok(()),
+-            "socket cancellation succeeds before readiness"
+-        );
+-        assert_eq!(result, Err(ReactorError::Cancelled));
+-        assert!(
+-            elapsed < Duration::from_secs(2),
+-            "socket cancellation must not wait for readiness: {elapsed:?}"
+-        );
+-    }
++    let reactor = Reactor::new().expect("reactor starts");
++    let (server, _client) = UnixStream::pair().expect("socket pair opens");
++    server
++        .set_nonblocking(true)
++        .expect("server socket becomes non-blocking");
++    let token = reactor
++        .readable(server.as_raw_fd())
++        .expect("socket registers for readable readiness");
++    let handle = reactor.handle();
++    let canceller = thread::spawn(move || {
++        thread::sleep(Duration::from_millis(30));
++        handle.cancel(token)
++    });
++    let started = Instant::now();
++    let result = reactor.park(token, Some(Duration::from_secs(5)));
++    let elapsed = started.elapsed();
++    assert_eq!(
++        canceller.join().expect("canceller joins"),
++        Ok(()),
++        "socket cancellation succeeds before readiness"
++    );
++    assert_eq!(result, Err(ReactorError::Cancelled));
++    assert!(
++        elapsed < Duration::from_secs(2),
++        "socket cancellation must not wait for readiness: {elapsed:?}"
++    );
+ }
+ 
++#[cfg(not(unix))]
+ #[test]
++fn edge_non_unix_stream_readiness_is_cleanly_unsupported() {
++    let reactor = Reactor::new().expect("reactor starts");
++    assert_eq!(
++        reactor.register_stream(0, Interest::ReadWrite),
++        Err(ReactorError::Unsupported),
++        "non-Unix stream registration reports Unsupported"
++    );
++    assert_eq!(
++        reactor.readable(0),
++        Err(ReactorError::Unsupported),
++        "non-Unix readable registration reports Unsupported"
++    );
++    let timer = reactor
++        .timer(Duration::ZERO)
++        .expect("timer registration still works off Unix");
++    assert_eq!(
++        reactor.park(timer, Some(Duration::from_secs(1))),
++        Ok(ReactorEvent::TimerFired { token: timer }),
++        "the timer side of the reactor remains functional off Unix"
++    );
++}
++
++#[test]
+ fn edge_timeout_fires_without_hanging_the_waiter() {
+     let reactor = Reactor::new().expect("reactor starts");
+     let far = reactor
+         .timer(Duration::from_secs(60))
+
+[0m← [0mEdit tests/phase_170_reactor_test.rs
+Index: tests/phase_170_reactor_test.rs
+===================================================================
+--- tests/phase_170_reactor_test.rs
++++ tests/phase_170_reactor_test.rs
+@@ -375,9 +375,9 @@
+     reactor.cancel(replacement).expect("replacement cancels");
+ }
+ 
+ #[test]
+-fn edge_scheduler_fiber_parks_on_reactor_and_wakes_on_timeout_or_cancel() {
++fn edge_scheduler_worker_task_parks_on_reactor_and_wakes_on_timer_or_cancel() {
+     let reactor = Arc::new(Reactor::new().expect("reactor starts"));
+     let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+ 
+     let timer = reactor
+@@ -390,9 +390,9 @@
+     assert_eq!(results.len(), 1);
+     assert_eq!(
+         results[0]
+             .as_ref()
+-            .expect("scheduler fiber returns its reactor result"),
++            .expect("scheduler worker returns its reactor result"),
+         &Ok(ReactorEvent::TimerFired { token: timer })
+     );
+ 
+     let cancelled = reactor
+@@ -410,10 +410,71 @@
+     assert_eq!(canceller.join().expect("canceller joins"), Ok(()));
+     assert_eq!(
+         results[0]
+             .as_ref()
+-            .expect("scheduler fiber observes cancellation"),
++            .expect("scheduler worker observes cancellation"),
+         &Err(ReactorError::Cancelled)
+     );
+ 
+     scheduler.shutdown().expect("scheduler shuts down cleanly");
+ }
++
++#[test]
++fn edge_cancellation_wakes_intended_waiter_among_multiple_parked_threads() {
++    let reactor = Arc::new(Reactor::new().expect("reactor starts"));
++    let first = reactor
++        .timer(Duration::from_secs(60))
++        .expect("first timer registers");
++    let second = reactor
++        .timer(Duration::from_secs(60))
++        .expect("second timer registers");
++
++    let first_reactor = Arc::clone(&reactor);
++    let first_waiter =
++        thread::spawn(move || first_reactor.park(first, Some(Duration::from_secs(5))));
++    let second_reactor = Arc::clone(&reactor);
++    let second_waiter =
++        thread::spawn(move || second_reactor.park(second, Some(Duration::from_secs(5))));
++    thread::sleep(Duration::from_millis(50));
++
++    let handle = reactor.handle();
++    let cancel_started = Instant::now();
++    assert_eq!(handle.cancel(first), Ok(()));
++    assert_eq!(
++        first_waiter.join().expect("first waiter joins"),
++        Err(ReactorError::Cancelled),
++        "the intended waiter observes its cancellation"
++    );
++    assert!(
++        cancel_started.elapsed() < Duration::from_secs(2),
++        "cancellation must wake the intended waiter promptly: {:?}",
++        cancel_started.elapsed()
++    );
++
++    let second_cancel_started = Instant::now();
++    assert_eq!(handle.cancel(second), Ok(()));
++    assert_eq!(
++        second_waiter.join().expect("second waiter joins"),
++        Err(ReactorError::Cancelled),
++        "the other waiter still receives its own cancellation"
++    );
++    assert!(
++        second_cancel_started.elapsed() < Duration::from_secs(2),
++        "the second waiter must also wake promptly: {:?}",
++        second_cancel_started.elapsed()
++    );
++}
++
++#[test]
++fn edge_timer_overflow_is_refused() {
++    let reactor = Reactor::new().expect("reactor starts");
++    assert_eq!(
++        reactor.timer(Duration::MAX),
++        Err(ReactorError::TimerOverflow),
++        "a timer delay that overflows the monotonic clock is refused cleanly"
++    );
++    assert_eq!(
++        reactor.register_timer(Duration::MAX),
++        Err(ReactorError::TimerOverflow),
++        "the register_timer alias reports the same TimerOverflow error"
++    );
++}
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_170_reactor_test.rs
+Index: tests/phase_170_reactor_test.rs
+===================================================================
+--- tests/phase_170_reactor_test.rs
++++ tests/phase_170_reactor_test.rs
+@@ -477,4 +477,19 @@
+         Err(ReactorError::TimerOverflow),
+         "the register_timer alias reports the same TimerOverflow error"
+     );
+ }
++
++#[cfg(not(unix))]
++#[test]
++fn edge_max_duration_wait_events_does_not_panic_and_wakes() {
++    let reactor = Arc::new(Reactor::new().expect("reactor starts"));
++    let waiter_reactor = Arc::clone(&reactor);
++    let waiter = thread::spawn(move || waiter_reactor.wait_events(Some(Duration::MAX)));
++    thread::sleep(Duration::from_millis(50));
++    reactor.wake();
++    assert_eq!(
++        waiter.join().expect("waiter joins").expect("wait returns"),
++        Vec::new(),
++        "an unbounded wait returns cleanly after an explicit wake"
++    );
++}
+
+[0m← [0mEdit src/reactor.rs
+Index: src/reactor.rs
+===================================================================
+--- src/reactor.rs
++++ src/reactor.rs
+@@ -1214,5 +1214,31 @@
+             .token(),
+             Token::from_raw(7)
+         );
+     }
++
++    #[test]
++    fn edge_wait_events_leaves_ready_outcome_for_parked_waiter() {
++        let reactor = Reactor::new().expect("reactor starts");
++        let token = reactor.timer(Duration::ZERO).expect("timer registers");
++        let registration = {
++            let mut state = reactor.inner.lock_state();
++            *state.parked.entry(token).or_insert(0) += 1;
++            ParkRegistration {
++                inner: Arc::clone(&reactor.inner),
++                token,
++            }
++        };
++        let events = reactor
++            .wait_events(Some(Duration::ZERO))
++            .expect("wait_events returns");
++        assert!(
++            events.is_empty(),
++            "wait_events must not steal an outcome owned by a parked waiter"
++        );
++        drop(registration);
++        let event = reactor
++            .park(token, Some(Duration::from_secs(1)))
++            .expect("the parked waiter consumes its ready outcome");
++        assert_eq!(event, ReactorEvent::TimerFired { token });
++    }
+ }
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all && cargo test --lib reactor 2>&1 | tail -60 && cargo test --test phase_170_reactor_test 2>&1 | tail -80
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 12.77s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/d57ca69c8d284359/out/redblue-d57ca69c8d284359)
+
+running 3 tests
+test reactor::tests::edge_interest_and_readiness_flags_compose ... ok
+test reactor::tests::edge_zero_delay_timer_is_due_immediately ... ok
+test reactor::tests::edge_wait_events_leaves_ready_outcome_for_parked_waiter ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1027 filtered out; finished in 0.00s
+
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 10.31s
+[1m[92m     Running[0m tests/phase_170_reactor_test.rs (target/debug/build/redblue/2b1279cbeb6a43c0/out/phase_170_reactor_test-2b1279cbeb6a43c0)
+
+running 13 tests
+test edge_already_closed_handle_is_refused ... ok
+test async_timer_wakes_parked_fiber ... ok
+test edge_duplicate_stream_registration_is_refused_and_reusable_after_fire ... ok
+test edge_handles_and_wakeup_surface_are_bounded ... ok
+test edge_cancellation_before_readiness_wakes_waiter_promptly ... ok
+test edge_cancellation_before_socket_readiness_wakes_waiter ... ok
+test edge_cancellation_wakes_intended_waiter_among_multiple_parked_threads ... ok
+test edge_socket_readiness_wakes_parked_fiber_and_supports_nonblocking_read ... ok
+test edge_timer_overflow_is_refused ... ok
+test edge_zero_millisecond_timer_and_zero_timeout_poll ... ok
+test edge_scheduler_worker_task_parks_on_reactor_and_wakes_on_timer_or_cancel ... ok
+test edge_multiple_timers_wake_in_deadline_order ... ok
+test edge_timeout_fires_without_hanging_the_waiter ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mrustup target list --installed; timeout 30 rustup target add x86_64-unknown-freebsd 2>&1 | tail -20
+x86_64-unknown-linux-gnu
+info: downloading component rust-std
+> build · deepseek-v4.1-flash-free
+[0m$ [0mrustup target list --installed
+x86_64-unknown-freebsd
+x86_64-unknown-linux-gnu
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo check --target x86_64-unknown-freebsd --lib 2>&1 | tail -80
+cargo:rustc-check-cfg=cfg(libressl400)
+  cargo:rustc-check-cfg=cfg(libressl410)
+  cargo:rustc-check-cfg=cfg(libressl420)
+  cargo:rustc-check-cfg=cfg(libressl430)
+  cargo:rustc-check-cfg=cfg(ossl101)
+  cargo:rustc-check-cfg=cfg(ossl102)
+  cargo:rustc-check-cfg=cfg(ossl102f)
+  cargo:rustc-check-cfg=cfg(ossl102h)
+  cargo:rustc-check-cfg=cfg(ossl110)
+  cargo:rustc-check-cfg=cfg(ossl110f)
+  cargo:rustc-check-cfg=cfg(ossl110g)
+  cargo:rustc-check-cfg=cfg(ossl110h)
+  cargo:rustc-check-cfg=cfg(ossl111)
+  cargo:rustc-check-cfg=cfg(ossl111b)
+  cargo:rustc-check-cfg=cfg(ossl111c)
+  cargo:rustc-check-cfg=cfg(ossl111d)
+  cargo:rustc-check-cfg=cfg(ossl300)
+  cargo:rustc-check-cfg=cfg(ossl310)
+  cargo:rustc-check-cfg=cfg(ossl320)
+  cargo:rustc-check-cfg=cfg(ossl330)
+  cargo:rustc-check-cfg=cfg(ossl340)
+  cargo:rustc-check-cfg=cfg(ossl400)
+  cargo:rerun-if-env-changed=X86_64_UNKNOWN_FREEBSD_OPENSSL_LIB_DIR
+  X86_64_UNKNOWN_FREEBSD_OPENSSL_LIB_DIR unset
+  cargo:rerun-if-env-changed=OPENSSL_LIB_DIR
+  OPENSSL_LIB_DIR unset
+  cargo:rerun-if-env-changed=X86_64_UNKNOWN_FREEBSD_OPENSSL_INCLUDE_DIR
+  X86_64_UNKNOWN_FREEBSD_OPENSSL_INCLUDE_DIR unset
+  cargo:rerun-if-env-changed=OPENSSL_INCLUDE_DIR
+  OPENSSL_INCLUDE_DIR unset
+  cargo:rerun-if-env-changed=X86_64_UNKNOWN_FREEBSD_OPENSSL_DIR
+  X86_64_UNKNOWN_FREEBSD_OPENSSL_DIR unset
+  cargo:rerun-if-env-changed=OPENSSL_DIR
+  OPENSSL_DIR unset
+  cargo:rerun-if-env-changed=OPENSSL_NO_PKG_CONFIG
+  cargo:rerun-if-env-changed=PKG_CONFIG_ALLOW_CROSS_x86_64-unknown-freebsd
+  cargo:rerun-if-env-changed=PKG_CONFIG_ALLOW_CROSS_x86_64_unknown_freebsd
+  cargo:rerun-if-env-changed=TARGET_PKG_CONFIG_ALLOW_CROSS
+  cargo:rerun-if-env-changed=PKG_CONFIG_ALLOW_CROSS
+  cargo:rerun-if-env-changed=PKG_CONFIG_x86_64-unknown-freebsd
+  cargo:rerun-if-env-changed=PKG_CONFIG_x86_64_unknown_freebsd
+  cargo:rerun-if-env-changed=TARGET_PKG_CONFIG
+  cargo:rerun-if-env-changed=PKG_CONFIG
+  cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64-unknown-freebsd
+  cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR_x86_64_unknown_freebsd
+  cargo:rerun-if-env-changed=TARGET_PKG_CONFIG_SYSROOT_DIR
+  cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR
+
+
+  Could not find openssl via pkg-config:
+  pkg-config has not been configured to support cross-compilation.
+
+  Install a sysroot for the target platform and configure it via
+  PKG_CONFIG_SYSROOT_DIR and PKG_CONFIG_PATH, or install a
+  cross-compiling wrapper for pkg-config and set it via
+  PKG_CONFIG environment variable.
+
+  cargo:warning=Could not find directory of OpenSSL installation, and this `-sys` crate cannot proceed without this knowledge. If OpenSSL is installed and this crate had trouble finding it,  you can set the `OPENSSL_DIR` environment variable for the compilation process. See stderr section below for further information.
+
+  --- stderr
+
+
+  Could not find directory of OpenSSL installation, and this `-sys` crate cannot
+  proceed without this knowledge. If OpenSSL is installed and this crate had
+  trouble finding it,  you can set the `OPENSSL_DIR` environment variable for the
+  compilation process.
+
+  Make sure you also have the development packages of openssl installed.
+  For example, `libssl-dev` on Ubuntu or `openssl-devel` on Fedora.
+
+  If you're in a situation where you think the directory *should* be found
+  automatically, please open a bug at https://github.com/rust-openssl/rust-openssl
+  and include information about your system as well as this message.
+
+  $HOST = x86_64-unknown-linux-gnu
+  $TARGET = x86_64-unknown-freebsd
+  openssl-sys = 0.9.117
+
+
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1,180p' Cargo.toml
+[package]
+name = "redblue"
+version = "0.51.0"
+edition = "2021"
+authors = ["Redblue Contributors"]
+description = "A programming language as readable as plain English"
+license = "MIT"
+repository = "https://github.com/authorss81/redblue"
+keywords = ["programming-language", "compiler"]
+categories = ["compiler", "development-tools"]
+
+[[bin]]
+name = "rb"
+path = "src/main.rs"
+
+# The benchmark harness. It is a plain binary, not a `[[bench]]` target: a
+# `[[bench]]` is built and executed by `cargo test --all-targets`, and a
+# measurement that writes `BENCH.md` must not run inside the test gate. The
+# workloads' correctness checks do run there, via `tests/bench_test.rs`.
+[[bin]]
+name = "rb-bench"
+path = "tests/bench/runner.rs"
+
+# `cdylib` is what makes the WebAssembly playground module: it is the crate type
+# that emits a `.wasm` and exports every `#[no_mangle]` symbol the library
+# defines, which is what `wasm/redblue.js` calls. Built with:
+#
+#   rustup target add wasm32-unknown-unknown
+#   cargo build --release --target wasm32-unknown-unknown --lib
+#
+# writing `target/wasm32-unknown-unknown/release/redblue.wasm`. `rlib` is kept
+# so the native `rb` binary and the test suite link exactly as they did.
+[lib]
+name = "redblue"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+regex = "1.10"
+chrono = "0.4"
+reqwest = { version = "0.11", features = ["blocking"] }
+encoding_rs = "0.8"
+indexmap = "2"
+rustyline = { version = "18", default-features = false, features = ["custom-bindings", "with-file-history"] }
+base64 = "0.21"
+hex = "0.4"
+sha2 = "0.10"
+uuid = "1"
+ndarray = "0.15"
+unicode-width = "0.2"
+unicode-segmentation = "1.13"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+regex = "1.10"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = true
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 90 rustup target add x86_64-apple-darwin 2>&1 | tail -20 && rustup target list --installed
+info: downloading component rust-std
+x86_64-apple-darwin
+x86_64-unknown-freebsd
+x86_64-unknown-linux-gnu
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo check --target x86_64-apple-darwin --lib 2>&1 | tail -80
+[1m[92m    Checking[0m futures-util v0.3.34
+[1m[92m    Checking[0m tempfile v3.27.0
+[1m[92m   Compiling[0m rustc_version v0.4.1
+[1m[92m    Checking[0m indexmap v2.14.2
+[1m[92m    Checking[0m security-framework v3.7.0
+[1m[92m    Checking[0m tracing v0.1.44
+[1m[92m    Checking[0m icu_normalizer v2.3.0
+[1m[92m    Checking[0m icu_properties v2.3.0
+[1m[92m    Checking[0m tokio-util v0.7.19
+[1m[92m    Checking[0m crypto-common v0.1.7
+[1m[92m    Checking[0m block-buffer v0.10.4
+[1m[92m   Compiling[0m system-configuration-sys v0.5.0
+[1m[92m    Checking[0m try-lock v0.2.5
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m    Checking[0m percent-encoding v2.3.2
+[1m[92m   Compiling[0m cfg_aliases v0.2.2
+[1m[92m   Compiling[0m nix v0.31.3
+[1m[92m    Checking[0m form_urlencoded v1.2.2
+[1m[92m   Compiling[0m encoding_rs v0.8.42
+[1m[92m    Checking[0m want v0.3.1
+[1m[92m    Checking[0m h2 v0.3.27
+[1m[92m    Checking[0m digest v0.10.7
+[1m[92m    Checking[0m idna_adapter v1.2.2
+[1m[92m   Compiling[0m curve25519-dalek v4.1.3
+[1m[92m    Checking[0m http-body v0.4.6
+[1m[92m    Checking[0m futures-channel v0.3.34
+[1m[92m    Checking[0m socket2 v0.5.10
+[1m[92m   Compiling[0m matrixmultiply v0.3.11
+[1m[92m    Checking[0m httpdate v1.0.3
+[1m[92m    Checking[0m cpufeatures v0.2.17
+[1m[92m    Checking[0m tower-service v0.3.3
+[1m[92m   Compiling[0m curve25519-dalek-derive v0.1.1
+[1m[92m    Checking[0m tokio-native-tls v0.3.1
+[1m[92m    Checking[0m idna v1.1.0
+[1m[92m    Checking[0m nibble_vec v0.1.0
+[1m[92m    Checking[0m aho-corasick v1.1.5
+[1m[92m    Checking[0m core-foundation v0.9.4
+[1m[92m    Checking[0m base64 v0.21.7
+[1m[92m    Checking[0m core_detect v1.0.0
+[1m[92m    Checking[0m rawpointer v0.2.1
+[1m[92m    Checking[0m zeroize v1.9.2
+[1m[92m    Checking[0m endian-type v0.2.0
+[1m[92m   Compiling[0m multiversion_no_op v1.0.0
+[1m[92m    Checking[0m subtle v2.6.1
+[1m[92m    Checking[0m bitflags v1.3.2
+[1m[92m    Checking[0m scopeguard v1.2.0
+[1m[92m    Checking[0m log v0.4.34
+[1m[92m    Checking[0m regex-syntax v0.8.11
+[1m[92m    Checking[0m signature v2.2.0
+[1m[92m    Checking[0m ryu v1.0.23
+[1m[92m    Checking[0m simdutf8 v0.1.5
+[1m[92m    Checking[0m hyper v0.14.32
+[1m[92m    Checking[0m serde_urlencoded v0.7.1
+[1m[92m    Checking[0m ed25519 v2.2.3
+[1m[92m    Checking[0m system-configuration v0.5.1
+[1m[92m    Checking[0m radix_trie v0.3.0
+[1m[92m    Checking[0m regex-automata v0.4.18
+[1m[92m    Checking[0m rustls-pemfile v1.0.4
+[1m[92m    Checking[0m url v2.5.8
+[1m[92m    Checking[0m sha2 v0.10.9
+[1m[92m    Checking[0m hyper-tls v0.5.0
+[1m[92m    Checking[0m num-complex v0.4.6
+[1m[92m    Checking[0m num-integer v0.1.47
+[1m[92m    Checking[0m iana-time-zone v0.1.65
+[1m[92m    Checking[0m ipnet v2.12.2
+[1m[92m    Checking[0m unicode-segmentation v1.13.3
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Checking[0m sync_wrapper v0.1.2
+[1m[92m    Checking[0m unicode-width v0.2.2
+[1m[92m    Checking[0m mime v0.3.17
+[1m[92m    Checking[0m utf8parse v0.2.2
+[1m[92m    Checking[0m reqwest v0.11.27
+[1m[92m    Checking[0m chrono v0.4.45
+[1m[92m    Checking[0m rustyline v18.0.1
+[1m[92m    Checking[0m regex v1.13.1
+[1m[92m    Checking[0m ndarray v0.15.6
+[1m[92m    Checking[0m ed25519-dalek v2.2.0
+[1m[92m    Checking[0m uuid v1.29.0
+[1m[92m    Checking[0m hex v0.4.3
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 17.11s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mtimeout 90 rustup target add x86_64-pc-windows-gnu 2>&1 | tail -20 && rustup target list --installed
+info: downloading component rust-std
+x86_64-apple-darwin
+x86_64-pc-windows-gnu
+x86_64-unknown-freebsd
+x86_64-unknown-linux-gnu
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo check --target x86_64-pc-windows-gnu --lib --test phase_170_reactor_test 2>&1 | tail -100
+[1m[92m   Compiling[0m icu_normalizer_data v2.3.0
+[1m[92m   Compiling[0m windows_x86_64_gnu v0.48.5
+[1m[92m    Checking[0m fnv v1.0.7
+[1m[92m    Checking[0m once_cell v1.21.4
+[1m[92m    Checking[0m icu_provider v2.3.1
+[1m[92m    Checking[0m tracing-core v0.1.36
+[1m[92m    Checking[0m http v0.2.12
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m num-traits v0.2.19
+[1m[92m    Checking[0m windows-targets v0.52.6
+[1m[92m    Checking[0m equivalent v1.0.2
+[1m[92m    Checking[0m futures-sink v0.3.34
+[1m[92m    Checking[0m futures-task v0.3.34
+[1m[92m    Checking[0m futures-io v0.3.34
+[1m[92m    Checking[0m slab v0.4.12
+[1m[92m    Checking[0m hashbrown v0.17.1
+[1m[92m   Compiling[0m httparse v1.10.1
+[1m[92m    Checking[0m futures-util v0.3.34
+[1m[92m    Checking[0m icu_properties v2.3.0
+[1m[92m    Checking[0m indexmap v2.14.2
+[1m[92m   Compiling[0m native-tls v0.2.18
+[1m[92m    Checking[0m block-buffer v0.10.4
+[1m[92m    Checking[0m crypto-common v0.1.7
+[1m[92m    Checking[0m icu_normalizer v2.3.0
+[1m[92m    Checking[0m windows-sys v0.52.0
+[1m[92m    Checking[0m tracing v0.1.44
+[1m[92m    Checking[0m try-lock v0.2.5
+[1m[92m    Checking[0m percent-encoding v2.3.2
+[1m[92m    Checking[0m want v0.3.1
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m    Checking[0m form_urlencoded v1.2.2
+[1m[92m    Checking[0m windows-targets v0.48.5
+[1m[92m    Checking[0m socket2 v0.5.10
+[1m[92m    Checking[0m idna_adapter v1.2.2
+[1m[92m    Checking[0m digest v0.10.7
+[1m[92m    Checking[0m http-body v0.4.6
+[1m[92m    Checking[0m futures-channel v0.3.34
+[1m[92m    Checking[0m httpdate v1.0.3
+[1m[92m   Compiling[0m libc v0.2.190
+[1m[92m    Checking[0m tower-service v0.3.3
+[1m[92m    Checking[0m cpufeatures v0.2.17
+[1m[92m   Compiling[0m matrixmultiply v0.3.11
+[1m[92m   Compiling[0m curve25519-dalek v4.1.3
+[1m[92m    Checking[0m idna v1.1.0
+[1m[92m    Checking[0m windows-sys v0.48.0
+[1m[92m   Compiling[0m encoding_rs v0.8.42
+[1m[92m    Checking[0m nibble_vec v0.1.0
+[1m[92m    Checking[0m aho-corasick v1.1.5
+[1m[92m    Checking[0m subtle v2.6.1
+[1m[92m    Checking[0m signature v2.2.0
+[1m[92m    Checking[0m core_detect v1.0.0
+[1m[92m    Checking[0m scopeguard v1.2.0
+[1m[92m    Checking[0m rawpointer v0.2.1
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m    Checking[0m mio v1.2.3
+[1m[92m    Checking[0m socket2 v0.6.5
+[1m[92m    Checking[0m schannel v0.1.29
+[1m[92m    Checking[0m log v0.4.34
+[1m[92m    Checking[0m tokio v1.53.2
+[1m[92m    Checking[0m regex-syntax v0.8.11
+[1m[92m    Checking[0m simdutf8 v0.1.5
+[1m[92m    Checking[0m zeroize v1.9.2
+[1m[92m    Checking[0m base64 v0.21.7
+[1m[92m    Checking[0m ryu v1.0.23
+[1m[92m    Checking[0m endian-type v0.2.0
+[1m[92m    Checking[0m error-code v3.4.0
+[1m[92m    Checking[0m regex-automata v0.4.18
+[1m[92m    Checking[0m clipboard-win v5.4.1
+[1m[92m    Checking[0m radix_trie v0.3.0
+[1m[92m    Checking[0m winreg v0.50.0
+[1m[92m    Checking[0m serde_urlencoded v0.7.1
+[1m[92m    Checking[0m rustls-pemfile v1.0.4
+[1m[92m   Compiling[0m getrandom v0.4.3
+[1m[92m    Checking[0m ed25519 v2.2.3
+[1m[92m    Checking[0m url v2.5.8
+[1m[92m    Checking[0m sha2 v0.10.9
+[1m[92m    Checking[0m num-complex v0.4.6
+[1m[92m    Checking[0m tokio-util v0.7.19
+[1m[92m    Checking[0m tokio-native-tls v0.3.1
+[1m[92m    Checking[0m num-integer v0.1.47
+[1m[92m    Checking[0m ipnet v2.12.2
+[1m[92m    Checking[0m bitflags v2.13.2
+[1m[92m    Checking[0m unicode-width v0.2.2
+[1m[92m   Compiling[0m serde_json v1.0.151
+[1m[92m    Checking[0m mime v0.3.17
+[1m[92m    Checking[0m h2 v0.3.27
+[1m[92m    Checking[0m sync_wrapper v0.1.2
+[1m[92m    Checking[0m unicode-segmentation v1.13.3
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Checking[0m ndarray v0.15.6
+[1m[92m    Checking[0m regex v1.13.1
+[1m[92m    Checking[0m ed25519-dalek v2.2.0
+[1m[92m    Checking[0m rustyline v18.0.1
+[1m[92m    Checking[0m chrono v0.4.45
+[1m[92m    Checking[0m uuid v1.29.0
+[1m[92m    Checking[0m hex v0.4.3
+[1m[92m    Checking[0m hyper v0.14.32
+[1m[92m    Checking[0m hyper-tls v0.5.0
+[1m[92m    Checking[0m reqwest v0.11.27
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 17.36s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo check --target x86_64-apple-darwin --test phase_170_reactor_test 2>&1 | tail -40
+[1m[92m   Compiling[0m zmij v1.0.23
+[1m[92m   Compiling[0m serde_json v1.0.151
+[1m[92m    Checking[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 0.69s
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead phases/phase-170/REPORT.md 
+[0m$ [0mwc -l src/reactor.rs tests/phase_170_reactor_test.rs; git diff --stat; git status --short
+1242 src/reactor.rs
+  495 tests/phase_170_reactor_test.rs
+ 1737 total
+ phases/phase-170/REPORT.md      |   60 ++
+ src/lib.rs                      |    1 +
+ src/reactor.rs                  | 1242 +++++++++++++++++++++++++++++++++++++++
+ tests/phase_170_reactor_test.rs |  495 ++++++++++++++++
+ 4 files changed, 1798 insertions(+)
+ A phases/phase-170/REPORT.md
+ M src/lib.rs
+ A src/reactor.rs
+ A tests/phase_170_reactor_test.rs
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings 2>&1 | tail -120
+[1m[92m   Compiling[0m redblue v0.51.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 13.19s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcargo test --lib 2>&1 | tail -40
+test value::cycle_registry_tests::edge_busy_step_preserves_deferred_obligation_until_end_of_run ... ok
+test value::cycle_registry_tests::edge_cache_frame_snapshot_deep_list_tears_down_iteratively ... ok
+test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
+test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
+test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
+test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
+test value::cycle_registry_tests::edge_cycle_through_cache_frame_snapshot_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
+test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step ... ok
+test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
+test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
+test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
+test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
+test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
+test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
+test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
+test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+test runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 1030 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.52s
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -6,12 +6,12 @@
+ 
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
+-| src/reactor.rs | +1087 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with self-pipe waker, Unix `poll` fallback, non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported`, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers and readiness flags |
++| src/reactor.rs | +1242 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with per-waiter wake-pipe broadcast, Unix `poll` fallback (all Unix targets share the non-Linux `fcntl` non-blocking helper), non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported` and `checked_add`-safe timeouts, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), parked-outcome ownership so `wait_events` never steals a parked waiter's event, deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers, readiness flags, and parked outcome ownership |
+ | src/lib.rs | +1 | Registers `pub mod reactor;` |
+-| tests/phase_170_reactor_test.rs | +390 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` fiber tasks |
+-| phases/phase-170/REPORT.md | +60 | Phase evidence report |
++| tests/phase_170_reactor_test.rs | +495 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, concurrent multi-waiter cancellation wakeups, timer overflow refusal, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` worker tasks |
++| phases/phase-170/REPORT.md | +63 | Phase evidence report |
+ 
+ ## Tests added
+ | Test | Edge class covered |
+ |---|---|
+
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -24,11 +24,16 @@
+ | edge_multiple_timers_wake_in_deadline_order | Multiple timers fire in deadline order via `wait_events` |
+ | edge_socket_readiness_wakes_parked_fiber_and_supports_nonblocking_read | Non-blocking Unix socket readable/writable readiness wakes waiter and payload reads cleanly |
+ | edge_duplicate_stream_registration_is_refused_and_reusable_after_fire | Duplicate descriptor refusal, cancellation reuse, and non-reused tokens |
+ | edge_handles_and_wakeup_surface_are_bounded | Live handle bound refusal and slot reuse after cancel |
+-| edge_scheduler_fiber_parks_on_reactor_and_wakes_on_timeout_or_cancel | Reactor timer/cancellation integration with `Scheduler` fiber tasks |
++| edge_cancellation_wakes_intended_waiter_among_multiple_parked_threads | Concurrent parked waiters receive the cancellation meant for the cancelled token promptly |
++| edge_timer_overflow_is_refused | `Duration::MAX` timer is refused with `TimerOverflow` through both timer entry points |
++| edge_non_unix_stream_readiness_is_cleanly_unsupported | Non-Unix stream registration returns `Unsupported` while timers still work (cfg non-Unix) |
++| edge_max_duration_wait_events_does_not_panic_and_wakes | Non-Unix unbounded `Duration::MAX` wait returns cleanly after wake instead of panicking (cfg non-Unix) |
++| edge_scheduler_worker_task_parks_on_reactor_and_wakes_on_timer_or_cancel | Reactor timer/cancellation integration with `Scheduler` worker tasks |
+ | reactor::tests::edge_zero_delay_timer_is_due_immediately | Unit: zero-delay timer is due immediately |
+ | reactor::tests::edge_interest_and_readiness_flags_compose | Unit: interest and readiness flag composition |
++| reactor::tests::edge_wait_events_leaves_ready_outcome_for_parked_waiter | Unit: `wait_events` never consumes a ready outcome owned by a parked waiter |
+ 
+ ## Gates
+ | Gate | Result |
+ |---|---|
+
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -38,10 +38,12 @@
+ | Gate | Result |
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+-| cargo test --lib | 1029 passed, 0 failed, 0 ignored |
+-| cargo test --test phase_170_reactor_test | 11 passed, 0 failed, 0 ignored |
++| cargo test --lib | 1030 passed, 0 failed, 0 ignored |
++| cargo test --test phase_170_reactor_test | 13 passed, 0 failed, 0 ignored |
++| cargo check --target x86_64-apple-darwin --lib --test phase_170_reactor_test | pass (non-Linux Unix backend) |
++| cargo check --target x86_64-pc-windows-gnu --lib --test phase_170_reactor_test | pass (non-Unix backend) |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" | PREFLIGHT CLEAN — manifest, report, diff hygiene, test policy pass; fmt/examples skipped by preflight |
+ 
+ ## Invariants touched
+ - No Redblue language syntax, `Value` variants, parser, analyzer, or engine error enum changed; new Rust runtime API only: `redblue::reactor::*`.
+
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -46,9 +46,9 @@
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" | PREFLIGHT CLEAN — manifest, report, diff hygiene, test policy pass; fmt/examples skipped by preflight |
+ 
+ ## Invariants touched
+ - No Redblue language syntax, `Value` variants, parser, analyzer, or engine error enum changed; new Rust runtime API only: `redblue::reactor::*`.
+-- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through the self-pipe wake path.
++- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through per-waiter wake pipes broadcast by one shared generation counter.
+ 
+ ## Test matrix coverage
+ - empty: covered by empty `wait_events` timeout returning no events and zero-length timer queue.
+ - singleton: covered by single timer wakeup, one-slot stream registration, and one-shot token completion.
+
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -54,9 +54,9 @@
+ - singleton: covered by single timer wakeup, one-slot stream registration, and one-shot token completion.
+ - boundary: covered by 0ms timer, zero-timeout poll, `MAX_HANDLES` exact bound plus one, and event ordering at token boundaries.
+ - out_of_bounds: covered by negative/non-open descriptors and one handle past `MAX_HANDLES` refused cleanly.
+ - type_mismatch: N/A at runtime — the Rust reactor API is statically typed (`Interest`, `Token`, `ReactorEvent`); no dynamic language surface was added.
+-- numeric_boundary: covered by zero-duration timer/timeout and timer overflow checked via `Instant::checked_add`; no floating-point arithmetic.
++- numeric_boundary: covered by zero-duration timer/timeout, `Duration::MAX` timer refused with `TimerOverflow`, and non-Unix wait deadlines computed with `Instant::checked_add`; no floating-point arithmetic.
+ - unicode: N/A — reactor tokens/descriptors/timers carry no text payload; error strings are static ASCII diagnostics.
+ - nesting_recursion: N/A — reactor operations are flat handle registrations; no recursive call path exists.
+ - duplicate_missing_keys: covered by duplicate descriptor registration refusal and missing/closed handle refusal.
+ - malformed_input: covered by negative descriptor, duplicate registration, and closed handle rejections.
+
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -62,6 +62,7 @@
+ - malformed_input: covered by negative descriptor, duplicate registration, and closed handle rejections.
+ - resource_limit: covered by `MAX_HANDLES`, `MAX_COMPLETED_OUTCOMES`, bounded wait timeout, and single-thread event loop with no per-wait thread creation.
+ 
+ ## Known gaps / follow-ups
+-- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives and scheduler integration, leaving stdlib call-site rewiring to a follow-up phase.
++- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives, leaving stdlib call-site rewiring to a follow-up phase.
++- `Scheduler` does not yet provide cooperative fiber suspension/resumption or a scheduler-driven `Reactor::wait_events` wakeup loop; the scheduler test here only shows worker tasks can park on reactor handles, and real fiber integration remains a follow-up.
+ - Non-Unix stream readiness returns `ReactorError::Unsupported`; Windows IOCP integration remains a follow-up when the platform backend is exercised.
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mwc -l phases/phase-170/REPORT.md && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" 2>&1 | tail -120
+68 phases/phase-170/REPORT.md
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-170 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-168 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-170/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +1806 -0 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 9
+  [32mPASS[0m test quota met: 18 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 17
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1029 passing, actual run has 4972 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1029) does not exceed actual (4972)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-170           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mpwd; ls -ld phases phases/phase-170/REPORT.md ../phases ../phases/phase-170/REPORT.md 2>&1; git status --short; grep -n "1029\|1030\|102" phases/phase-170/REPORT.md; grep -n "1029\|1030\|102" ../phases/phase-170/REPORT.md 2>/dev/null || true; ls -la | head
+/home/runner/work/rbops/rbops/redblue
+drwxr-xr-x 218 runner runner 12288 Dec 27 20:40 ../phases
+-rw-r--r--   1 runner runner  5975 Dec 27 20:49 ../phases/phase-170/REPORT.md
+drwxr-xr-x 192 runner runner  4096 Dec 27 20:48 phases
+-rw-r--r--   1 runner runner  7588 Dec 27 21:08 phases/phase-170/REPORT.md
+ A phases/phase-170/REPORT.md
+ M src/lib.rs
+ A src/reactor.rs
+ A tests/phase_170_reactor_test.rs
+42:| cargo test --lib | 1030 passed, 0 failed, 0 ignored |
+37:| cargo test --lib | 1029 passed, 0 failed, 0 ignored |
+total 544
+drwxr-xr-x  16 runner runner   4096 Dec 27 21:00 .
+drwxr-xr-x   8 runner runner   4096 Dec 27 20:40 ..
+-rw-r--r--   1 runner runner   1434 Dec 27 20:40 .coderabbit.yaml
+drwxr-xr-x   7 runner runner   4096 Dec 27 21:08 .git
+-rw-r--r--   1 runner runner    428 Dec 27 20:40 .gitattributes
+drwxr-xr-x   3 runner runner   4096 Dec 27 20:40 .github
+-rw-r--r--   1 runner runner    752 Dec 27 20:40 .gitignore
+-rw-r--r--   1 runner runner  34802 Dec 27 20:40 AGENTS.md
+-rw-r--r--   1 runner runner   1563 Dec 27 20:40 BENCH.md
+> build · deepseek-v4.1-flash-free
+[0m$ [0mls -la .. | head -40; git -C .. status --short | head; sed -n '1,80p' ../rbops/verify.sh
+total 176
+drwxr-xr-x   8 runner runner  4096 Dec 27 20:40 .
+drwxr-xr-x   3 runner runner  4096 Dec 27 20:40 ..
+-rw-r--r--   1 runner runner  1434 Dec 27 20:40 .coderabbit.yaml
+drwxr-xr-x   7 runner runner  4096 Dec 27 20:40 .git
+-rw-r--r--   1 runner runner   308 Dec 27 20:40 .gitattributes
+drwxr-xr-x   3 runner runner  4096 Dec 27 20:40 .github
+-rw-r--r--   1 runner runner  1381 Dec 27 20:40 .gitignore
+-rw-r--r--   1 runner runner 16601 Dec 27 20:40 AGENTS.md
+-rw-r--r--   1 runner runner  6471 Dec 27 20:40 DEFERRED-PHASES.md
+-rw-r--r--   1 runner runner  1074 Dec 27 20:40 LICENSE
+-rw-r--r--   1 runner runner  9421 Dec 27 20:40 README.md
+drwxr-xr-x   2 runner runner 69632 Dec 27 21:02 logs
+-rw-r--r--   1 runner runner 12366 Dec 27 20:40 opencode.json
+drwxr-xr-x 218 runner runner 12288 Dec 27 20:40 phases
+drwxr-xr-x   3 runner runner  4096 Dec 27 20:40 rbops
+drwxr-xr-x  16 runner runner  4096 Dec 27 21:00 redblue
+?? logs/phase-170.checkpoint.log
+?? logs/phase-170.fix.1.log
+?? logs/phase-170.log
+?? logs/phase-170.review.1.log
+?? phases/phase-170/.base
+?? phases/phase-170/REPORT.md
+#!/usr/bin/env bash
+# =============================================================================
+# rbops/verify.sh — the ONLY authority on whether phase work is real.
+#
+# Exit 0  = phase may be marked .done
+# Exit 1  = gate failed, phase must be retried
+#
+# Design rule: this script must be UNTRUSTWORTHY-PROOF against the agent.
+# The implementer agent cannot edit this file (see AGENTS.md hard rule 1) and
+# the token it runs under has no `workflows` scope, so a push that modifies
+# .github/ is rejected by GitHub itself. Two independent locks.
+# =============================================================================
+set -uo pipefail
+
+PHASE="${1:?usage: verify.sh <phase-id>}"
+
+# Resolve every path BEFORE changing directory, and normalise away any `..`.
+# The gate runs against the project checkout (redblue/) while the manifest,
+# baseline and report live in the pipeline repo. A relative path resolved after
+# `cd` silently points at a file that does not exist there, and the gate then
+# fails on its very first check having verified nothing.
+abspath() {
+  local p="$1"
+  if [ -e "$p" ]; then (cd "$(dirname "$p")" && printf '%s/%s\n' "$(pwd)" "$(basename "$p")")
+  else printf '%s\n' "$p"; fi
+}
+
+# `cd && pwd` normalises away any `..`. RBOPS_ROOT is overridable so the gate can
+# be exercised against a fixture pipeline root, not only this checkout.
+RBOPS_ROOT="${RBOPS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+PHASES="$(abspath "${RBOPS_PHASES:-$RBOPS_ROOT/rbops/phases.json}")"
+BASELINE="$(abspath "${RBOPS_BASELINE:-$RBOPS_ROOT/rbops/baseline.json}")"
+PROJECT_DIR="$(abspath "${RBOPS_PROJECT_DIR:-.}")"
+REPORT="$RBOPS_ROOT/phases/$PHASE/REPORT.md"
+if [ ! -f "$REPORT" ] && [ -f "$PROJECT_DIR/phases/$PHASE/REPORT.md" ]; then
+  REPORT="$PROJECT_DIR/phases/$PHASE/REPORT.md"
+fi
+
+# Preconditions, checked before we touch the project.
+[ -f "$PHASES" ]                                    || { echo "FATAL: no manifest at $PHASES" >&2; exit 1; }
+[ -f "$BASELINE" ]                                  || { echo "FATAL: no baseline at $BASELINE" >&2; exit 1; }
+[ -d "$RBOPS_ROOT/phases/$PHASE" ]                  || { echo "FATAL: $RBOPS_ROOT/phases/$PHASE does not exist" >&2; exit 1; }
+cd "$PROJECT_DIR" || { echo "FATAL: cannot enter project dir $PROJECT_DIR" >&2; exit 1; }
+[ -f Cargo.toml ] || { echo "FATAL: no Cargo.toml in $PROJECT_DIR — is RBOPS_PROJECT_DIR correct?" >&2; exit 1; }
+
+# Honour $JQ so a native Linux jq can be substituted when testing outside CI.
+# A Windows jq.exe under WSL emits CRLF and breaks every id and count.
+JQ="${JQ:-jq}"
+BASE_REF="${RBOPS_BASE_REF:-HEAD}"
+
+FAIL=0
+step() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+warn() { printf '  \033[33mWARN\033[0m %s\n' "$*"; }
+# Every failure passes through here, so this is the one place a remedy can be
+# attached to a check that does not know how to fix itself.
+#
+# Phase-092, 088 and 113 all failed the same two checks and burned three
+# attempts each. The message said the rule and not the remedy, and a rule an
+# agent cannot act on is not a gate - it is a wall. The retry note is supposed to
+# close that gap, but a note is written by a human who has to notice, and three
+# of these ran before anyone did.
+#
+# remedy_for prints the first line of advice for a message, keyed on a substring
+# of it. It is a lookup rather than a per-check argument so that adding a check
+# means adding a remedy rather than remembering to thread one through, and so
+# the text lives in exactly one place and cannot drift from what it explains.
+#
+# When nothing matches, nothing is printed: a wrong remedy would send an agent
+# chasing a problem it does not have, which is worse than the bare verdict it
+# replaces.
+remedy_for() {
+  case "$1" in
+    *"failure is produced"*)
+      printf '          A suite of entirely passing tests does NOT satisfy this.\n'
+      printf '          The check wants a test whose SUBJECT is a failure - a bad input\n'
+      printf '          producing a clean error rather than a panic or a wrong value.\n'
+      printf '          Rust:    let r = run_source(bad); assert!(r.is_err());\n'
+      printf '          or:      #[should_panic] fn edge_...() { /* ... */ }\n'
+      printf '          Redblue: try ... catch error ... end, asserting it was caught.\n'
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '1,120p' ../phases/phase-170/REPORT.md; echo '--- base'; cat ../phases/phase-170/.base 2>/dev/null | head; echo '--- diff'; diff -u ../phases/phase-170/REPORT.md phases/phase-170/REPORT.md | head -100
+# Phase 170 — Integrate Non-Blocking Async I/O Event Poller & Reactor Loop
+
+## Evidence reproduced
+- `grep -rn "reactor\|epoll\|kqueue\|IOCP" src` matched no reactor implementation before this phase.
+- `cargo test --test phase_170_reactor_test async_timer_wakes_parked_fiber` failed with `unresolved import redblue::reactor` because no async timer or stream readiness primitive existed.
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| src/reactor.rs | +1087 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with self-pipe waker, Unix `poll` fallback, non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported`, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers and readiness flags |
+| src/lib.rs | +1 | Registers `pub mod reactor;` |
+| tests/phase_170_reactor_test.rs | +390 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` fiber tasks |
+| phases/phase-170/REPORT.md | +60 | Phase evidence report |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| async_timer_wakes_parked_fiber | Parked fiber wakes on timer deadline without early firing or hanging |
+| edge_zero_millisecond_timer_and_zero_timeout_poll | 0ms timeout/timer boundary and non-blocking zero-timeout poll |
+| edge_already_closed_handle_is_refused | Already-closed descriptors and cancelled/fired/consumed handle refusals |
+| edge_cancellation_before_readiness_wakes_waiter_promptly | Cancellation before timer readiness wakes parked waiter promptly |
+| edge_cancellation_before_socket_readiness_wakes_waiter | Cancellation before stream readiness wakes waiter without peer activity |
+| edge_timeout_fires_without_hanging_the_waiter | Bounded park and `wait_events` timeouts return cleanly |
+| edge_multiple_timers_wake_in_deadline_order | Multiple timers fire in deadline order via `wait_events` |
+| edge_socket_readiness_wakes_parked_fiber_and_supports_nonblocking_read | Non-blocking Unix socket readable/writable readiness wakes waiter and payload reads cleanly |
+| edge_duplicate_stream_registration_is_refused_and_reusable_after_fire | Duplicate descriptor refusal, cancellation reuse, and non-reused tokens |
+| edge_handles_and_wakeup_surface_are_bounded | Live handle bound refusal and slot reuse after cancel |
+| edge_scheduler_fiber_parks_on_reactor_and_wakes_on_timeout_or_cancel | Reactor timer/cancellation integration with `Scheduler` fiber tasks |
+| reactor::tests::edge_zero_delay_timer_is_due_immediately | Unit: zero-delay timer is due immediately |
+| reactor::tests::edge_interest_and_readiness_flags_compose | Unit: interest and readiness flag composition |
+
+## Gates
+| Gate | Result |
+|---|---|
+| cargo fmt --all -- --check | pass |
+| cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --lib | 1029 passed, 0 failed, 0 ignored |
+| cargo test --test phase_170_reactor_test | 11 passed, 0 failed, 0 ignored |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" | PREFLIGHT CLEAN — manifest, report, diff hygiene, test policy pass; fmt/examples skipped by preflight |
+
+## Invariants touched
+- No Redblue language syntax, `Value` variants, parser, analyzer, or engine error enum changed; new Rust runtime API only: `redblue::reactor::*`.
+- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through the self-pipe wake path.
+
+## Test matrix coverage
+- empty: covered by empty `wait_events` timeout returning no events and zero-length timer queue.
+- singleton: covered by single timer wakeup, one-slot stream registration, and one-shot token completion.
+- boundary: covered by 0ms timer, zero-timeout poll, `MAX_HANDLES` exact bound plus one, and event ordering at token boundaries.
+- out_of_bounds: covered by negative/non-open descriptors and one handle past `MAX_HANDLES` refused cleanly.
+- type_mismatch: N/A at runtime — the Rust reactor API is statically typed (`Interest`, `Token`, `ReactorEvent`); no dynamic language surface was added.
+- numeric_boundary: covered by zero-duration timer/timeout and timer overflow checked via `Instant::checked_add`; no floating-point arithmetic.
+- unicode: N/A — reactor tokens/descriptors/timers carry no text payload; error strings are static ASCII diagnostics.
+- nesting_recursion: N/A — reactor operations are flat handle registrations; no recursive call path exists.
+- duplicate_missing_keys: covered by duplicate descriptor registration refusal and missing/closed handle refusal.
+- malformed_input: covered by negative descriptor, duplicate registration, and closed handle rejections.
+- resource_limit: covered by `MAX_HANDLES`, `MAX_COMPLETED_OUTCOMES`, bounded wait timeout, and single-thread event loop with no per-wait thread creation.
+
+## Known gaps / follow-ups
+- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives and scheduler integration, leaving stdlib call-site rewiring to a follow-up phase.
+- Non-Unix stream readiness returns `ReactorError::Unsupported`; Windows IOCP integration remains a follow-up when the platform backend is exercised.
+--- base
+90e47dcc431647c315094dfae12632094ce103df
+--- diff
+--- ../phases/phase-170/REPORT.md	2026-12-27 20:49:06.742208909 +0000
++++ phases/phase-170/REPORT.md	2026-12-27 21:08:44.714747096 +0000
+@@ -7,10 +7,10 @@
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
+-| src/reactor.rs | +1087 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with self-pipe waker, Unix `poll` fallback, non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported`, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers and readiness flags |
++| src/reactor.rs | +1242 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with per-waiter wake-pipe broadcast, Unix `poll` fallback (all Unix targets share the non-Linux `fcntl` non-blocking helper), non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported` and `checked_add`-safe timeouts, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), parked-outcome ownership so `wait_events` never steals a parked waiter's event, deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers, readiness flags, and parked outcome ownership |
+ | src/lib.rs | +1 | Registers `pub mod reactor;` |
+-| tests/phase_170_reactor_test.rs | +390 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` fiber tasks |
+-| phases/phase-170/REPORT.md | +60 | Phase evidence report |
++| tests/phase_170_reactor_test.rs | +495 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, concurrent multi-waiter cancellation wakeups, timer overflow refusal, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` worker tasks |
++| phases/phase-170/REPORT.md | +63 | Phase evidence report |
+ 
+ ## Tests added
+ | Test | Edge class covered |
+@@ -25,22 +25,29 @@
+ | edge_socket_readiness_wakes_parked_fiber_and_supports_nonblocking_read | Non-blocking Unix socket readable/writable readiness wakes waiter and payload reads cleanly |
+ | edge_duplicate_stream_registration_is_refused_and_reusable_after_fire | Duplicate descriptor refusal, cancellation reuse, and non-reused tokens |
+ | edge_handles_and_wakeup_surface_are_bounded | Live handle bound refusal and slot reuse after cancel |
+-| edge_scheduler_fiber_parks_on_reactor_and_wakes_on_timeout_or_cancel | Reactor timer/cancellation integration with `Scheduler` fiber tasks |
++| edge_cancellation_wakes_intended_waiter_among_multiple_parked_threads | Concurrent parked waiters receive the cancellation meant for the cancelled token promptly |
++| edge_timer_overflow_is_refused | `Duration::MAX` timer is refused with `TimerOverflow` through both timer entry points |
++| edge_non_unix_stream_readiness_is_cleanly_unsupported | Non-Unix stream registration returns `Unsupported` while timers still work (cfg non-Unix) |
++| edge_max_duration_wait_events_does_not_panic_and_wakes | Non-Unix unbounded `Duration::MAX` wait returns cleanly after wake instead of panicking (cfg non-Unix) |
++| edge_scheduler_worker_task_parks_on_reactor_and_wakes_on_timer_or_cancel | Reactor timer/cancellation integration with `Scheduler` worker tasks |
+ | reactor::tests::edge_zero_delay_timer_is_due_immediately | Unit: zero-delay timer is due immediately |
+ | reactor::tests::edge_interest_and_readiness_flags_compose | Unit: interest and readiness flag composition |
++| reactor::tests::edge_wait_events_leaves_ready_outcome_for_parked_waiter | Unit: `wait_events` never consumes a ready outcome owned by a parked waiter |
+ 
+ ## Gates
+ | Gate | Result |
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+-| cargo test --lib | 1029 passed, 0 failed, 0 ignored |
+-| cargo test --test phase_170_reactor_test | 11 passed, 0 failed, 0 ignored |
++| cargo test --lib | 1030 passed, 0 failed, 0 ignored |
++| cargo test --test phase_170_reactor_test | 13 passed, 0 failed, 0 ignored |
++| cargo check --target x86_64-apple-darwin --lib --test phase_170_reactor_test | pass (non-Linux Unix backend) |
++| cargo check --target x86_64-pc-windows-gnu --lib --test phase_170_reactor_test | pass (non-Unix backend) |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" | PREFLIGHT CLEAN — manifest, report, diff hygiene, test policy pass; fmt/examples skipped by preflight |
+ 
+ ## Invariants touched
+ - No Redblue language syntax, `Value` variants, parser, analyzer, or engine error enum changed; new Rust runtime API only: `redblue::reactor::*`.
+-- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through the self-pipe wake path.
++- Reactor handles are bounded and one-shot with monotonic tokens; timeouts leave the handle live for retry/cancel; cancellation is delivered promptly through per-waiter wake pipes broadcast by one shared generation counter.
+ 
+ ## Test matrix coverage
+ - empty: covered by empty `wait_events` timeout returning no events and zero-length timer queue.
+@@ -48,7 +55,7 @@
+ - boundary: covered by 0ms timer, zero-timeout poll, `MAX_HANDLES` exact bound plus one, and event ordering at token boundaries.
+ - out_of_bounds: covered by negative/non-open descriptors and one handle past `MAX_HANDLES` refused cleanly.
+ - type_mismatch: N/A at runtime — the Rust reactor API is statically typed (`Interest`, `Token`, `ReactorEvent`); no dynamic language surface was added.
+-- numeric_boundary: covered by zero-duration timer/timeout and timer overflow checked via `Instant::checked_add`; no floating-point arithmetic.
++- numeric_boundary: covered by zero-duration timer/timeout, `Duration::MAX` timer refused with `TimerOverflow`, and non-Unix wait deadlines computed with `Instant::checked_add`; no floating-point arithmetic.
+ - unicode: N/A — reactor tokens/descriptors/timers carry no text payload; error strings are static ASCII diagnostics.
+ - nesting_recursion: N/A — reactor operations are flat handle registrations; no recursive call path exists.
+ - duplicate_missing_keys: covered by duplicate descriptor registration refusal and missing/closed handle refusal.
+@@ -56,5 +63,6 @@
+ - resource_limit: covered by `MAX_HANDLES`, `MAX_COMPLETED_OUTCOMES`, bounded wait timeout, and single-thread event loop with no per-wait thread creation.
+ 
+ ## Known gaps / follow-ups
+-- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives and scheduler integration, leaving stdlib call-site rewiring to a follow-up phase.
++- Existing synchronous `files.read` / `network.get` stdlib entry points are not yet rewritten to use reactor-driven fiber parking; this phase adds the runtime primitives, leaving stdlib call-site rewiring to a follow-up phase.
++- `Scheduler` does not yet provide cooperative fiber suspension/resumption or a scheduler-driven `Reactor::wait_events` wakeup loop; the scheduler test here only shows worker tasks can park on reactor handles, and real fiber integration remains a follow-up.
+ - Non-Unix stream readiness returns `ReactorError::Unsupported`; Windows IOCP integration remains a follow-up when the platform backend is exercised.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mgrep -n "report honesty\|claims\|actual run\|under-claimed\|reported test count" -C 8 ../rbops/verify.sh
+183-    /^##[[:space:]]+What changed/ { insec=1; next }
+184-    /^##[[:space:]]/           { insec=0 }
+185-    insec && /^\|/ && /\// && !/^\|[[:space:]]*-+/ && !/^\|[[:space:]]*File[[:space:]]*\|/ { found=1 }
+186-    END { exit(found ? 0 : 1) }
+187-  ' "$REPORT"; then ok "report has at least one real evidence row"
+188-  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+189-  # a report claiming a green gate it cannot have run
+190-  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+191:    bad "report claims cargo test passed but records no passing count"
+192-  fi
+193-else
+194-  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+195-  # BEFORE the agent, so it is judging a tree nobody has written a report into
+196-  # yet. Failing it there would refuse every retry of every phase, which is the
+197-  # opposite of what an early warning is for. The report is still required by the
+198-  # full gate, which runs after the agent. A report that EXISTS is checked in
+199-  # full even under preflight — only its absence is tolerated.
+--
+537-
+538-# Same precision rule as the construct scan above: the token must begin the
+539-# line. A test fixture that embeds `#[ignore]` as data is not a skipped test.
+540-SKIPDELTA="$(git diff -U0 "$BASE_REF" -- '*.rs' '*.rb' 2>/dev/null \
+541-  | grep -cE '^\+[[:space:]]*(#\[ignore|//[[:space:]]*skip\b)')"
+542-[ "$SKIPDELTA" -eq 0 ] && ok "no newly skipped tests" || bad "$SKIPDELTA newly skipped/ignored tests"
+543-
+544-# --- 6. self-consistency: does the report match reality? --------------------
+545:step "report honesty"
+546-if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+547-  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+548-  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+549-  if [ -n "${CLAIM:-}" ]; then
+550-    # Asymmetric by design. The threat model is FABRICATION: claiming green
+551-    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+552-    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+553-    # that ships bad code — the gate itself measured the real number, so warn
+554-    # and move on. This distinction once blocked a phase with 59 green tests
+555-    # over a "0 passing" typo.
+556-    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+557:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+558-    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+559:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+560:      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+561-    else
+562:      ok "reported test count ($CLAIM) matches actual ($REAL)"
+563-    fi
+564-  fi
+565-fi
+566-
+567-# --- verdict -----------------------------------------------------------------
+568-printf '\n'
+569-if [ "$PREFLIGHT" = "1" ]; then
+570-  # A preflight PASS is NOT a gate pass, and the exit code says so: 0 means "no
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-170/REPORT.md
+Index: phases/phase-170/REPORT.md
+===================================================================
+--- phases/phase-170/REPORT.md
++++ phases/phase-170/REPORT.md
+@@ -9,9 +9,9 @@
+ |---|---|---|
+ | src/reactor.rs | +1242 | New public `reactor` module: opaque never-reused one-shot `Token` handles, `Interest`/`Readiness`/`ReactorEvent` types, `Reactor::{timer, register_timer, readable, register_stream, cancel, wake, park, wait_events}`, cloneable `ReactorHandle` for cross-thread cancellation, Linux `epoll` backend with per-waiter wake-pipe broadcast, Unix `poll` fallback (all Unix targets share the non-Linux `fcntl` non-blocking helper), non-Unix timer-only condvar backend with stream readiness cleanly refused as `Unsupported` and `checked_add`-safe timeouts, monotonic `BTreeSet` timer queue, bounded live handles (`MAX_HANDLES`) and outcomes (`MAX_COMPLETED_OUTCOMES`), parked-outcome ownership so `wait_events` never steals a parked waiter's event, deterministic token-ordered events, bounded park timeouts, and cancelled/timeout/closed-handle error paths; unit tests for immediate zero-delay timers, readiness flags, and parked outcome ownership |
+ | src/lib.rs | +1 | Registers `pub mod reactor;` |
+ | tests/phase_170_reactor_test.rs | +495 | Integration coverage for parked async timer wakeup, zero-millisecond timer and zero-timeout poll, already-closed/fired/cancelled handles, cancellation before timer/socket readiness, concurrent multi-waiter cancellation wakeups, timer overflow refusal, bounded timeout without hanging, deadline-ordered events, non-blocking Unix socket readiness and payload reads, duplicate stream registration refusal/reuse, bounded handle budget, and reactor use from `Scheduler` worker tasks |
+-| phases/phase-170/REPORT.md | +63 | Phase evidence report |
++| phases/phase-170/REPORT.md | +68 | Phase evidence report |
+ 
+ ## Tests added
+ | Test | Edge class covered |
+ |---|---|
+
+[0m$ [0mcp phases/phase-170/REPORT.md ../phases/phase-170/REPORT.md && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170" 2>&1 | tail -50
+[1m== manifest[0m
+  [32mPASS[0m phase phase-170 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-168 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-170/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +1806 -0 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 9
+  [32mPASS[0m test quota met: 18 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 17
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1030 passing, actual run has 4972 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1030) does not exceed actual (4972)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-170           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+Fixed all reviewer findings for phase-170:
+
+1. **Non-Linux Unix compilation** — changed `set_nonblocking` to `#[cfg(unix)]`; verified with `cargo check --target x86_64-apple-darwin --lib --test phase_170_reactor_test`.
+2. **Shared self-pipe cancellation race** — replaced the shared pipe with per-waiter wake pipes plus a broadcast generation counter; added `edge_cancellation_wakes_intended_waiter_among_multiple_parked_threads`.
+3. **Non-Unix timeout overflow panic** — switched to `Instant::checked_add`, treating overflowed deadlines as unbounded; added a non-Unix regression test.
+4. **`wait_events` stealing parked outcomes** — tracked parked tokens and made `wait_events` skip ready outcomes owned by active `park` waiters; added unit coverage.
+5. **Platform-specific test assertions** — gated Unix socket assertions correctly and added non-Unix `Unsupported` coverage.
+6. **False scheduler/fiber integration claim** — renamed the scheduler test to worker tasks and documented real cooperative fiber/scheduler-loop integration as a follow-up gap.
+7. **Untested timer overflow** — added `edge_timer_overflow_is_refused`.
+
+Verification run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 1030 passed, 0 failed
+- `cargo test --test phase_170_reactor_test` — 13 passed, 0 failed
+- Cross-target checks `x86_64-apple-darwin` and `x86_64-pc-windows-gnu` — pass
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-170"` — PREFLIGHT CLEAN (only the pre-existing aggregate-test-count under-claim warning)

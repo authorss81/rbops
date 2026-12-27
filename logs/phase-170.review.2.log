@@ -1,0 +1,41 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the reactor implementation in chunks, emitting findings as I go.
+[0m→ [0mRead src/reactor.rs [90m[offset=400, limit=200][0m
+[0m→ [0mRead src/reactor.rs [90m[offset=200, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/reactor.rs [90m[offset=800, limit=200][0m
+[0m→ [0mRead src/reactor.rs [90m[offset=600, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/reactor.rs [90m[offset=1000, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/reactor.rs [90m[offset=1200, limit=50][0m
+[0m→ [0mRead tests/phase_170_reactor_test.rs [90m[offset=1, limit=250][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_170_reactor_test.rs [90m[offset=251, limit=250][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "pub fn new|pub fn run_batch|pub fn shutdown|pub struct Scheduler" [90min src/scheduler.rs · 7 matches[0m
+[0m✱ [0mGrep "MAX_COMPLETED_OUTCOMES|outcomes|wait_events\(None|park\([^,]+, None" [90min . · 27 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✗ [0mGrep "phase-170|phase_170|Integrate Non-Blocking" failed
+[91m[1mError: [0mPermission denied: external_directory
+[0m✱ [0mGrep "reactor|Reactor" [90min src · 100 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/reactor.rs:256 — `record_outcome` evicts the lowest-token outcome whenever `outcomes.len() > MAX_COMPLETED_OUTCOMES`, including outcomes belonging to a token with a thread currently blocked in `park`. That waiter then wakes (line 515 finds nothing), finds the handle already removed from `active`, and hits line 523-526 returning `Err(ReactorError::ClosedHandle)` — a lost ready event reported as "unknown/closed handle". The eviction ignores `self.parked`, even though `wait_events` (line 591) carefully protects parked outcomes. — A valid readiness/cancellation can silently turn into a wrong error variant under load; the outcome ownership invariant the module documents is not upheld by the bound. — Skip tokens present in `self.parked` when evicting (or pin parked outcomes and only evict unowned ones); keep skipping until under the bound. Also add a test that a parked waiter's outcome survives >`MAX_COMPLETED_OUTCOMES` subsequent completions.
+
+2. [MAJOR] src/reactor.rs:256 — REPORT.md's test matrix claims `resource_limit: covered by MAX_HANDLES, MAX_COMPLETED_OUTCOMES, ...` and the "What changed" row claims "bounded ... outcomes (`MAX_COMPLETED_OUTCOMES`)". No test exercises it: tests/phase_170_reactor_test.rs:7 imports only `MAX_HANDLES`, and grep over the whole tree shows `MAX_COMPLETED_OUTCOMES` appears only in src/reactor.rs itself. The entire eviction loop (lines 256-262) has no test on either side. — This is a report claim of coverage that does not exist; AGENTS.md §4 makes a Gates/matrix table that does not match reality a fake-completion finding. — Either add a test that cancels/collects more than `MAX_COMPLETED_OUTCOMES` handles and asserts the bound holds (and pinned outcomes survive), or delete the `MAX_COMPLETED_OUTCOMES` claim from REPORT.md.
+
+3. [MAJOR] src/reactor.rs:532 — the `timeout: None` path of `park`, and `wait_events(None)` at line 608, are completely untested. Every one of the 13 integration tests and 3 unit tests passes `Some(...)`; no test calls `park(token, None)` or `wait_events(None)`. That leaves `min_timeout`'s `(None, Some)`/`(None, None)` arms (lines 646-647), the Unix `None => -1` epoll timeout (line 785), the poll backend's `None` timeout, and the non-Unix unbounded condvar wait (lines 1171-1176) unexercised. — Per AGENTS.md §3.2 and the hunting list #7, a new branch with no test on either side is a MAJOR; an unbounded wait that is never tested is exactly where a permanent hang hides. — Add an integration test that parks a timer token with `None` from a thread, fires it via a timer deadline, and joins; and one `wait_events(None)` woken by `ReactorHandle::wake`.
+
+4. [MINOR] src/reactor.rs:1149 — in the non-Unix backend, `let deadline = match timeout { Some(duration) => Instant::now().checked_add(duration), None => None };` turns an overflowing bounded timeout into `deadline = None`, i.e. an *infinite* condvar wait. On Unix the same call is capped at `i32::MAX` ms (line 791-792) and eventually returns. On Windows `wait_events(Some(Duration::MAX))` with no `wake()` therefore blocks forever, hanging the caller and violating the documented bounded-timeout contract. The existing test at tests/phase_170_reactor_test.rs:484 only asserts that an explicit `wake()` releases it, so it pins the hang-compatible behavior without catching it. — A timeout that silently becomes no-timeout is a process-hang path on non-Unix. — On `checked_add` overflow, clamp: e.g. set `deadline` to `Some(Instant::now() + safe_max)` or shorten the wait and re-loop, never `None`.
+
+5. [MAJOR] src/reactor.rs:4 — the module doc says "Phase 170 connects the fiber runtime to an OS event multiplexer. A fiber registers ... and parks on the returned `Token`", and the phase title is "Integrate Non-Blocking Async I/O Event Poller & Reactor Loop", yet `grep` over `src/` shows `reactor` referenced only by src/lib.rs:36 — no scheduler, interpreter, stdlib, or fiber code calls it. `async_timer_wakes_parked_fiber` (tests/phase_170_reactor_test.rs:18) is a plain OS-thread `park`, not a fiber, and parking a `Scheduler` worker blocks that worker thread (tests:379). REPORT.md's "Known gaps" admits both fibre integration and stdlib rewiring are absent. — The deliverable is an unreferenced module, not an integration; tests and docs describe it as fiber integration that does not exist. — Settle by checking the phase-170 manifest scope: if it required actual fiber/stdlib integration this phase is incomplete; if primitives-only, correct the module doc line 4-19 and rename the `*_parked_fiber` / `edge_scheduler_worker_task_parks_on_reactor...` claims in REPORT.md to say threads, not fibers.
+
+6. [MINOR] src/reactor.rs:275 — `if let Some(Handle::Timer { deadline: active_deadline }) = self.active.remove(&token)` removes the active entry *before* the variant is checked. If a stream token ever reached the `timers` set, the stream handle would be dropped with no outcome recorded, while `state.streams` still maps `fd -> token`, permanently blocking re-registration of that descriptor and leaving a stale epoll registration. Not reachable today (tokens are unique per kind), but the ordering plus the redundant `active_deadline == deadline` comparison is a latent hole in the invariant `apply_stream_events` defends against at lines 337-344. — Fix by matching on the removed handle and re-inserting non-timer handles, or peek before removing.
+
+7. [MINOR] tests/phase_170_reactor_test.rs:216 — the documented contract "a park timeout does not close the handle, so a caller can retry after a bounded wait" (src/reactor.rs:488-490) is never exercised: `edge_timeout_fires_without_hanging_the_waiter` times out on `far` and then calls `cancel(far)` (line 227-231) instead of retrying `park`. The stream-timeout path (a stream handle whose park times out, then becomes ready) is likewise untested. — Missing edge row for the changed behavior. — Add a test that parks a short timer with a shorter timeout, gets `Timeout`, retries `park`, and then observes `TimerFired` on the same token.
+
+8. [STYLE] src/reactor.rs:347 — `let Handle::Stream { fd, interest } = handle else { continue; };` is unreachable dead code: the `match` at lines 336-346 already guarantees `Handle::Stream`. — Clippy does not catch it because `let-else` is not linted here, but it obscures the actual control flow. — Destructure directly in the match arm (`Some(Handle::Stream { fd, interest }) => ...`).
+
+REVIEW VERDICT: FINDINGS 8
