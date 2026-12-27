@@ -1760,10 +1760,10 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
     run_agent "$IMPL_MODELS" "$LOG_DIR/$phase.fix.$round.log" "$fctx" \
         --dir "$PROJECT_DIR" --agent build --title "rbops-fix-${phase}-${round}"
     local rc_fix=$?
-    if [ "$rc_fix" = "75" ]; then
-      log "fix round $round: model chain unusable — deferring"
+    if [ "$rc_fix" = "75" ] || { [ "$rc_fix" -ne 0 ] && infra_failure "$LOG_DIR/$phase.fix.$round.log"; }; then
+      log "fix round $round: model chain / infra quota failure — deferring"
       rm -f "$cited" "$before" "$after"
-      defer_phase "$phase" "model chain unusable in fix round $round"
+      defer_phase "$phase" "infra/quota failure in fix round $round"
       local rc=$?
       stop_checkpoint_loop
       return "$rc"
@@ -1803,6 +1803,14 @@ local rctx="$LOG_DIR/$phase.review.$round.ctx"
       fi
     fi
     if [ "$rc_fix" = "76" ]; then
+      if infra_failure "$LOG_DIR/$phase.fix.$round.log"; then
+        log "fix round $round: exit 76 caused by infra/quota — deferring"
+        rm -f "$cited" "$before" "$after"
+        defer_phase "$phase" "infra/quota exit 76 in fix round $round"
+        local rc=$?
+        stop_checkpoint_loop
+        return "$rc"
+      fi
       log "fix round $round: models failed to finish fixes (exit 76) — blocking phase"
       rm -f "$cited" "$before" "$after"
       touch "$(marker "$phase" .blocked)"
