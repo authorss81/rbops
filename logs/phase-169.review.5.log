@@ -1,0 +1,41 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the scheduler implementation, focusing on the concurrency primitives.
+[0m✱ [0mGrep "unsafe|fn steal|fn push|fn pop|SeqCst|Acquire|Release|Relaxed" [90min src/scheduler.rs · 54 matches[0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=100, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the core deque push/pop/steal logic.
+[0m→ [0mRead src/scheduler.rs [90m[offset=299, limit=180][0m
+> reviewer · deepseek-v4.1-flash-free
+Now the scheduler core — worker loop, injector, run_batch.
+[0m→ [0mRead src/scheduler.rs [90m[offset=590, limit=220][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=810, limit=230][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=1040, limit=240][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=479, limit=112][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=1279, limit=75][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=60, limit=45][0m
+[0m✱ [0mGrep "#\[ignore\]|sleep|loop \{|while true|println!|fn \w+\(|assert!\(true\)|assert_eq!\(1, 1\)" [90min tests/phase_169_work_stealing_scheduler_test.rs · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=1, limit=80][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=588, limit=140][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=381, limit=90][0m
+> reviewer · deepseek-v4.1-flash-free
+I've completed my inspection of `src/scheduler.rs` (the deque core, worker loop, run_batch, shutdown lifecycle) and the integration tests. Here is what I found.
+
+FINDINGS:
+1. [MAJOR] src/scheduler.rs:1166 — `run_worker_job` is `let _ = catch_unwind(AssertUnwindSafe(job));`, which drops the caught `Box<dyn Any + Send>` payload **unprotected**. Every other drop site in this file goes through `drop_without_unwinding` (lines 647, 680, 684, 737, 894, 898, 926, 952, 959, 961) and `panic_message` guards the payload at line 1301 specifically so a panicking destructor cannot escape. On the `Scheduler::submit` path a task that panics with a payload whose `Drop` panics (e.g. `panic_any(PanicOnDrop)`) therefore unwinds straight out of `worker_loop` and kills the worker thread: with `workers = 1` the scheduler loses its only worker, `live_workers` hits 0, every in-flight `run_batch` collapses to `TaskError::Cancelled` and `submit` starts returning `SubmitError::Shutdown`. This contradicts the module contract at src/scheduler.rs:765 ("captures panics so one failed task cannot kill a worker") and `TaskError::Panicked`'s doc at src/scheduler.rs:210 ("The worker stayed alive"). Fix: use the same pattern as `panic_message` — `match catch_unwind(...) { Ok(()) => {}, Err(payload) => drop_without_unwinding(payload) }`. Note the tension: `tests/phase_169_work_stealing_scheduler_test.rs:638` and `:690` rely on `PanicOnDrop` killing the last worker to exercise the "last worker dies" paths, so those two tests must be reworked (kill the worker via a resource the scheduler genuinely cannot isolate, or assert the new surviving-worker behaviour) in the same change.
+
+2. [MINOR] src/scheduler.rs:1075 — `impl Drop for Scheduler { let _ = self.shutdown(); }` silently discards `Err(SchedulerError::WorkerPanicked(..))` and `Err(SchedulerError::SelfShutdown)`. A worker that died during the scheduler's lifetime is reported only if the caller happened to hold and inspect it; teardown evidence is thrown away, and dropping a `Scheduler` on one of its own worker threads silently detaches every `JoinHandle`. This breaks the project rule against silently ignoring errors with `_`. Fix: at minimum log the error (`eprintln!`) and document the drop-time contract in the `Drop` impl's doc comment, or expose an explicit `shutdown_result`/`last_result` accessor so the error is not lost.
+
+3. [MINOR] src/scheduler.rs:924 — the inline worker re-entry path checks `is_closed()` exactly once before running the batch (`return tasks.into_iter().map(execute_task).collect();` at line 930). Cancellation arriving *during* an inline batch is ignored: the remaining tasks still run and report `Ok`, whereas the same tasks on the queued path resolve as `TaskError::Cancelled`. The REPORT claims "inline execution for worker-thread re-entry with closed-scheduler cancellation", but only the already-closed case is covered (test `edge_run_batch_from_worker_after_cancel_returns_cancelled`). Missing test: `edge_run_batch_inline_cancelled_mid_batch`, plus a `is_closed()` re-check per task if the intended semantics is cancellation for every unstarted task.
+
+4. [MINOR] src/scheduler.rs:859 — `worker_count()` returns `self.inner.stealers.len()`, which never changes. After every worker has exited (either via `shutdown()` or via the last worker dying, i.e. `live_workers == 0` and `is_closed() == true`), `worker_count()` still reports the original N while `submit` returns `SubmitError::Shutdown`. A caller sizing work or asserting pool health from this accessor gets a value that contradicts the scheduler's own closed state. Fix: either report `live_workers` (documenting it as the live count) or rename/document it as the configured worker count, and add a test pinning the post-shutdown value.
+
+5. [STYLE] src/scheduler.rs:32 — the `MAX_TOTAL_QUEUE_SLOTS` doc claims "this caps the scheduler's eager queue allocation at roughly 8 MiB", but `validate()` (line 94) budgets only `workers * queue_capacity`; the shared injector `VecDeque<Job>` (line 564, bounded at `queue_capacity` by line 1064) is an additional `queue_capacity` entries, so the real ceiling is `(workers + 1) * queue_capacity`. Adjust the doc or charge the injector against the budget so the stated invariant matches the code.
+
+REVIEW VERDICT: FINDINGS 5

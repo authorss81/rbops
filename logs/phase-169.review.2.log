@@ -1,0 +1,28 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=360, limit=200][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=160, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=760, limit=200][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=560, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=1, limit=160][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=960, limit=260][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=200, limit=200][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=110, limit=90][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=400, limit=160][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [BLOCKER] src/scheduler.rs:829 — `run_batch` backpressure waits on the **batch's own** completion condvar, so it deadlocks whenever the bounded injector is full of work that is not this batch's. In the `PushOutcome::Full` arm the job is pushed back into the caller-local `jobs` vec (line 822), then `batch.wait_for_progress(seen)` is called (829). `wait_for_progress` (1077-1088) loops `while state.progress == seen && state.remaining > 0` and is notified **only** by `TaskBatch::complete` for an index of this batch (1065). If none of this batch's jobs were ever queued (e.g. workers=1, capacity=1: submit a job that blocks on a channel → worker consumes it; `submit(filler)` fills the 1-slot injector; now call `run_batch(vec![|| 1u64])`), the first `try_push` returns `Full`, no job of this batch is in any queue, its `CompletionGuard` is still sitting in the caller's local `jobs` vec, so `progress` can never change and the caller blocks forever. Worse, `wait_for_progress` never checks `is_closed()`, and `shutdown()`/`cancel()` do not touch this batch's `progress_ready` or its unqueued guard, so even a later `shutdown()` leaves the thread stuck permanently while `run_batch` still owns a live `CompletionGuard` — a hung caller and a leaked thread. — VERIFIED: traced src/scheduler.rs:817-839, 1055-1068, 1077-1088 (`progress_ready.notify_all()` at 1065 is the only notifier for that condvar; `notify_idle_workers`/`request_cancel` only touch `SchedulerInner::wake`, not `TaskBatch::progress_ready`). — Fix: make backpressure wait on injector capacity / closed state (e.g. a scheduler-level condvar notified by `try_push`/worker refill/`request_cancel`), or wait on a predicate that also checks `self.inner.is_closed()` and is notified by `request_cancel`, and stop using this batch's own completion counter as the only wake source for a job that has not been queued.
+
+2. [MAJOR] src/scheduler.rs:795 — `run_batch` is callable from a worker task (the API is `Sync` and the test at tests/phase_169_work_stealing_scheduler_test.rs:530 captures `Arc<Scheduler>` into a job), yet unlike `shutdown()` (which checks `self.worker_ids.contains(&current)` at line 858) `run_batch` has no worker-thread guard. With `workers == 1` a task that calls `run_batch` on its own scheduler pushes its children to the injector and blocks in `wait_until_done` (1090-1101) occupying the only worker; the children can never run, and a later `shutdown()` hangs joining that worker (line 897). This is a guaranteed deadlock reachable from safe public API. — Fix: detect worker-thread re-entry via `worker_ids` and reject nested batches with a clean error (or run nested work inline on the worker), rather than blocking; add a test pinning the chosen behaviour.
+
+3. [MAJOR] src/scheduler.rs:869 — The shutdown lifecycle state machine has no unwind guard: `LifecyclePhase::InProgress(current)` is set at 869 and only transitioned to `Done` at 911, after `drain_all()` (901) and `handle.join()` (897). Dropping a queued `Job` can panic (a job is an arbitrary `Box<dyn FnOnce()>` capturing Rust values whose `Drop` may panic; `drain_all`/`drain_queued` drop jobs at 619-630, 652-658). If that happens, the owner unwinds without ever setting `Done` or notifying `lifecycle_done`, so every concurrent or later `shutdown()` caller blocks forever in the `InProgress` wait at 878-881, contradicting the doc at 847-849 ("Calling this repeatedly or concurrently from multiple non-worker threads is safe"). — Fix: guard the transition with a drop guard that always sets `Done` and calls `lifecycle_done.notify_all()`, and wrap job-drop draining in `catch_unwind` so one panicking destructor cannot wedge the lifecycle.
+
+4. [MAJOR] src/scheduler.rs:873 — New lifecycle branches have no test on either side: (a) the re-entrant same-thread path `LifecyclePhase::InProgress(owner) if *owner == current` returning `SelfShutdown` (872-877) is never exercised — the only self-shutdown test exercises the worker-id path at 858, not a non-worker owner re-entering during `drain_all`; (b) the `handle.join()` `Err(payload)` → `SchedulerError::WorkerPanicked` path (895-905) is also untested (a job panic is swallowed by `run_worker_job` at 1028-1030, so only a panic in drain/allocation reaches it). AGENTS.md section 3.2 / the reviewer contract treat an untested new branch as a finding. — Fix: add focused tests (e.g. a job whose `Drop` calls `shutdown()` for the re-entrant branch, and a deliberately panicking drop during drain/worker teardown for `WorkerPanicked`) or remove the unreachable branch and document why.
+
+REVIEW VERDICT: FINDINGS 4

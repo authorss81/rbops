@@ -1,0 +1,33 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the new scheduler implementation, focusing on the lock-free deque and concurrency/lifecycle logic.
+[0m→ [0mRead src/scheduler.rs [90m[offset=370, limit=220][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=150, limit=220][0m
+> reviewer · deepseek-v4.1-flash-free
+Deque logic looks carefully reasoned. Let me inspect the scheduler loop, injector, and shutdown paths.
+[0m→ [0mRead src/scheduler.rs [90m[offset=590, limit=240][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=830, limit=240][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=1070, limit=180][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=400, limit=200][0m
+[0m✱ [0mGrep "#\[ignore|#\[test\]|fn edge_|fn parallel_|// smoke|unwrap_or_default|assert!\(.*is_ok\(\)\)|return Ok\(\)" [90min tests/phase_169_work_stealing_scheduler_test.rs · 28 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=200, limit=200][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=600, limit=160][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "unwrap\(|expect\(|panic!|unreachable!|todo!|unimplemented!|assert!|\[[a-z_]+\]| as (u8|u16|u32|i32|isize)" [90min src/scheduler.rs · 11 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I have enough to synthesize. Here is my assessment of `src/scheduler.rs` and the phase-169 test suite.
+
+I verified the bounded Chase-Lev deque's last-item CAS/fence protocol, the `pop`/`steal`/`push` ordering against slot-reuse on the bounded ring, the injector-reference/wakeup protocol (no lost wakeup because `try_push` and `refill_local_from_injector` mutate the injector under the `state` lock while `worker_loop` checks emptiness under the same lock), the shutdown lifecycle serialization/re-entrancy guards, and the `run_batch` completion accounting (every job either runs or is dropped, and its `CompletionGuard` completes exactly once). Those parts hold up. The gaps I found are in the panic-destructor/error-path surface and untested public branches.
+
+FINDINGS:
+1. [MAJOR] src/scheduler.rs:537 — `ChaseLevDeque::drop` drains leftover `Job`s with a plain `drop(value)` instead of the panic-isolated `drop_job` (defined at src/scheduler.rs:683). If a worker thread unwinds while its local deque still holds jobs, and any of those jobs captured a value with a panicking destructor, `drop(value)` panics during an active unwind → "panic in drop during panic" → `abort()`. The worker-unwind path is not hypothetical: it is exactly how `submit`ted jobs report `WorkerPanicked` in tests 648/709 — `run_worker_job` (src/scheduler.rs:1087) does `let _ = catch_unwind(...)`, discarding the payload, so a payload whose `Drop` panics (e.g., `panic_any(PanicOnDrop)`) unwinds `worker_loop`. Any still-queued job in that worker's `local` deque at that moment is then dropped un-isolated. The phase explicitly treats panicking job destructors as a supported threat (hence `drop_job` on the `drain_queued`/`drain_all`/`run_batch` paths), so this path is an inconsistency that turns a recoverable worker panic into a process abort. Concrete fix: isolate job destruction on this path too — e.g., wrap the per-job drop in `catch_unwind` inside `ChaseLevDeque<Job>::drop` (or an owner-side drain helper), and/or catch the discarded payload drop in `run_worker_job` so a worker never unwinds with queued jobs. (Note: not reachable from `.rbl` yet since the module is not wired into the language runtime, but it is reachable through the public Rust API exercised by this phase's own tests.)
+
+2. [MINOR] src/scheduler.rs:824 — `Scheduler::submit` drops a rejected job with plain `drop(job)` on both `Full` (line 824) and `Closed` (line 828) instead of `drop_job(job)`. A `Job` whose captured value has a panicking destructor therefore makes `submit` panic out of the caller instead of returning `Err(QueueFull)`/`Err(Shutdown)`, contradicting the invariant that submission fails cleanly via `SubmitError`. Fix: use `drop_job(job)` for consistency with the drain/backpressure paths.
+
+3. [MINOR] src/scheduler.rs:118 — Several new public branches have no pinning test: `SchedulerConfig::default()` (line 118), `with_workers()` (line ~114), the `DequeStealer`/`ChaseLevDeque` `Debug` impls (lines 543/553), and the `Display` impls for `SchedulerError`/`SubmitError`/`TaskError` (lines 140-223). Per AGENTS.md 3.2 each new public branch should assert at least one edge fact; e.g., assert `SchedulerConfig::default().validate().is_ok()` and that each error's `to_string()` names the offending bound/request. Low risk, but currently untested surface.
+
+REVIEW VERDICT: FINDINGS 3

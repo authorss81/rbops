@@ -1,0 +1,40 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by reading the core implementation of the scheduler.
+[0m→ [0mRead src/scheduler.rs [90m[limit=200][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=200, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+I have the config/error types and the deque `push`/`pop`/`steal`. Note: I'm reading a ~1252-line file plus a 930-line test file, so I need to target reads carefully.
+[0m→ [0mRead src/scheduler.rs [90m[offset=600, limit=200][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=400, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/scheduler.rs [90m[offset=1030, limit=225][0m
+[0m→ [0mRead src/scheduler.rs [90m[offset=800, limit=230][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me examine the integration tests, focusing on whether the claimed coverage can actually fail.
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=190, limit=190][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[limit=190][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=755, limit=180][0m
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=570, limit=185][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check the one test section I skipped (lines 380–570), which covers concurrent shutdown and worker self-shutdown.
+[0m→ [0mRead tests/phase_169_work_stealing_scheduler_test.rs [90m[offset=380, limit=190][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check the phase's declared acceptance criteria/scope to see whether anything required is missing.
+[0m⚙ [0mexecute {"code":"const r = await tools.search({query: \"read file phases.json rbops\"});\nreturn r.items?.slice(0,5) ?? r;"} 
+> reviewer · deepseek-v4.1-flash-free
+I've completed my analysis of `src/scheduler.rs` (all 1252 lines) and the integration test file (all 930 lines), plus the REPORT.md in the diff. Findings:
+
+FINDINGS:
+1. [MAJOR] src/scheduler.rs:1136 — `TaskBatch::wait_until_done()` waits on a condvar with only `while state.remaining > 0` and no liveness or cancellation check, so a `run_batch` call blocks forever if no worker thread is left alive. The phase explicitly models worker death: `run_worker_job` (src/scheduler.rs:1092-1094) unwinds out of `worker_loop` when a panic payload's destructor panics (the mechanism the suite itself arranges via `PanicOnDrop` at tests:684, 717, 911), and a dead worker does **not** set `is_closed()` (src/scheduler.rs:586-588), so `submit`/`try_push` keep returning `Ok`/`Pushed` with zero consumers and `wait_for_capacity` (src/scheduler.rs:618) plus `wait_until_done` can park indefinitely; only a separate non-worker `shutdown()` drains the guards. There is no test for "panicked worker with a batch pending". Concrete fix: track live workers (a counter decremented when `worker_loop` exits/panics) and treat `live_workers == 0` as closed in `try_push`/`wait_for_capacity`, and have `wait_until_done` wake and report on that state (or store a terminal `WorkerPanicked` state that fails pending batches) — VERIFIED by tracing `run_batch` → `wait_until_done` (1131-1142) and `try_push`/`is_closed` (586-588, 980-999); no code path completes guards for a dead pool. — 
+
+2. [MAJOR] src/scheduler.rs:859 — The worker-thread inline branch of `run_batch` (`if self.worker_ids.contains(&thread::current().id()) { return tasks.into_iter().map(execute_task).collect(); }`) ignores `cancelled`/`shutdown` entirely and runs every task, whereas the non-worker path on a closed scheduler returns `Err(TaskError::Cancelled)` per task. This contradicts the documented contract at src/scheduler.rs:840-849 ("a task still queued at cancellation/shutdown yields TaskError::Cancelled") and the principle that cancellation stops new work (module doc lines 7-10; REPORT "cancellation stops new work"). A long-running task that observes its `CancelHandle` and then schedules follow-up work via `run_batch` will silently execute it after shutdown has been requested. No test pins the inline + closed combination (`edge_run_batch_from_worker_runs_inline_without_deadlocking` at tests:619 runs on an open scheduler; `edge_submit_respects_bounded_queue...` at tests:365 only covers the non-worker path). Concrete fix: check `self.inner.is_closed()` before the inline map and return `vec![Err(TaskError::Cancelled); total]`, plus a test that asserts it.
+
+3. [MAJOR] tests/phase_169_work_stealing_scheduler_test.rs:604 — `edge_run_batch_backpressure_unblocks_when_injector_holds_unrelated_work` uses `thread::sleep(Duration::from_millis(50))` as a synchronization primitive and never observes that the batch caller actually entered `wait_for_capacity` (src/scheduler.rs:618). Under load the batch thread can be scheduled after the 50 ms, in which case the worker has already freed the injector slot and the test passes without ever exercising the "park on injector capacity then resume" path its name and the REPORT's test table claim to pin. It also violates AGENTS.md §3.1.4 ("No wall-clock"). This is a weak/non-deterministic test for the new backpressure branch, not a fake one (a total deadlock does hang it). Concrete fix: expose a `blocked_on_capacity` counter/notify (or hand-shake with a channel) so the test waits for the caller to be parked before releasing the blocking job, instead of sleeping.
+
+4. [MINOR] src/scheduler.rs:1196 — `panic_message` takes ownership of the caught panic payload and drops it at return, outside any `catch_unwind`. If the payload's destructor panics (the suite already treats such payloads as in scope: `PanicOnDrop`, tests:15-21), `execute_task` (src/scheduler.rs:1190-1193) unwinds instead of returning; the batch closure's `CompletionGuard` then records `Err(TaskError::Cancelled)` (src/scheduler.rs:1178-1183) instead of `Err(TaskError::Panicked(...))`, so a panicking task is misreported as cancelled while through `submit` the same payload kills the worker. Untested combination (`run_batch` with a panicking-destructor payload is never exercised). Concrete fix: wrap the payload drop in `drop_without_unwinding` inside `panic_message` so a destructor panic cannot reclassify the result.
+
+5. [MINOR] phases/phase-169/REPORT.md:9 — The `What changed` row records `phases/phase-169/REPORT.md | +55`, but the committed file is 66 lines (`@@ -0,0 +1,66 @@` in this diff) and the REPORT's own test table lists 19 tests (17 integration + 2 unit), so the evidence table numbers were not generated from the final diff. Concrete fix: correct the line count (and regenerate the table) so the REPORT's counts match the commit.
+
+REVIEW VERDICT: FINDINGS 5
