@@ -1,0 +1,46 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/parallel.rs [90m[limit=220][0m
+[0m→ [0mRead src/channel.rs [90m[limit=400][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "run_parallel|channel_program|shared_steps|cancel_token|holds_runnable_slot|charge_shared_step" [90min src/interpreter.rs · 37 matches[0m
+[0m→ [0mRead src/channel.rs [90m[offset=400, limit=420][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=1620, limit=90][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=4780, limit=260][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "run_parallel|call_channel_module|call_parallel_module|ParallelChildGuard|enter_parallel_scope|holds_runnable_slot|charge_shared_step|shared_steps" [90min src/bytecode/vm.rs · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=2145, limit=50][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=5510, limit=240][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fork_for_fiber|spawn_fiber|fn fork\(" [90min src/interpreter.rs · 6 matches[0m
+[0m✱ [0mGrep "^#\[test\]|^fn |^    fn |^// |REVIEW|cargo test" [90min tests/phase_171_concurrency_test.rs · 52 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead phases/phase-171/REPORT.md [90m[offset=40, limit=120][0m
+[0m→ [0mRead tests/phase_171_concurrency_test.rs [90m[offset=520, limit=240][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fork_for_fiber|\.fork\(\)|fn spawn_fiber|fn call_fiber_module" [90min src · 14 matches[0m
+[0m✱ [0mGrep "parallel\.run|channel\.|fiber\.spawn|fiber\.run" [90min tests · 60 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn fmt|fields\.iter|starts_with\('_'\)|hidden|is_handle_marker_name|is_fiber_marker" [90min src/value.rs · 11 matches[0m
+[0m✱ [0mGrep "parallel|fiber" [90min tests/phase_171_concurrency_test.rs · 5 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=115, limit=100][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "Display for (Value|ValueKind)|__channel_handle|is_internal_field|starts_with\("__"\)" [90min src · 4 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=5100, limit=40][0m
+> reviewer · deepseek-v4.1-flash-free
+I have enough to conclude. Round 2 fixed the prior findings (unbounded buffer cap, cancellation wakeups, shared CAS step budget, deterministic error precedence) and the tests for those are real (they assert exact messages and cross-engine equality). But the round-2 "scope-aware runnable-slot" bookkeeping has a hole in the `fork()` / fiber path, plus one untested hang and a handle-opacity leak.
+
+```
+FINDINGS:
+1. [BLOCKER] src/interpreter.rs:4845 — `run_parallel` treats "the joining parent does not hold a runnable slot" as meaning "no slot to release": `let parent_held_slot = self.holds_runnable_slot; program.enter_parallel_scope(child_count, parent_held_slot);` (interpreter.rs:4845-4846, identical in src/bytecode/vm.rs:5580-5584). But every VM created by `fork()` / `fork_for_fiber()` has `holds_runnable_slot = false` (interpreter.rs:1394, 4990; vm.rs:5724) while the *thread it runs on* still owns a slot in `ChannelProgram::runnable` (a fiber runs inline on the main thread, `spawn_fiber` at interpreter.rs:5091; REPL scratch VMs come from `self.vm.fork()` at repl/mod.rs:4821, 5370). So when a fiber (or a REPL/probe VM) calls `parallel.run`, `enter_parallel_scope(n, false)` adds `n` children but never removes the caller thread's slot, leaving `runnable == 1` forever. A child blocked on a channel then computes `let stalled = if block.is_some() { other_runnable == 0 } else { other_runnable <= 1 };` (channel.rs:261-266) and `stalled` is never true, because `other_runnable` is the stale `1` (the joining thread that is parked in `handle.join()`). The wait loop (channel.rs:275-278 / 334-337) then spins on `wait_timeout(10 ms)` **forever** — the deadlock detector introduced in this round can never fire, and the process hangs with no error, no step charge, and no timeout. This is exactly the class of unbounded wait the round-2 fix was meant to close, and it is reachable from ordinary Redblue source (`to body() set f to fiber.spawn(to () parallel.run([to () channel.receive(c) end]) end) end`, or the same with one blocked receiver child). — Fix: make the slot accounting independent of the fiber/parallel fork distinction. Either (a) have `spawn_fiber` transfer the executing thread's slot to the fiber worker (`worker_vm.holds_runnable_slot = true` and release the resumer's slot while the fiber runs), or (b) give `Vm`/`BytecodeVm` a separate `thread_owns_slot` flag that `fork()` preserves for reasons other than "parked child", and in `run_parallel` release that slot whenever the caller thread will be parked in `join()` rather than only when `holds_runnable_slot` is set. Add an integration test: a fiber calling `parallel.run` with a child that blocks on an empty channel must fail cleanly with `no other task is runnable` (or cancel), not hang. — VERIFIED: traced the exact path and quoted the decider lines: interpreter.rs:4845-4846 + 4990 (`vm.holds_runnable_slot = false`), channel.rs:262-266 (`other_runnable == 0`), channel.rs:424-431 (`try_block_runnable` only decrements when `*runnable > 1`). With main's slot still counted, `other_runnable` is 1 on every poll, so `stalled` is permanently false. (Not executed — read-only review.)
+
+2. [MAJOR] src/channel.rs:315 — a channel wait from inside a fiber is refused immediately, even when a runnable sibling exists that could satisfy it. `fork_for_fiber` sets `vm.holds_runnable_slot = false` (interpreter.rs:4990, bytecode/vm.rs:5724) for fiber workers, and `send`/`receive` pass that flag straight into `WaitControl` (interpreter.rs:4789-4803). `WaitControl::can_hold_slot()` (channel.rs:160-162) is then false, so `receive_with` returns `Err(no_other_runnable("channel.receive"))` at channel.rs:314-317 instead of parking, and `send_with` does the same at channel.rs:255-259. Consequence: a fiber created inside a parallel child (which runs inline on that child's thread while a sibling child is alive and could send) cannot receive from an open channel; it fails with the misleading `channel.receive: cannot wait because no other task is runnable` even though another task *is* runnable. Same root cause as finding 1 (fiber workers are conflated with "does not own a slot"), no test covers a fiber touching a channel. — Fix: separate "is a forked parallel child that has its own slot" from "is a fiber running on a thread that has a slot" so fiber workers pass `holds_slot = true` (see finding 1), and add an integration test where a fiber inside `parallel.run` receives a value sent by a sibling child.
+
+3. [MINOR] src/channel.rs:464 — channel handles are not opaque in observable output. `insert` builds `Value::record` with the field `__channel_handle` mapped to `Value::object(name, Fields::new())` where `name = format!("{HANDLE_MARKER_PREFIX}{serial:016x}")` from a process-global `static NEXT_MARKER` (channel.rs:50-55, 453, 464-466). Record `Display` prints every field unconditionally — `fields.iter().map(|(k, v)| format!("{}: {}", k, v))` at value.rs:5131-5137 — so `say c` emits the hidden `__channel_handle` field, and if the object's rendering includes its name the printed value embeds a serial that depends on global creation order (different between the tree-walker and bytecode VM in the same test process, and across runs). The phase report claims handles are opaque; only REPL shape listing and object-type inspection hide the marker (REPORT.md: "hides channel marker objects"). — Fix: filter `__`-prefixed internal fields out of `ValueKind::Record` Display (or at least out of program `say` output), and/or name markers with a per-program counter seeded from a non-observable value; add a test that `say` of a channel handle is identical on both engines.
+```
+
+REVIEW VERDICT: FINDINGS 3
