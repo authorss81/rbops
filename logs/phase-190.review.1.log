@@ -1,0 +1,40 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the core parallel implementation and how the engines wire it in.
+[0m→ [0mRead src/parallel.rs 
+[0m✱ [0mGrep "ParallelForEach|parallel_for|parallel_foreach|ParallelCollection|collection_call" [90min src · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me inspect the interpreter's parallel execution paths.
+[0m→ [0mRead src/interpreter.rs [90m[offset=4850, limit=300][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=3470, limit=180][0m
+> reviewer · deepseek-v4.1-flash-free
+Two implementations must agree. Let me inspect the bytecode VM side and codegen.
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=5540, limit=300][0m
+[0m→ [0mRead src/bytecode/codegen.rs [90m[offset=735, limit=120][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check the docs test classification, the parser lookahead, and the analyzer barrier.
+[0m→ [0mRead tests/doc_blocks_known_fail.txt 
+[0m→ [0mRead src/parser.rs [90m[offset=2555, limit=130][0m
+[0m→ [0mRead src/analyzer.rs [90m[offset=1010, limit=110][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me see how the analyzer's `parallel_barriers` is enforced, and read the test file.
+[0m→ [0mRead tests/phase_190_parallel_loop_test.rs [90m[limit=210][0m
+[0m✱ [0mGrep "parallel_barriers|parallel_body|declared outside" [90min src/analyzer.rs · 8 matches[0m
+[0m→ [0mRead tests/phase_190_parallel_loop_test.rs [90m[offset=211, limit=201][0m
+> reviewer · deepseek-v4.1-flash-free
+I have reached my tool budget. Here is what I could verify from the code I read.
+
+```
+FINDINGS:
+1. [BLOCKER] src/parallel.rs:240 — Nested `parallel for each` / `parallel.map` / `parallel.reduce` calls start a fresh unbounded worker pool per call, bypassing the live-worker cap that `parallel.run` enforces — `run_parallel` calls `program.begin_parallel_scope(...)` (src/interpreter.rs:5135-5137) so `MAX_LIVE_PARALLEL_WORKERS = 256` (src/parallel.rs:20-23) prevents "a scope started inside every child" from multiplying threads without bound, but `run_parallel_collection` (src/interpreter.rs:4936-4959) and `run_parallel_reduce` (src/interpreter.rs:5014-5068) never touch the channel program and `run_work_stealing` (src/parallel.rs:237-243) does `Scheduler::new(SchedulerConfig::new(worker_count, 256))` with no global accounting. With `cores >= 16`, a list of >=16 nested inside a list of >=16 goes 16 -> 256 -> 4096 -> 65536 OS threads at depth 4; the phase's own `edge_parallel_nested_loops_and_parenthesized_identifiers` exercises depth 2 with 2-element lists, so the multiplier is masked — VERIFIED: traced `run_parallel_collection` (src/interpreter.rs:4936-4959) and `run_work_stealing` (src/parallel.rs:237-243); neither consults the `channel_program` scope, in contrast with `run_parallel` (src/interpreter.rs:5135-5137); the guard `MAX_LIVE_PARALLEL_WORKERS` is declared at src/parallel.rs:20-23 for exactly this case — fix: open/close a parallel scope around every collection scheduler (or a shared atomic live-worker counter) and intersect `planned_workers` with the remaining budget, refusing with `Error::Limit` when exhausted.
+
+2. [BLOCKER] src/interpreter.rs:4936 — Collection worker VMs are forked without the shared step budget or cancel token, so `max_steps` is no longer a program-wide bound — in `run_parallel_collection` each chunk does `let base = self.fork_for_fiber();` and each item `let mut worker = base.fork_for_fiber(); worker.max_call_depth = child_depth;` (src/interpreter.rs:4936-4947), and `run_parallel_reduce` does the same (src/interpreter.rs:5017-5034); the bytecode copy is identical (src/bytecode/vm.rs:5619-5629, 5700-5716). Neither sets `worker.steps`, `worker.max_steps`, or `worker.shared_steps`, while `run_parallel` in the same file deliberately installs all three plus `worker.cancel_token = Some(Arc::clone(&scope_cancel))` (src/interpreter.rs:5144-5149, src/bytecode/vm.rs:5828-5833) because "Charging uses a compare-and-swap so concurrent children cannot spend past the program's one step budget" (src/parallel.rs:45-52). Each per-item worker restarts from the fork's stale `steps` and can burn its own full `max_steps`, so a `parallel.map` over an N-item list can execute up to N x `max_steps` steps before any limit fires, and cancellation is not observable inside a collection worker. `edge_parallel_iteration_limit_is_enforced` only pins the up-front `items.len() > max_iterations` check (src/interpreter.rs:4909-4917), not the step budget — VERIFIED: exact line contrast above between src/interpreter.rs:4936-4957 and src/interpreter.rs:5144-5149 — fix: mirror `run_parallel` by sharing one `SharedStepBudget` Arc across all chunk tasks' worker VMs and installing the parent's cancel token (or a child scope token) on each.
+
+3. [MAJOR] src/interpreter.rs:3531 — `break`, `skip`, `return` and `give back` inside a `parallel for each` body have no defined behaviour and are untested — the statement is lowered to `parallel.for_each(iterable, Expr::FunctionLiteral { params: vec![variable], body })` (src/interpreter.rs:3531-3542; same in src/bytecode/codegen.rs:766-777), i.e. the body runs inside a per-item callback on a forked VM. A regular `for each` honours both `LoopControl::Break` and a pending `return` via `run_iteration(...)` / `return_is_pending()` (src/interpreter.rs:3516-3521), while the callback call cannot: `return`/`give back` only returns from the per-item function and the loop silently continues, and `break`/`skip` land in a function context with no owning loop. The analyzer does not reject them either — it walks the body as a normal loop body and only pushes `None` on `return_stack` (src/analyzer.rs:1026-1035), which at src/analyzer.rs:1089-1112 skips return-type checking rather than emitting an error. No test in tests/phase_190_parallel_loop_test.rs covers break/skip/return. Fix: reject `break`, `skip`, `return`, `give back` inside a parallel body in the analyzer with an explicit message, or document and test the chosen semantics.
+
+4. [MINOR] src/interpreter.rs:4912 — the iteration-limit refusal is hardcoded as "Maximum of {} iterations reached in a 'parallel for each' loop" even when the call came from `parallel.map` or `parallel.reduce` (identical message at src/bytecode/vm.rs:5595), so a user calling `parallel.map` is told about a loop they did not write. Fix: format with `method`.
+
+5. [MINOR] tests/doc_blocks_known_fail.txt:21 — the only runnable example added to `SPEC.md` (§"Parallel For Loop (Iteration)", SPEC.md:531-535) is classified as a known failure with `Error: AnalyzerError: Unknown variable 'items'`, so the documented happy path never executes under `doc_blocks_test`. Give the block a concrete list binding (e.g. `set items to ["a", "b"]`) so the spec's own example runs green instead of being parked in the known-fail bucket.
+```
+
+REVIEW VERDICT: FINDINGS 5

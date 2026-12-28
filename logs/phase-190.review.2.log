@@ -1,0 +1,37 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the core implementation files first.
+[0m→ [0mRead src/parallel.rs [90m[limit=220][0m
+[0m→ [0mRead src/channel.rs [90m[limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "ParallelForEach|parallel_collection|execute_parallel|run_collection|collection_call" [90min src/interpreter.rs · 6 matches[0m
+[0m→ [0mRead src/parallel.rs [90m[offset=220, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=4860, limit=280][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=3480, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn fork_for_fiber|fn take_output|fn charge_step|shared_steps" [90min src/interpreter.rs · 26 matches[0m
+[0m✱ [0mGrep "ParallelForEach|parallel_for|ParallelFor" [90min src/analyzer.rs · 3 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=5295, limit=90][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=1795, limit=60][0m
+[0m→ [0mRead src/analyzer.rs [90m[offset=990, limit=140][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "parallel_barriers|parallel_loops|parallel_body|parallel_for" [90min src/analyzer.rs · 33 matches[0m
+[0m✱ [0mGrep "parallel" [90min src/parser.rs · 17 matches[0m
+[0m✱ [0mGrep "run_parallel_collection|fork_for_fiber|run_work_stealing|plan_collection|parse_collection_call" [90min src/bytecode/vm.rs · 15 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "^fn |^#\[test\]|parallel for each|parallel\." [90min tests/phase_190_parallel_loop_test.rs · 100 matches[0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=1355, limit=70][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [MAJOR] src/interpreter.rs:5314 — A parallel body cannot read a local variable or parameter of the function that encloses the `parallel for each` / `parallel.map` / `parallel.reduce`. `fork()` deliberately copies the live local scopes (`forked.locals = self.locals.clone();` at src/interpreter.rs:1389 — its own doc says "What it copies is everything a program can *read* ... the live local scopes"), but `fork_for_fiber()` immediately throws them away with `vm.locals = vec![CapturedScope::new()];` (src/interpreter.rs:5314) and `vm.frame_scope_base = 0` (:5320). Every worker in `run_parallel_collection` is built from `base = self.fork_for_fiber()` (:4944), so a program like `to compute / set factor to 10 / give back parallel.map([1,2], to (x) give back x * factor end) / end` is accepted by the analyzer (src/analyzer.rs:1044-1062 only pushes a barrier and declares the binder; reads are never rejected, and the SPEC only promises that *assignment* to an outer variable is refused) yet fails at runtime with an unknown-variable error on the worker VM. The `edge_parallel_called_mutation_stays_isolated` test (tests/phase_190_parallel_loop_test.rs:250-257) only reads top-level bindings, which survive in `vm.globals`/`vm.context`, so this is untested on either side. — Fix: fork parallel workers with a mode that *preserves* the enclosing `locals` scopes (isolation of writes already comes from the cloned stack) rather than resetting to an empty stack, and add a test `edge_parallel_body_reads_enclosing_function_local` (a local and a parameter read inside a `parallel.map` callback inside a function) on both engines. What settles it: run that snippet on the walker and bytecode engines; if it errors "unknown variable", this is a BLOCKER.
+
+2. [MAJOR] src/interpreter.rs:4954 — Observable output of a parallel collection under a tight step budget is nondeterministic across runs and core counts. Every item in every chunk charges the *same* atomic budget concurrently (`worker.shared_steps = Some(Arc::clone(&shared_steps));` at :4956 and :5059, charged via `charge_shared_step` in src/parallel.rs:52-66), and the number of concurrent workers is derived from `std::thread::available_parallelism()` (src/parallel.rs:187-193). With `max_steps` exhausted mid-run, *which* items fail is decided by thread interleaving and by how many cores the machine has; successful items before the failing one print their `say` output during the ordered merge (:4978-4990), so the printed output varies run-to-run, contradicting the SPEC's "per-item output, mapped values and the first worker failure are merged in item order regardless of which worker ran which chunk". The only test for this path (`edge_parallel_collection_workers_share_one_step_budget`, tests/phase_190_parallel_loop_test.rs:413-467) asserts only the `"Step budget"` message text on each engine, never that the partial output/failing item is stable across repeated runs. — Fix: either allocate a deterministic per-item step allowance (charge steps in item order during the ordered merge rather than concurrently), or extend the test to loop the same bounded-budget map several times and assert identical output. What settles it: run the same 8-item map with a budget that admits ~4 items in a loop 20 times and diff the captured output.
+
+3. [MINOR] src/interpreter.rs:4977 — The program-wide output limit is not enforced while parallel work is in flight. Each worker gets a fresh buffer (`vm.output_bytes = 0;` at src/interpreter.rs:5316) and its `say` charges that item-local budget, while the panel's aggregate check (`self.output_bytes.saturating_add(needed) > limit` at :4981) runs only in the ordered merge after every chunk has joined (:4972-4993). A `parallel.map` over a large list can therefore retain up to `items * MAX_OUTPUT_BYTES` across chunk outcomes before the limit fires. — Fix: charge emitted lines against a shared atomic output budget as workers `say` (like `SharedStepBudget`), or abort/compact chunk outcomes as each chunk completes instead of after `run_work_stealing` returns.
+
+4. [MINOR] src/interpreter.rs:3532 — `Statement::ParallelForEach` is lowered to `Expr::MethodCall { receiver: Expr::Variable("parallel"), method: "for_each", .. }`, so the statement form resolves `parallel` through ordinary variable lookup rather than directly through the builtin module. Since the SPEC states `parallel` "remains an ordinary identifier everywhere else", a program that binds `set parallel to ...` and later writes `parallel for each x in ...` will dispatch to the user variable instead of the loop, with no analyzer involvement (src/analyzer.rs:1044-1062 analyzes the iterable/body but never resolves or shadows the receiver). — Fix: lowercase `ParallelForEach` to a dedicated runtime entry point at the value level (e.g. `run_parallel_collection("for_each", ...)`) instead of synthesizing a variable lookup, or document/handle the shadowing explicitly. What settles it: run `set parallel to 5` followed by `parallel for each x in [1] / say "hi" / end` on both engines.
+
+REVIEW VERDICT: FINDINGS 4
