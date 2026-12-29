@@ -6,6 +6,7 @@
 | src/interpreter.rs | +34 −0 | Tracks the innermost `for each` / `for ... from` turn scope, clears it across function calls, and binds a name first assigned with `set` inside that turn into the turn scope unless an outer local or global binding already exists. |
 | src/bytecode/vm.rs | +85 −4 | Resolves a new plain `STORE` in a `for each` / `for ... from` turn to that turn's iteration scope, including `globals_only` frames, while existing locals and globals keep their targets; `store_target` and rollback agree with `bind`; adds a `globals_only` regression test. |
 | tests/closure_capture_test.rs | +188 −5 | Rewrites `edge_a_body_local_set_is_read_live_by_both_engines` to the per-turn result and adds both-engine edge tests for `for each`, `for ... from`, missing-after-loop, outer updates, empty, singleton, `skip`/`break`, nested loops, and assigning a captured turn-local copy. |
+| tests/constant_test.rs | +1 −0 | Declares the outer `from_loop` binding before the loop so the constant-shadowing test keeps assigning an existing outer binding now that body-first bindings are per-turn. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -40,9 +41,11 @@
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test` | 1751 passed, 0 failed |
 | `cargo test --lib` | 1140 passed, 0 failed |
 | `cargo test --lib globals_only_loop_tests` | 4 passed, 0 failed |
 | `cargo test --test closure_capture_test` | 44 passed, 0 failed |
+| `cargo test --test constant_test` | 20 passed, 0 failed |
 | `cargo test --test for_range_test --test loop_control_test --test loop_instruction_test --test module_system_test --test bytecode_vm_test --test bytecode_test` | 53 + 86 + 31 + 71 + 12 + 84 passed, 0 failed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-217"` | pass (PREFLIGHT CLEAN, exit 0) |
 
