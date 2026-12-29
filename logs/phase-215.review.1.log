@@ -1,0 +1,44 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the changed files, starting with the new test file and the key JIT changes.
+[0m→ [0mRead tests/phase_215_jit_register_loops_test.rs [90m[limit=200][0m
+[0m→ [0mRead tests/phase_215_jit_register_loops_test.rs [90m[offset=200, limit=230][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me examine the JIT implementation changes, focusing on register allocation and the new helper/call-depth code.
+[0m✱ [0mGrep "RBP|R12|R13|reg_slot|register_map|mapped_reg|flush" [90min src/bytecode/jit.rs · 11 matches[0m
+[0m✱ [0mGrep "collect_native_helpers|NativeHelper|max_call_depth|CallDepth|helper" [90min src/bytecode/jit.rs · 140 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me look at the native emitter's register setup and helper prologue, plus the main epilogue.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=5330, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=5130, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me inspect the native Load/Store emission and the portable helper path, since helpers have no `R13` var-table initialization.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=5690, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=3940, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me check the `RuntimeState` layout/offsets (the constant_flags byte change) and the new inline step/loop guard emitters.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=4230, limit=200][0m
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=5520, limit=180][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me examine `build_native_helper` to see whether helper bodies may contain `Load`/`Store` of named variables — the native helper prologue never initializes `R13` (the var-table pointer), so named loads/stores in a helper would hit the caller's `state.var_values`.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=1758, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me locate the native `IrOp::Call` emission to verify argument stack layout, alignment, and call-depth enforcement.
+[0m✱ [0mGrep "IrOp::Call \{|helper_label|call_abs\(rt_call_depth|push_arg|sub_rsp|add_rsp" [90min src/bytecode/jit.rs · 26 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I've reached my tool budget. Synthesizing my findings from the diff and files inspected.
+
+FINDINGS:
+1. [MAJOR] tests/phase_215_jit_register_loops_test.rs:137 — `edge_step_limit_matches_vm_after_guard_hoisting` (and `edge_loop_cap_matches_vm_after_guard_hoisting` at lines 172-176) assert only that the error `label()` and `message()` match the VM. Those strings are identical regardless of the boundary count ("Maximum step budget of 25 reached"), so an off-by-one in the newly reimplemented inline accounting (`emit_step_guard` at src/bytecode/jit.rs:5531-5544 fast path increments when `steps < max_steps`; `emit_loop_turn_guard` at src/bytecode/jit.rs:5560-5588) would pass these tests on both backends. This is a new branch whose boundary behaviour is unpinned. Fix: add a test where the program's observable progress at the limit differs by one (e.g., mutate a counter and emit it, or assert the exact number of iterations completed via a bytecode-vs-native snapshot/`output` comparison), not just the message string.
+
+2. [MAJOR] src/bytecode/jit.rs:6104 — Native helper calls invoke `rt_call_depth` before the call, but the helper epilogue (src/bytecode/jit.rs:5425-5434) contains no decrement, and I could not read past line 6116 (budget exhausted) to confirm a matching decrement in the call sequence. No test exercises repeated *sibling* helper calls under a tight depth cap: `edge_recursive_call_depth_limit_matches_vm` (tests:253) aborts on the first deep call, and `fib(24)`/`accumulate(20)`/`descend(12)` all stay far below any plausible default `MAX_CALL_DEPTH`. If `call_depth` is incremented without a decrement, depth leaks across sibling calls and long-running programs fail at the default cap. What would settle it: read src/bytecode/jit.rs:6116-6140; and add a test with `with_max_call_depth(6)` calling a shallow recursive helper (`count(2)`) repeatedly in a loop (10 iterations), asserting parity with the VM.
+
+3. [MINOR] src/bytecode/jit.rs:5534 — `emit_step_guard` compares `usize` `steps`/`max_steps` with signed `jl` (0x8C), and `emit_loop_turn_guard` does the same at line 5564 (`jcc_label(0x8C, ok)`). Any limit ≥ 2^63 — including `usize::MAX`, which the phase's own tests pass via `with_limits(7, usize::MAX)` — is interpreted as negative, so the inline fast path is never taken and every step/loop turn re-enters the ABI trampoline. Correctness is preserved (rt_step/rt_loop_turn handle it) but the claimed zero-ABI-call property silently degrades; use an unsigned compare (`jb`, 0x82).
+
+4. [MINOR] src/bytecode/jit.rs:5364 — Native helper argument slots/`IrOp::Parameter` are only exercised with integer-encoded values in the new tests. No test passes text, float, boolean or `nothing` arguments into or out of a recursive helper, so the tagged-value copy into `helper.function...arg_slots` (native prologue 5364-5367 and portable 4143-4159) and return-value propagation for boxed/float tags is not pinned. Per AGENTS.md 3.2 ("type mismatch", "type coercion boundaries", "unicode and escapes"), add a recursive helper over text/float/bool values asserting native/portable/bytecode parity for both arguments and return values.
+
+5. [MINOR] tests/phase_215_jit_register_loops_test.rs:354 — `edge_aot_reload_recursive_helper_matches_vm` starts with `if !BackendKind::native_supported() { return; }`, so on non-x86-64 targets the test passes without asserting anything. AGENTS.md section 3.1 classifies a test body that returns early as a test that cannot fail. Gate the AOT portion with `#[cfg(all(unix, target_arch = "x86_64"))]` (so the test is absent, not vacuously green), or at minimum still assert the portable/bytecode parity before returning.
+
+(Verified-good checks I performed, for the record: helper lowering at src/bytecode/jit.rs:1898-1947 rewrites every `Load` to `IrOp::Parameter` and rejects `Store`/loops/`DeclareConst`, so helpers never touch the uninitialized `R13` var table; register-slot selection at 5171-5182 is deterministic (sorted with slot tie-break); register-var loads/stores use `constant_flags_ptr` as a byte array consistent with the `*flag = 1` change; epilogue 5330-5332 flushes both registers, and error paths fall through the same epilogue.)
+
+REVIEW VERDICT: FINDINGS 5
