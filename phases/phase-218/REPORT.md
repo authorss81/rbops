@@ -14,14 +14,14 @@
 | src/runtime.rs | +64 −13 | Adds `ModuleLoader::declare_function` and runs top-level function declarations in source order inside `module_bindings`, sharing the variable-binding path with the tree-walking loader; hashes a function's module scope by its scope handle length instead of walking every binding, matching handle-identity equality, and adds a unit test for equality/hash consistency. |
 | src/channel.rs | +12 −0 | Includes a function's module scope in channel buffer memory accounting. |
 | src/repl/weight.rs | +10 −1 | Includes a function's module scope in `.mem` weight accounting. |
-| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Adds `F-NIGHTLY-01` under Nightly Sweep Module Resolution & Visibility Regressions with status `[RESOLVED by phase-218]` and root-cause/repro details. |
+| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +6 −0 | Adds `F-NIGHTLY-01` under Nightly Sweep Module Resolution & Visibility Regressions with status `[FIXED by phase-218, pending gate]` and root-cause/repro details. |
 | src/bytecode/codegen.rs | +16 −3 | Lowers a property read on a variable receiver to a flagged `LOAD` followed by `LOAD_PROPERTY`, so module namespaces reach the VM without changing ordinary value loads. |
 | src/bytecode/ir.rs | +8 −1 | Rejects an `Opcode::Load` carrying `MODULE_PROPERTY_RECEIVER_LOAD` in `validate_instructions`, so native/JIT/hot-loop/SRA lowering tiers refuse the module-receiver load and fall back to the bytecode VM instead of reading the unbound module alias as an ordinary variable. |
 | src/bytecode/opcode.rs | +10 −0 | Adds `MODULE_PROPERTY_RECEIVER_LOAD` as an `Opcode::Load` aux flag so `Module.member` property reads are distinguishable without changing any opcode byte. |
 | src/bytecode/mod.rs | +1 −0 | Re-exports `MODULE_PROPERTY_RECEIVER_LOAD` to codegen and the bytecode VM. |
-| bootstrap/compiler.rb | +9 −1 | Emits the same `LOAD` aux flag `2` (`MODULE_PROPERTY_RECEIVER_LOAD`) for a variable property receiver as stage 1, restoring stage-1/stage-2 byte-identical bytecode on property-read programs. |
+| bootstrap/compiler.rb | +12 −2 | Emits the same `LOAD` aux flag `2` (`MODULE_PROPERTY_RECEIVER_LOAD`) for a variable property receiver as stage 1, restoring stage-1/stage-2 byte-identical bytecode on property-read programs; collapses the duplicate membership scan to one and clears `G_MODULE_NAMES` at root parse entry points (`parse_program` and a top-level `parse_statements` call). |
 | tests/bytecode_vm_test.rs | +2 −2 | Asserts a declared module's exported `set` now prints its published value (`Geometry.scale` → `2`) on both engines after property reads were implemented. |
-| tests/phase_218_module_resolution_visibility_test.rs | new (1869) | Adds 54 dual-engine/native regression tests covering `.rbl` vs `.rb`/`.redblue` stubs, `src/<name>.redblue` vs `modules/<name>.rb`, package `src/` fallback, bundling and cross-candidate bundler precedence, sibling/later private helpers (including returned helpers and callbacks after the caller frame is gone), declared-module later hidden `set` visibility, nested declared modules keeping their inner scope, module-function scope identity equality/hash consistency, list-held literal scope limitation, module top-level order, package-root discovery/precedence (including `[package] # comment`, non-UTF-8 `rb.toml`, and Ruby `.rb` beside `package.json`), non-regular marker refusal, bare `rb test`, package command refusal without a manifest, clean missing-module failure, declared-module property reads and explicit `nothing` shadowing versus import placeholders, and native bytecode-fallback parity for module property receivers. |
+| tests/phase_218_module_resolution_visibility_test.rs | new (2030) | Adds 58 dual-engine/native regression tests covering `.rbl` vs `.rb`/`.redblue` stubs, `src/<name>.redblue` vs `modules/<name>.rb`, package `src/` fallback, bundling and cross-candidate bundler precedence, sibling/later private helpers (including returned helpers and callbacks after the caller frame is gone), declared-module later hidden `set` visibility, nested declared modules keeping their inner scope, module-function scope identity equality/hash consistency, list-held literal scope limitation, module top-level order, package-root discovery/precedence (including `[package] # comment`, non-UTF-8 `rb.toml`, and Ruby `.rb` beside `package.json`), non-regular marker refusal, bare `rb test`, package command refusal without a manifest, clean missing-module failure, declared-module property reads and explicit `nothing` shadowing versus import placeholders, and native bytecode-fallback parity for module property receivers. |
 | tests/phase_153_cycle_collector_test.rs, tests/phase_155_intrusive_rc_test.rs | +1 −1 each | Converts hand-built `IndexMap` capture scopes through `CapturedScope::from` for the `Arc`-backed scope type; no assertions changed. |
 
 ## Tests added
@@ -79,11 +79,14 @@
 | `edge_stage2_refuses_malformed_property_read_with_a_clean_error` | Failure assertion: malformed property read is refused by stage 2 instead of emitting bytes. |
 | `edge_explicit_nothing_shadows_declared_module_property_on_both_engines` | Failure assertion: explicit `set`/`constant` to nothing and local parameters shadow a declared module namespace and produce the same non-object property error on both engines. |
 | `edge_import_placeholder_still_resolves_declared_module_property_on_both_engines` | Import placeholder alias and module name still resolve declared module properties on both engines (`14`). |
+| `edge_module_member_property_through_alias_on_both_engines` | File-module and declared-module property reads through an import alias (`Tool as T`, `Box as B`) resolve identically on both engines. |
+| `edge_local_shadowing_module_name_in_property_read_on_both_engines` | A local parameter/assignment shadowing a module name and its import alias takes precedence in property reads on both engines. |
 | `edge_native_declared_module_property_read_falls_back_to_bytecode` | Native build refuses module-property receiver lowering, reports `Codegen: bytecode-fallback`, and the built executable matches `rb run` output (`37`) and exit status. |
 | `interpreter::tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope` | Weak-cache retention/pruning: expanded module cache does not pin the raw scope after live handles drop, and a cache miss prunes dead entries. |
 | `bytecode::vm::explicit_limits_tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope` | Weak-cache retention/pruning parity in the bytecode VM: dead raw scope is released and pruned on the next miss. |
 | `edge_exported_shared_dag_attaches_module_scope_without_exponential_walk` | Shared-DAG export of 30 levels of `[shared, shared]`: memoized traversal finishes on both engines and the nested leaf helper keeps its module scope and reads the hidden `OFFSET` (`104`). |
 | `edge_module_scope_depth_boundary_is_128_containers_on_both_engines` | Depth boundary: helpers at 127 and 128 container layers receive module scope (`105`), while a helper at 129 layers is left unchanged and fails its sibling lookup cleanly on both engines. |
+| `module_scope_tests::edge_module_scope_depth_boundary_pins_128_container_limit` | Direct `attach_module_scope` depth boundary: a function exactly 128 container layers deep is attached, while one at 129 layers is deliberately left without module scope (documented silent cap). |
 
 ## Gates
 | Gate | Result |
@@ -91,13 +94,14 @@
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo test` | deferred to dispatcher/CI; local targeted suites below all green |
-| `cargo test --lib` | 1144 passed, 0 failed, 0 ignored |
+| `cargo test --lib` | 1145 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_156_drop_insertion_test` | 21 passed, 0 failed, 0 ignored |
-| `cargo test --test phase_218_module_resolution_visibility_test` | 54 passed, 0 failed, 0 ignored |
-| `cargo test --test module_system_test --test bytecode_vm_test --test phase_218_module_resolution_visibility_test` | 84 + 86 + 54 passed, 0 failed, 0 ignored |
+| `cargo test --test phase_218_module_resolution_visibility_test` | 58 passed, 0 failed, 0 ignored |
+| `cargo test --test module_system_test --test bytecode_vm_test` | 84 + 86 passed, 0 failed, 0 ignored |
 | `cargo test --test discovery_test --test bundle_test --test package_cli_test --test upgrade_test --test module_system_test` | all five targets green, 0 failed, 0 ignored |
 | `cargo test --test phase_153_cycle_collector_test --test phase_155_intrusive_rc_test --test phase_158_purple_roots_test --test phase_178_structural_equality_test --test module_system_test --test closure_capture_test --test function_literal_test --test phase_218_module_resolution_visibility_test` | all eight targets green, 0 failed, 0 ignored |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-218"` | pass |
+| `cargo test --doc` | 2 passed, 0 failed, 0 ignored |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-218"` | manifest/report/diff hygiene/test-policy pass; report-honesty check awaits the full `cargo test` log because preflight skips tests |
 
 ## Invariants touched
 - Module resolution now consistently prefers `.rbl` over `.rb` (and `modules/<name>.rbl` over `src/<name>.rbl`) across both VMs, analyzer lookup, and bundler.
@@ -107,3 +111,5 @@
 ## Known gaps / follow-ups
 - Full `cargo test --all-targets` and heavy differential/bootstrap suites remain CI-only per local speed discipline; all touched targets and the complete `--lib` suite were run locally.
 - `find_project_root` remains manifest-only so package commands and the `rb update` switch only treat a directory as a Redblue project when `redblue.manifest` is present; `find_test_root` recognizes regular package markers beside `src/`/`tests/` for bare `rb test` and explicit test files.
+- `attach_module_scope` silently leaves a function unchanged when it sits more than `MAX_MODULE_SCOPE_DEPTH = 128` container layers below the root of an exported value. This depth cap is deliberate stack protection for hostile or accidental value graphs; it is pinned by `edge_module_scope_depth_boundary_is_128_containers_on_both_engines` and `edge_module_scope_depth_boundary_pins_128_container_limit`, and the only observable consequence is that the over-deep helper loses module scope and fails its later sibling/hidden lookup cleanly rather than overflowing the stack.
+- `MODULE_PROPERTY_RECEIVER_LOAD` is rejected by `validate_instructions`, so any program containing a property read whose receiver is an imported/declared module name falls back from native/JIT/OSR/SRA lowering to the bytecode VM (`Codegen: bytecode-fallback`). This is the intended correctness trade-off: the lowering tiers do not model module-namespace receivers and would otherwise read the unbound module alias as an ordinary variable. Programs whose property receivers are ordinary variables/records/objects keep their existing lowering; `edge_native_declared_module_property_read_falls_back_to_bytecode` pins the fallback and executable parity, and `edge_property_receiver_flag_is_scoped_to_module_and_import_names` pins that ordinary receivers are not flagged.
