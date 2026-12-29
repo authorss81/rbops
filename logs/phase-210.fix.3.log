@@ -1,0 +1,2232 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0msed -n '740,1020p' src/build.rs
+file.read_exact(&mut magic).ok()?;
+    if &magic != EMBEDDED_MAGIC {
+        return None;
+    }
+
+    let bytes = fs::read(&executable).ok()?;
+    // The magic already matched, so this image claims to carry a program. A tail
+    // whose length fields do not describe a payload inside the file is corrupt,
+    // not an ordinary `rb` binary: falling through to command dispatch would run
+    // the CLI and exit 0 instead of reporting the damage.
+    let range = match embedded_payload_range(&bytes) {
+        Some(range) => range,
+        None => {
+            return Some(Err(
+                "This Redblue executable carries metadata it cannot read".to_string(),
+            ))
+        }
+    };
+    let metadata = match embedded_metadata(&bytes) {
+        Some(metadata) => metadata,
+        None => {
+            return Some(Err(
+                "This Redblue executable carries metadata it cannot read".to_string(),
+            ))
+        }
+    };
+    let root = match metadata_value(metadata, "root") {
+        Some(root) if !root.is_empty() => root,
+        _ => {
+            return Some(Err(
+                "This Redblue executable does not record the directory its program was \
+                 built from, so its imports cannot be resolved"
+                    .to_string(),
+            ))
+        }
+    };
+    crate::logging::reset();
+    crate::runtime::set_program_args(std::env::args().skip(1).collect());
+    let codegen = metadata_value(metadata, "codegen");
+    if codegen.as_deref() == Some("aot-native") {
+        let payload = match decode_aot_payload(&bytes[range]) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable carries an AOT payload it cannot read: {error}"
+                )))
+            }
+        };
+        let chunk = match bytecode::Chunk::decode(payload.chunk) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable carries bytecode it cannot decode: {error}"
+                )))
+            }
+        };
+        let program =
+            match bytecode::jit::load_aot_chunk(&chunk, payload.machine_code, &payload.relocations)
+            {
+                Ok(program) => program,
+                Err(error) => {
+                    return Some(Err(format!(
+                        "This Redblue executable cannot load its AOT native code: {error}"
+                    )))
+                }
+            };
+        match program.run(&[]) {
+            Ok(output) => {
+                for line in output.output {
+                    crate::wasm::emit(&format!("{line}\n"));
+                }
+                return Some(Ok(()));
+            }
+            // A genuine user runtime failure (including a resource limit or
+            // guarded recursion trap) is replayed on the bytecode VM so the
+            // built executable reports the exact same buffered output,
+            // diagnostic and exit status as `rb vm` / `rb run`.
+            Err(JitError::Runtime(_)) | Err(JitError::Trap(_)) => {}
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable cannot run its AOT native code \
+                     (loader/emitter failure): {error}"
+                )))
+            }
+        }
+        let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
+        return Some(
+            vm.run(&chunk)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        );
+    }
+    let chunk = match bytecode::Chunk::decode(&bytes[range]) {
+        Ok(chunk) => chunk,
+        Err(error) => {
+            return Some(Err(format!(
+                "This Redblue executable carries bytecode it cannot decode: {error}"
+            )))
+        }
+    };
+    let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
+    Some(
+        vm.run(&chunk)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+    )
+}
+
+fn source_root(source: &str) -> Result<String, String> {
+    let parent = Path::new(source)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let root = fs::canonicalize(parent)
+        .map_err(|error| format!("Cannot resolve the directory of '{source}': {error}"))?;
+    root.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("Cannot record the non-UTF-8 directory of '{source}'"))
+}
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temporary_output_path(output: &Path) -> PathBuf {
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut name = std::ffi::OsString::from(".");
+    name.push(
+        output
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new("rb-build")),
+    );
+    let serial = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".tmp-{}-{serial}", std::process::id()));
+    parent.join(name)
+}
+
+/// Writes `artifact` to a sibling temporary file, applies the final
+/// permissions there, and renames it over `output`. A failure never leaves a
+/// partial or non-executable file at `output` or a temporary file behind.
+fn write_artifact(output: &str, artifact: &[u8], host_executable: bool) -> Result<(), String> {
+    let output_path = Path::new(output);
+    let temp_path = temporary_output_path(output_path);
+    let temp_display = temp_path.to_string_lossy().into_owned();
+    let result = (|| {
+        fs::write(&temp_path, artifact)
+            .map_err(|error| format!("cannot write {output}: {error}"))?;
+        if let Ok(metadata) = fs::metadata(output_path) {
+            if metadata.is_file() {
+                fs::set_permissions(&temp_path, metadata.permissions())
+                    .map_err(|error| format!("cannot write {output}: {error}"))?;
+            }
+        }
+        if host_executable {
+            make_executable(&temp_display)?;
+        }
+        fs::rename(&temp_path, output_path)
+            .map_err(|error| format!("cannot write {output}: {error}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// `rb build [--native] [--target <triple>] [-o <out>] <source.rb>` — the
+/// command.
+pub fn build_command(rest: &[String]) -> Result<(), String> {
+    let parsed = parse_build_args(rest)?;
+    if parsed.native && parsed.target.is_some() {
+        return Err("rb build was given both --native and --target; choose one".to_string());
+    }
+    let target_spelling = if parsed.native {
+        "native".to_string()
+    } else {
+        parsed
+            .target
+            .clone()
+            .unwrap_or_else(|| "bytecode".to_string())
+    };
+    let target = resolve_target(&target_spelling)?;
+    // Only the explicit `--native` flag opts into build-time AOT machine code.
+    // `--target host` and its `--target native` alias name the same canonical
+    // host target and must produce the same bytecode-carrying executable.
+    let native_aot_requested = parsed.native && matches!(target, BuildTarget::Host(_));
+    let source = parsed.source.ok_or_else(|| {
+        "rb build needs a source file, as in `rb build main.rb`; the default target is bytecode \
+         (.rbc), and `--target host` or `--native` builds a native executable"
+            .to_string()
+    })?;
+
+    let text =
+        fs::read_to_string(&source).map_err(|error| format!("Cannot read '{source}': {error}"))?;
+    let chunk =
+        bytecode::compile_source(&text).map_err(|error| error.render(&text, Some(&source)))?;
+    let payload = chunk.encode();
+
+    let decoded = bytecode::Chunk::decode(&payload)
+        .map_err(|error| format!("Built bytecode failed verification: {error}"))?;
+    if decoded != chunk {
+        return Err("Built bytecode failed verification: round-trip differs".to_string());
+    }
+
+    let root = source_root(&source)?;
+    let digest = fnv1a64(&payload);
+
+    // For `--native`, emit machine code at build time and embed it with the
+    // relocations needed to execute it in a fresh process. A program outside
+    // the verified native subset still builds, falling back to the bytecode
+    // VM so `rb build` always emits a working executable.
+    let mut codegen_line: Option<String> = None;
+    let mut native_code_bytes = 0usize;
+    let mut native_relocations = 0usize;
+    let mut artifact_payload = payload.clone();
+    if native_aot_requested {
+        match bytecode::jit::compile_chunk(&chunk) {
+            Ok(program) if !program.machine_code().is_empty() => {
+                let code = program.machine_code();
+                let relocations = program.aot_relocations();
+                artifact_payload = encode_aot_payload(&payload, code, relocations)?;
+                native_code_bytes = code.len();
+                native_relocations = relocations.len();
+                codegen_line = Some("aot-native".to_string());
+            }
+            _ => {
+                codegen_line = Some("bytecode-fallback".to_string());
+            }
+        }
+    }
+
+    let mut metadata = artifact_metadata(
+        target.format_label(),
+        target.canonical(),
+        &source,
+        &root,
+        payload.len(),
+        digest,
+    );
+    if let Some(codegen) = &codegen_line {
+        metadata.push_str(&format!("codegen: {codegen}\n"));
+    }
+    let output = parsed
+        .output
+        .unwrap_or_else(|| default_output_path(&source, &target));
+    let artifact = match &target {
+        BuildTarget::Bytecode => payload.clone(),
+        BuildTarget::Host(_) => encode_host_artifact(&metadata, &artifact_payload)?,
+    };
+    if matches!(target, BuildTarget::Host(_)) {
+        let range = embedded_payload_range(&artifact)
+            .ok_or_else(|| format!("Built artifact {output} lost its appended program trailer"))?;
+        if artifact[range] != artifact_payload[..] {
+            return Err(format!(
+                "Built artifact {output} does not carry the compiled program"
+            ));
+        }
+    }
+    write_artifact(&output, &artifact, matches!(target, BuildTarget::Host(_)))?;
+
+    println!("Built {source} -> {output}");
+    println!("Artifact: {output}");
+    println!("Target: {}", target.canonical());
+    println!("Format: {}", target.format_label());
+    println!("Bytecode bytes: {}", payload.len());
+    if let Some(codegen) = &codegen_line {
+        println!("Codegen: {codegen}");
+        if codegen == "aot-native" {
+            println!("Native code bytes: {native_code_bytes}");
+            println!("Relocations: {native_relocations}");
+        }
+    }
+    println!("Artifact bytes: {}", artifact.len());
+    println!("Digest: fnv1a64:{digest:016x}");
+    match &target {
+        BuildTarget::Bytecode => println!("Run it: rb vm {output}"),
+        BuildTarget::Host(_) => {
+            if Path::new(&output).is_absolute() {
+                println!("Run it: {output}");
+            } else {
+                println!("Run it: ./{output}");
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git log --oneline -5 && git status --short && ls phases/phase-210 2>/dev/null || ls ../phases/phase-210 2>/dev/null
+bc804d6 rbops: phase-210 (AOT native machine-code backend)
+04145bd chore(release): bump minor v0.54.0 (phase-194)
+8450949 chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+4cbe276 rbops: phase-194 (2026-12-28T22:56:09Z)
+577a828 resume phase-194: adopt WIP checkpoint
+ M phases/phase-210/REPORT.md
+ M src/build.rs
+ M src/bytecode/jit.rs
+ M tests/phase_210_aot_native_test.rs
+REPORT.md
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cat phases/phase-210/REPORT.md && grep -n "fn .*test\|#\[test\]" tests/phase_210_aot_native_test.rs | head -80
+# Phase 210 — AOT Native Machine-Code Backend (`rb build --native`)
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| `src/bytecode/jit.rs` | +309 −7 | Record absolute-address AOT relocations for every emitted runtime trampoline call and loop-header liveness-root pointer; expose `AotSymbol`, `AotRelocationKind`, `AotRelocation`, `NativeProgram::aot_relocations`, and `load_aot_chunk` (relocates build-time machine code to process addresses and maps it W^X without re-emitting machine code); reject oversized AOT code before relocation. |
+| `src/build.rs` | +394 −11 | Parse `--native`, emit machine code at build time via `compile_chunk`, encode/decode the checksummed `RBAOT001` payload (`chunk + machine code + relocations`), embed it in the native executable trailer, strictly report corrupt AOT payloads, replay only genuine native runtime failures through the bytecode VM, and propagate AOT loader/emitter errors explicitly. |
+| `src/lib.rs` | +1 −1 | Update `rb build` help text to document `--native`. |
+| `scripts/bench_vs_rust.py` | +28 −7 | Build each benchmark with `rb build --native`, run it, verify output parity, and report AOT vs `rb run` and `rustc -O` medians and ratios. |
+| `docs/PERFORMANCE_HISTORY.md` | +49 | Append phase-210 hardware profile, AOT benchmark table, fallback explanation, and reproduction commands. |
+| `tests/phase_210_aot_native_test.rs` | +430 | 12 integration tests covering AOT parity, emitted machine-code metadata/relocations, live-list relocation success and float-slot recycling, fallback, runtime-error parity, flag errors, alias payload identity, and corrupt payload checksum/magic rejection. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| `aot_native_build_runs_integer_loop_and_matches_rb_run` | Happy path: build-time emitted x86-64 integer loop runs standalone with parity |
+| `edge_aot_native_direct_call_inlined_matches_rb_run` | Inlined direct call + loop parity |
+| `edge_aot_native_float_loop_matches_rb_run` | Unboxed float fast path parity |
+| `edge_aot_native_empty_program_is_runnable` | Empty program / zero output boundary |
+| `edge_aot_native_unsupported_list_program_falls_back_cleanly` | Runtime bytecode fallback for list construction |
+| `edge_aot_native_runtime_error_matches_rb_run` | Asserts division-by-zero failure, message, buffered output, and exit status parity |
+| `edge_aot_native_corrupted_payload_reports_an_error` | Asserts corrupt magic and corrupt machine code (checksum) fail instead of running or falling back to CLI |
+| `edge_aot_native_flag_conflicts_with_target_and_repeats` | Asserts `--native --target` conflict and repeated `--native` are refused with no artifact |
+| `aot_native_loaded_program_run_returns_ok_with_expected_output` | Asserts loaded AOT `program.run` returns `Ok` with expected output rather than a masked VM replay |
+| `edge_aot_native_recycles_dynamic_float_slots_in_a_loop` | Fresh-process AOT float loop past the slot cap exercises relocated root lists and matches `rb run` |
+| `edge_target_native_and_host_aliases_emit_identical_bytecode_payloads` | Pins `--target native` and `--target host` to identical plain-bytecode payloads |
+| `edge_aot_loader_rejects_bad_machine_code_and_relocations` | Asserts empty code, out-of-bounds relocation, and missing live-list block are rejected |
+| `bytecode::jit::tests::edge_aot_live_list_relocation_patches_loaded_root_pointer` | Asserts the patched LiveList immediate equals this process's root-list pointer |
+| `bytecode::jit::tests::edge_aot_live_list_relocation_recycles_dynamic_float_slots` | Loaded AOT loop allocates past the float-slot cap and recycles successfully |
+| `bytecode::jit::tests::edge_aot_load_rejects_oversized_machine_code_before_relocating` | Oversized AOT code returns `TooLarge` before relocation runs |
+| `build::tests::parse_build_args_accepts_native_flag_and_rejects_repeats` | `--native` parsing and repeated-flag refusal |
+| `build::tests::edge_aot_payload_round_trips_and_rejects_malformed_bytes` | Payload round-trip plus truncation, trailing bytes, checksum corruption, bad tag/symbol, out-of-bounds relocation |
+
+## Gates
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test --lib` | 1127 passed, 0 failed |
+| `cargo test --test phase_210_aot_native_test` | 12 passed, 0 failed |
+| `cargo test --test build_target_test` | 23 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210"` | PREFLIGHT CLEAN (all diff/report/test-policy checks passed) |
+
+## Invariants touched
+- None. Language syntax, `Value`, error variants, and existing `rb build --target` bytecode artifact format are unchanged. `rb build --native` adds the `RBAOT001` payload inside the existing trailer; `--target host` and `--target native` remain aliases emitting the same plain-bytecode payload.
+
+## Known gaps / follow-ups
+- Native machine code is emitted for the verified x86-64 Unix backend subset only. Programs using unsupported lowering (recursion, list construction, imports, etc.) still build and run via bytecode VM fallback instead of native code.
+- Built native executables currently package the `rb` runtime binary plus the AOT payload, so artifact size remains ~31 MB in debug builds.
+139:#[test]
+146:#[test]
+162:#[test]
+179:#[test]
+193:#[test]
+207:#[test]
+264:#[test]
+271:#[test]
+285:#[test]
+299:#[test]
+355:#[test]
+397:#[test]
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "pub enum JitError" -A 60 src/bytecode/jit.rs && grep -n "codegen\|fallback\|--native" tests/phase_210_aot_native_test.rs | head -60
+179:pub enum JitError {
+180-    /// The IR failed verification or could not be lowered safely.
+181-    InvalidIr(String),
+182-    /// The IR uses an opcode this backend does not execute.
+183-    UnsupportedOpcode { offset: u32, opcode: Opcode },
+184-    /// The IR uses an operation the native backend refuses.
+185-    UnsupportedOperation(String),
+186-    /// A size or resource cap was exceeded before allocation.
+187-    TooLarge(String),
+188-    /// This build has no native backend for its target.
+189-    UnsupportedPlatform(String),
+190-    /// Executable memory allocation or protection failed.
+191-    Memory(String),
+192-    /// A runtime failure propagated from a trampoline with its message intact.
+193-    Runtime(Error),
+194-    /// A guarded trap, such as the call-depth limit.
+195-    Trap(TrapKind),
+196-    /// The requested OSR entry is structurally unsupported, so the VM must
+197-    /// keep interpreting instead of treating it as a native fault.
+198-    OsrUnsupported(String),
+199-}
+200-
+201-impl JitError {
+202-    /// The error label a caller compares, matching `Error::label`.
+203-    pub fn label(&self) -> &'static str {
+204-        match self {
+205-            JitError::Runtime(error) => error.label(),
+206-            JitError::Trap(TrapKind::RecursionDepthLimit { .. }) => "RuntimeError",
+207-            JitError::InvalidIr(_) | JitError::UnsupportedOperation(_) => "InvalidIr",
+208-            JitError::OsrUnsupported(_) => "UnsupportedOsr",
+209-            JitError::UnsupportedOpcode { .. } => "UnsupportedOpcode",
+210-            JitError::TooLarge(_) => "TooLarge",
+211-            JitError::UnsupportedPlatform(_) => "UnsupportedPlatform",
+212-            JitError::Memory(_) => "MemoryError",
+213-        }
+214-    }
+215-
+216-    /// The failure message alone, with no source position.
+217-    pub fn message(&self) -> String {
+218-        match self {
+219-            JitError::Runtime(error) => error.message().to_string(),
+220-            JitError::Trap(TrapKind::RecursionDepthLimit {
+221-                limit, called_as, ..
+222-            }) => {
+223-                format!("Maximum call depth of {limit} reached while calling '{called_as}'")
+224-            }
+225-            JitError::InvalidIr(message) => format!("invalid IR: {message}"),
+226-            JitError::OsrUnsupported(message) => format!("OSR entry unsupported: {message}"),
+227-            JitError::UnsupportedOpcode { offset, opcode } => {
+228-                format!("unsupported opcode {} at offset {offset}", opcode.name())
+229-            }
+230-            JitError::UnsupportedOperation(message) => message.clone(),
+231-            JitError::TooLarge(message) => message.clone(),
+232-            JitError::UnsupportedPlatform(message) => message.clone(),
+233-            JitError::Memory(message) => message.clone(),
+234-        }
+235-    }
+236-
+237-    /// Whether this failure is one of the host's resource limits.
+238-    pub fn is_resource_limit(&self) -> bool {
+239-        match self {
+1://! Phase 210: AOT native machine-code backend behind `rb build --native`.
+63:        "--native",
+75:        "rb build --native failed: {}",
+86:            "expected AOT native codegen:\n{build_text}"
+94:            build_text.contains("Codegen: bytecode-fallback"),
+95:            "expected bytecode fallback:\n{build_text}"
+235:            "`--target {alias}` must not opt into AOT without --native:\n{build_text}"
+273:    let dir = scratch_dir("fallback-list");
+281:    let ran = assert_parity(&dir, "list_fallback", source, false);
+305:        "rb build --native failed: {}",
+364:        "--native",
+373:        "conflicting --native and --target must be refused"
+376:        stderr_of(&conflict).contains("--native"),
+377:        "conflict must name --native: {}",
+384:        "--native",
+385:        "--native",
+392:        "repeated --native must be refused"
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '380,520p' tests/phase_210_aot_native_test.rs && grep -n "enum TrapKind" -A 30 src/error.rs src/value.rs src/bytecode/*.rs 2>/dev/null | head -60
+assert!(!out.exists(), "a refused build must write no artifact");
+
+    let repeated = run_rb(&[
+        "build",
+        "--native",
+        "--native",
+        source.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert!(
+        !repeated.status.success(),
+        "repeated --native must be refused"
+    );
+    assert!(!out.exists(), "a refused build must write no artifact");
+}
+
+#[test]
+fn edge_aot_loader_rejects_bad_machine_code_and_relocations() {
+    let chunk = compile_source("say 1\n").expect("source should compile");
+    let empty = load_aot_chunk(&chunk, &[], &[]);
+    assert!(
+        empty.is_err(),
+        "an empty AOT machine-code payload must be refused"
+    );
+
+    let relocations = [AotRelocation {
+        offset: 0,
+        kind: AotRelocationKind::Trampoline(AotSymbol::Say),
+    }];
+    let out_of_bounds = load_aot_chunk(&chunk, &[0x90, 0x90], &relocations);
+    assert!(
+        out_of_bounds.is_err(),
+        "a relocation outside the machine-code buffer must be refused"
+    );
+
+    let bad_live = [AotRelocation {
+        offset: 0,
+        kind: AotRelocationKind::LiveList(99),
+    }];
+    let mut code = vec![0x90u8; 16];
+    code.extend_from_slice(&[0xC3]);
+    let bad_block = load_aot_chunk(&chunk, &code, &bad_live);
+    assert!(
+        bad_block.is_err(),
+        "a live-list relocation naming a block without roots must be refused"
+    );
+}
+src/bytecode/jit.rs:289:pub enum TrapKind {
+src/bytecode/jit.rs-290-    /// Entering another guarded call would exceed the session's depth cap.
+src/bytecode/jit.rs-291-    RecursionDepthLimit {
+src/bytecode/jit.rs-292-        limit: usize,
+src/bytecode/jit.rs-293-        called_as: String,
+src/bytecode/jit.rs-294-        /// The source position of the trapped entry, when one is known.
+src/bytecode/jit.rs-295-        span: Option<Span>,
+src/bytecode/jit.rs-296-    },
+src/bytecode/jit.rs-297-}
+src/bytecode/jit.rs-298-
+src/bytecode/jit.rs-299-/// Counters collected during one native execution.
+src/bytecode/jit.rs-300-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+src/bytecode/jit.rs-301-pub struct NativeStats {
+src/bytecode/jit.rs-302-    /// Exact small-integer fast-path operations that completed inline.
+src/bytecode/jit.rs-303-    pub int_fast_path_hits: u64,
+src/bytecode/jit.rs-304-    /// Integer fast paths declined by the overflow/range guard and fell back.
+src/bytecode/jit.rs-305-    pub overflow_fallbacks: u64,
+src/bytecode/jit.rs-306-    /// Unboxed `f64` arithmetic operations that completed inline.
+src/bytecode/jit.rs-307-    pub float_fast_path_hits: u64,
+src/bytecode/jit.rs-308-    /// Runtime operations invoked through the trampoline ABI.
+src/bytecode/jit.rs-309-    pub runtime_calls: u64,
+src/bytecode/jit.rs-310-}
+src/bytecode/jit.rs-311-
+src/bytecode/jit.rs-312-/// The result of running a native function: its returned value, captured
+src/bytecode/jit.rs-313-/// `say` lines, and execution counters.
+src/bytecode/jit.rs-314-#[derive(Debug, Clone)]
+src/bytecode/jit.rs-315-pub struct NativeOutput {
+src/bytecode/jit.rs-316-    pub value: Value,
+src/bytecode/jit.rs-317-    pub output: Vec<String>,
+src/bytecode/jit.rs-318-    pub stats: NativeStats,
+src/bytecode/jit.rs-319-}
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '1,80p' src/build.rs && grep -n "mod tests" -A 140 src/build.rs | head -200 && grep -n "pub fn compile_chunk\|pub struct NativeProgram\|pub fn load_aot_chunk" src/bytecode/jit.rs
+//! `rb build`: validate a build target and emit an artifact this build can
+//! actually execute.
+//!
+//! There are exactly two outputs, and both are runnable:
+//!
+//! - `bytecode` emits the ordinary `.rbc` encoding, run with `rb vm`.
+//! - the current host triple emits a self-contained native executable: a copy
+//!   of this `rb` binary with the program's bytecode appended in a trailer, so
+//!   `./program.rba` runs the program directly, with no `rb` on `PATH`.
+//!
+//! A target this build cannot produce — a foreign triple, or `wasm32-wasi` —
+//! is refused before the source is read, naming the target and what is
+//! supported instead. Refusing is the honest answer: an artifact no machine can
+//! execute is not a build, and a command that writes one while printing
+//! `Target: <triple>` is claiming work it did not do. The missing code
+//! generation backends are recorded in `phases/phase-197/FINDINGS.md` and in
+//! `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` (F-197-01).
+
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::bytecode;
+use crate::bytecode::jit::{AotRelocation, AotRelocationKind, AotSymbol, JitError};
+
+/// The magic that marks a native executable carrying an appended program.
+const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
+
+/// The smallest possible trailer: the magic, the metadata length and the
+/// bytecode length, each with an empty payload.
+const EMBEDDED_TRAILER_MIN: u64 = 8 + 4 + 8;
+
+/// Magic prefixing an AOT native payload inside a `RBLDEXE1` trailer.
+const AOT_MAGIC: &[u8; 8] = b"RBAOT001";
+/// Fixed size of an AOT payload header: magic, chunk length, code length,
+/// relocation count and payload checksum.
+const AOT_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 8;
+/// Encoded size of one AOT relocation: offset, kind tag and symbol/block id.
+const AOT_RELOCATION_LEN: usize = 9;
+
+/// The canonical host triples this build knows about.
+const KNOWN_HOST_TRIPLES: [&str; 10] = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "armv7-unknown-linux-gnueabihf",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
+];
+
+/// The target a build was asked to produce.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildTarget {
+    /// Portable Redblue bytecode (`.rbc`).
+    Bytecode,
+    /// A native executable for the current host triple (`.rba`).
+    Host(String),
+}
+
+impl BuildTarget {
+    /// The canonical spelling written into artifact metadata.
+    pub fn canonical(&self) -> &str {
+        match self {
+            BuildTarget::Bytecode => "bytecode",
+            BuildTarget::Host(triple) => triple,
+        }
+    }
+
+    fn extension(&self) -> &'static str {
+        match self {
+            BuildTarget::Bytecode => "rbc",
+            BuildTarget::Host(_) => "rba",
+        }
+    }
+
+1028:mod tests {
+1029-    use super::*;
+1030-
+1031-    const LINUX_X64: &str = "x86_64-unknown-linux-gnu";
+1032-
+1033-    fn host_target(triple: &str) -> BuildTarget {
+1034-        BuildTarget::Host(triple.to_string())
+1035-    }
+1036-
+1037-    fn args(list: &[&str]) -> Vec<String> {
+1038-        list.iter().map(|item| (*item).to_string()).collect()
+1039-    }
+1040-
+1041-    #[test]
+1042-    fn resolve_target_accepts_the_host_and_every_alias_for_it() {
+1043-        for spelling in [
+1044-            "host",
+1045-            "native",
+1046-            "linux-x64",
+1047-            "linux-x86_64",
+1048-            "HOST",
+1049-            "Linux-X64",
+1050-        ] {
+1051-            assert_eq!(
+1052-                resolve_target_for(spelling, LINUX_X64),
+1053-                Ok(host_target(LINUX_X64)),
+1054-                "{spelling} should resolve to the host triple"
+1055-            );
+1056-        }
+1057-    }
+1058-
+1059-    #[test]
+1060-    fn resolve_target_maps_every_platform_alias_to_its_canonical_triple() {
+1061-        let cases = [
+1062-            ("linux-arm64", "aarch64-unknown-linux-gnu"),
+1063-            ("linux-aarch64", "aarch64-unknown-linux-gnu"),
+1064-            ("windows-x64", "x86_64-pc-windows-msvc"),
+1065-            ("windows-x86_64", "x86_64-pc-windows-msvc"),
+1066-            ("windows-arm64", "aarch64-pc-windows-msvc"),
+1067-            ("windows-aarch64", "aarch64-pc-windows-msvc"),
+1068-            ("macos-x64", "x86_64-apple-darwin"),
+1069-            ("darwin-x64", "x86_64-apple-darwin"),
+1070-            ("macos-x86_64", "x86_64-apple-darwin"),
+1071-            ("macos-arm64", "aarch64-apple-darwin"),
+1072-            ("darwin-arm64", "aarch64-apple-darwin"),
+1073-        ];
+1074-        for (spelling, canonical) in cases {
+1075-            let error = resolve_target_for(spelling, LINUX_X64)
+1076-                .expect_err("a foreign target cannot be produced on this host");
+1077-            assert!(
+1078-                error.contains(canonical),
+1079-                "{spelling} must name its canonical triple {canonical}: {error}"
+1080-            );
+1081-        }
+1082-    }
+1083-
+1084-    #[test]
+1085-    fn edge_resolve_target_produces_the_aliased_target_when_it_is_the_host() {
+1086-        for (spelling, triple) in [
+1087-            ("linux-arm64", "aarch64-unknown-linux-gnu"),
+1088-            ("macos-arm64", "aarch64-apple-darwin"),
+1089-            ("windows-x64", "x86_64-pc-windows-msvc"),
+1090-            ("host", "riscv64gc-unknown-linux-gnu"),
+1091-        ] {
+1092-            assert_eq!(
+1093-                resolve_target_for(spelling, triple),
+1094-                Ok(host_target(triple)),
+1095-                "{spelling} on a {triple} host"
+1096-            );
+1097-        }
+1098-    }
+1099-
+1100-    #[test]
+1101-    fn edge_resolve_target_accepts_a_platform_alias_on_a_differently_hosted_platform() {
+1102-        for (spelling, triple) in [
+1103-            ("linux-x64", "x86_64-unknown-linux-musl"),
+1104-            ("linux-arm64", "aarch64-unknown-linux-musl"),
+1105-            ("windows-x64", "x86_64-pc-windows-gnu"),
+1106-            ("macos-x64", "x86_64-apple-darwin"),
+1107-        ] {
+1108-            assert_eq!(
+1109-                resolve_target_for(spelling, triple),
+1110-                Ok(host_target(triple)),
+1111-                "{spelling} names the current platform and must resolve to the {triple} host"
+1112-            );
+1113-        }
+1114-        let error = resolve_target_for("linux-arm64", "x86_64-unknown-linux-musl")
+1115-            .expect_err("a different architecture is still foreign");
+1116-        assert!(error.contains("aarch64-unknown-linux-gnu"), "{error}");
+1117-    }
+1118-
+1119-    #[test]
+1120-    fn edge_resolve_target_is_case_insensitive_for_canonical_triples() {
+1121-        assert_eq!(
+1122-            resolve_target_for("X86_64-UNKNOWN-LINUX-GNU", LINUX_X64),
+1123-            Ok(host_target(LINUX_X64))
+1124-        );
+1125-        let error = resolve_target_for("AARCH64-UNKNOWN-LINUX-GNU", LINUX_X64)
+1126-            .expect_err("a foreign target is refused");
+1127-        assert!(
+1128-            error.contains("aarch64-unknown-linux-gnu"),
+1129-            "the normalized triple must be what is compared and reported: {error}"
+1130-        );
+1131-        assert!(
+1132-            !error.contains("AARCH64"),
+1133-            "the raw spelling must not leak into the normalized comparison: {error}"
+1134-        );
+1135-    }
+1136-
+1137-    #[test]
+1138-    fn edge_resolve_target_refuses_wasm_and_names_the_missing_backend() {
+1139-        for spelling in ["wasm32", "wasm32-wasi", "WASM32-WASI", "wasm32-wasip1"] {
+1140-            let error =
+1141-                resolve_target_for(spelling, LINUX_X64).expect_err("no WebAssembly backend exists");
+1142-            assert!(error.contains("WebAssembly"), "{spelling}: {error}");
+1143-            assert!(error.contains("bytecode"), "{spelling}: {error}");
+1144-            assert!(error.contains(LINUX_X64), "{spelling}: {error}");
+1145-        }
+1146-    }
+1147-
+1148-    #[test]
+1149-    fn edge_resolve_target_refuses_an_unknown_triple_listing_the_supported_targets() {
+1150-        let error = resolve_target_for("plan9-x86_64", LINUX_X64)
+1151-            .expect_err("an unknown triple is refused");
+1152-        assert!(error.contains("plan9-x86_64"), "{error}");
+1153-        assert!(error.contains("bytecode"), "{error}");
+1154-        assert!(error.contains(&host_triple()), "{error}");
+1155-    }
+1156-
+1157-    #[test]
+1158-    fn host_triples_puts_the_current_host_first_and_lists_every_known_triple() {
+1159-        let triples = host_triples();
+1160-        let host = host_triple();
+1161-        assert_eq!(triples.first(), Some(&host));
+1162-        for known in KNOWN_HOST_TRIPLES {
+1163-            assert!(
+1164-                triples.iter().any(|triple| triple == known),
+1165-                "{known} missing from host_triples"
+1166-            );
+1167-        }
+1168-        let mut unique = triples.clone();
+496:pub struct NativeProgram {
+1071:pub fn compile_chunk(chunk: &Chunk) -> std::result::Result<NativeProgram, JitError> {
+1077:pub fn compile_chunk_with_backend(
+1120:pub fn load_aot_chunk(
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && sed -n '480,560p' src/bytecode/jit.rs && grep -n "pub fn run" -A 12 src/bytecode/jit.rs | head -40 && grep -n "pub enum Opcode" -A 25 src/bytecode/mod.rs src/bytecode/*.rs | head -50 && sed -n '1180,1400p' src/build.rs
+/// Dropping this token leaves the guarded call entered through
+/// [`NativeSession::enter_call`].
+#[derive(Debug)]
+pub struct NativeCallGuard<'a> {
+    session: &'a NativeSession,
+}
+
+impl Drop for NativeCallGuard<'_> {
+    fn drop(&mut self) {
+        let depth = self.session.call_depth.get();
+        self.session.call_depth.set(depth.saturating_sub(1));
+    }
+}
+
+/// A verified function compiled for native or portable execution.
+pub struct NativeProgram {
+    pub(crate) function: IrFunction,
+    pub(crate) constants: Vec<Constant>,
+    pub(crate) var_names: Vec<String>,
+    pub(crate) name_slots: Vec<Option<usize>>,
+    pub(crate) backend: BackendKind,
+    pub(crate) max_phis: usize,
+    pub(crate) machine_code: Vec<u8>,
+    pub(crate) spans: Option<Vec<Span>>,
+    pub(crate) stack_layout: Option<Vec<Vec<ValueId>>>,
+    pub(crate) statement_offsets: BTreeSet<u32>,
+    pub(crate) charge_every_instruction: bool,
+    pub(crate) loop_plan: LoopPlan,
+    pub(crate) max_steps: usize,
+    pub(crate) max_iterations: usize,
+    /// Synthetic inlined-instruction offsets mapped back to their call-site
+    /// bytecode offset for OSR deoptimization snapshots.
+    pub(crate) inline_offsets: BTreeMap<u32, u32>,
+    /// SSA value ids that must stay rooted when a loop header recycles float
+    /// slots, indexed by block id (`None` for blocks without a back edge).
+    pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    pub(crate) executable: Option<ExecutableMemory>,
+    /// Relocations for the emitted machine code. Valid on every target as an
+    /// empty list for the portable backend.
+    pub(crate) aot_relocations: Vec<AotRelocation>,
+}
+
+impl NativeProgram {
+    /// Which backend this program compiled to.
+    pub fn backend(&self) -> BackendKind {
+        self.backend
+    }
+
+    /// The emitted machine-code bytes, or an empty slice for the portable
+    /// backend.
+    pub fn machine_code(&self) -> &[u8] {
+        &self.machine_code
+    }
+
+    /// Absolute-address relocations in [`NativeProgram::machine_code`], used
+    /// by the AOT executable loader to patch build-time addresses.
+    pub fn aot_relocations(&self) -> &[AotRelocation] {
+        &self.aot_relocations
+    }
+
+    /// The returned SSA value count reserved by this program.
+    pub fn value_count(&self) -> u32 {
+        self.function.value_count
+    }
+
+    /// The step budget charged per source statement and per loop turn.
+    pub fn max_steps(&self) -> usize {
+        self.max_steps
+    }
+
+    /// Sets the native execution step budget for subsequent runs.
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = crate::interpreter::resolve_max_steps_from(Some(max_steps));
+    }
+
+    /// Builder form of [`NativeProgram::set_max_steps`].
+    pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.set_max_steps(max_steps);
+        self
+587:    pub fn run(&self, env: &[(String, Value)]) -> std::result::Result<NativeOutput, JitError> {
+588-        let session = NativeSession::new();
+589-        self.run_in_session(&session, env)
+590-    }
+591-
+592-    /// Runs under `session`, counting this invocation against its call depth.
+593:    pub fn run_in_session(
+594-        &self,
+595-        session: &NativeSession,
+596-        env: &[(String, Value)],
+597-    ) -> std::result::Result<NativeOutput, JitError> {
+598-        let _guard = session.enter_call(&self.function.name)?;
+599-        self.execute(env)
+600-    }
+601-
+602-    /// The variable names this program reads and writes.
+603-    pub fn variable_names(&self) -> &[String] {
+604-        &self.var_names
+605-    }
+--
+871:    pub fn run_osr(&self, entry: &OsrEntry) -> std::result::Result<OsrOutcome, JitError> {
+872-        self.run_osr_tracked(entry).outcome
+873-    }
+874-
+875-    /// [`NativeProgram::run_osr`] that also reports the step counter, output
+876-    /// lines and output-cap flag after the run (or the seeded values if entry
+877-    /// validation failed before execution). The bytecode VM uses this to
+878-    /// synchronize its own step and output budgets even when native execution
+879-    /// returns a catchable runtime or trap error, along with any native
+880-    /// variable bindings and declared constants gathered before that error.
+881-    pub(crate) fn run_osr_tracked(&self, entry: &OsrEntry) -> OsrTrackedRun {
+882-        self.run_osr_tracked_with_output(entry, 0, false)
+883-    }
+src/bytecode/opcode.rs:60:pub enum Opcode {
+src/bytecode/opcode.rs-61-    /// Does nothing.
+src/bytecode/opcode.rs-62-    ///
+src/bytecode/opcode.rs-63-    /// The two exceptions are `NOP`s whose `arg` is a marker. A `NOP` whose `arg`
+src/bytecode/opcode.rs-64-    /// is [`END_TRY_MARKER`] ends the protected region of the `try` whose `TRY`
+src/bytecode/opcode.rs-65-    /// is above it, popping its handlers and running its `finally`, so the
+src/bytecode/opcode.rs-66-    /// protected region is the run of instructions between the two rather than
+src/bytecode/opcode.rs-67-    /// the rest of the block. The compiler emits exactly one such `NOP` per
+src/bytecode/opcode.rs-68-    /// `try`, immediately after the protected code. Without it a failure in a
+src/bytecode/opcode.rs-69-    /// statement *after* the `try` would be caught by that `try`, and a `finally`
+src/bytecode/opcode.rs-70-    /// would never run at all on the path where nothing failed.
+src/bytecode/opcode.rs-71-    ///
+src/bytecode/opcode.rs-72-    /// A `NOP` whose `arg` is [`STATEMENT_MARKER`] begins a statement: it does
+src/bytecode/opcode.rs-73-    /// nothing itself, and is the point at which the statement is charged to the
+src/bytecode/opcode.rs-74-    /// step budget.
+src/bytecode/opcode.rs-75-    ///
+src/bytecode/opcode.rs-76-    /// The markers ride on this byte rather than on one of their own because the
+src/bytecode/opcode.rs-77-    /// opcode table was frozen when the first marker was defined: byte 46,
+src/bytecode/opcode.rs-78-    /// [`Opcode::DeclareConst`], was the end of the table, so an `END_TRY` byte of
+src/bytecode/opcode.rs-79-    /// its own would have had to renumber an instruction whose byte is part of the
+src/bytecode/opcode.rs-80-    /// file format. What distinguishes the meanings is the operand, not the
+src/bytecode/opcode.rs-81-    /// byte — see [`END_TRY_MARKER`].
+src/bytecode/opcode.rs-82-    Nop = 0,
+src/bytecode/opcode.rs-83-    /// Pushes `constants[arg]`.
+src/bytecode/opcode.rs-84-    PushConst,
+src/bytecode/opcode.rs-85-    /// Discards the top of the stack.
+        let parsed = parse_build_args(&args(&["--target", "bytecode", "--", "-dash.rb"]))
+            .expect("the terminator makes the next argument a source");
+        assert_eq!(parsed.source.as_deref(), Some("-dash.rb"));
+        assert_eq!(parsed.target.as_deref(), Some("bytecode"));
+
+        let parsed = parse_build_args(&args(&["--", "--target"])).expect("a source named --target");
+        assert_eq!(parsed.source.as_deref(), Some("--target"));
+        assert_eq!(parsed.target, None);
+    }
+
+    #[test]
+    fn edge_parse_build_args_refuses_a_missing_or_empty_output_value() {
+        for list in [
+            &["-o"][..],
+            &["--output"][..],
+            &["--output="][..],
+            &["--output=--target"][..],
+            &["-o", ""][..],
+            &["-o", "--target"][..],
+            &["--output", "--target"][..],
+        ] {
+            let error = parse_build_args(&args(list)).expect_err("an output path is required");
+            assert!(
+                error.to_lowercase().contains("output"),
+                "{list:?} must be refused with a message naming output: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_parse_build_args_refuses_a_dash_leading_target_value() {
+        for list in [
+            &["--target"][..],
+            &["--target="][..],
+            &["--target", "--output=x"][..],
+            &["--target=--output=x"][..],
+        ] {
+            let error = parse_build_args(&args(list)).expect_err("a target value is required");
+            assert!(
+                error.to_lowercase().contains("target"),
+                "{list:?} must be refused with a message naming target: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_parse_build_args_refuses_conflicting_and_repeated_flags() {
+        for list in [
+            &["-o", "a", "--output=b"][..],
+            &["--output=a", "-o", "b"][..],
+            &["-o", "a", "-o", "b"][..],
+            &["--target", "bytecode", "--target=wasm32"][..],
+            &["--target=bytecode", "--target", "wasm32"][..],
+        ] {
+            assert!(
+                parse_build_args(&args(list)).is_err(),
+                "{list:?} must be refused as conflicting"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_parse_build_args_refuses_a_second_positional() {
+        let error = parse_build_args(&args(&["one.rb", "two.rb"]))
+            .expect_err("a second source must be refused");
+        assert!(error.contains("two.rb"), "{error}");
+        assert!(error.to_lowercase().contains("second"), "{error}");
+    }
+
+    #[test]
+    fn edge_parse_build_args_refuses_an_unknown_flag() {
+        let error = parse_build_args(&args(&["--verbose", "main.rb"]))
+            .expect_err("an unknown flag must be refused");
+        assert!(error.contains("--verbose"), "{error}");
+    }
+
+    #[test]
+    fn edge_default_output_path_keeps_the_source_directory_and_its_own_extension() {
+        let bytecode = BuildTarget::Bytecode;
+        let cases = [
+            ("prog.rb", "prog.rbc"),
+            ("prog", "prog.rbc"),
+            ("./prog", "./prog.rbc"),
+            ("dir.with.dot/prog", "dir.with.dot/prog.rbc"),
+            ("dir.with.dot/prog.rb", "dir.with.dot/prog.rbc"),
+            ("/tmp/a.b/prog.tar.rb", "/tmp/a.b/prog.tar.rbc"),
+            (".hidden", ".hidden.rbc"),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(
+                default_output_path(source, &bytecode).replace('\\', "/"),
+                expected,
+                "source {source}"
+            );
+        }
+
+        let host = host_target(LINUX_X64);
+        assert_eq!(
+            default_output_path("dir.with.dot/prog", &host).replace('\\', "/"),
+            "dir.with.dot/prog.rba"
+        );
+    }
+
+    #[test]
+    fn embedded_trailer_round_trips_and_keeps_the_executable_image() {
+        let base = b"EXECUTABLE-BASE";
+        let payload = b"\x01\x02\x03bytecode";
+        let artifact = append_embedded_trailer(base, "target: x", payload);
+        let range = embedded_payload_range(&artifact).expect("trailer must be found");
+        assert_eq!(&artifact[range], payload);
+        assert_eq!(strip_embedded_trailer(&artifact), &base[..]);
+        assert!(embedded_payload_range(base).is_none());
+    }
+
+    #[test]
+    fn edge_embedded_trailer_rejects_truncated_or_corrupted_tails() {
+        let artifact = append_embedded_trailer(b"BASE", "meta", b"payload");
+        for cut in 1..=artifact.len() {
+            let truncated = &artifact[..artifact.len() - cut];
+            if let Some(range) = embedded_payload_range(truncated) {
+                assert!(
+                    range.end <= truncated.len(),
+                    "a truncated image must never yield an out-of-bounds range"
+                );
+            }
+        }
+        assert!(embedded_payload_range(b"NOT-AN-EXECUTABLE-AT-ALL").is_none());
+
+        let mut corrupted = artifact.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] = b'X';
+        assert!(embedded_payload_range(&corrupted).is_none());
+
+        let mut mangled_metadata = artifact;
+        let total = mangled_metadata.len();
+        mangled_metadata[total - 12..total - 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(embedded_payload_range(&mangled_metadata).is_none());
+
+        let mut oversized_payload = mangled_metadata;
+        oversized_payload[total - 20..total - 12].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(embedded_payload_range(&oversized_payload).is_none());
+    }
+
+    #[test]
+    fn artifact_metadata_names_the_container_format_it_is_written_in() {
+        let bytecode = artifact_metadata(
+            BuildTarget::Bytecode.format_label(),
+            "bytecode",
+            "prog.rb",
+            "/work/project",
+            3,
+            7,
+        );
+        assert!(bytecode.contains("format: redblue-bytecode"), "{bytecode}");
+
+        let host_target = host_target(LINUX_X64);
+        let host = artifact_metadata(
+            host_target.format_label(),
+            host_target.canonical(),
+            "prog.rb",
+            "/work/project",
+            3,
+            7,
+        );
+        assert!(host.contains("format: native-executable"), "{host}");
+        assert!(!host.contains("format: redblue-bytecode"), "{host}");
+    }
+
+    #[test]
+    fn edge_artifact_metadata_marks_a_host_artifact_as_a_native_executable() {
+        let metadata =
+            artifact_metadata("native-executable", LINUX_X64, "a/b.rb", "/work/a", 12, 0);
+        assert!(
+            metadata.contains(&format!("target: {LINUX_X64}")),
+            "{metadata}"
+        );
+        assert!(metadata.contains("format: native-executable"), "{metadata}");
+        assert!(metadata.contains("bytecode-bytes: 12"), "{metadata}");
+        assert!(
+            metadata.contains("digest: fnv1a64:0000000000000000"),
+            "{metadata}"
+        );
+    }
+
+    #[test]
+    fn edge_host_triple_names_the_c_library_this_binary_was_linked_against() {
+        let host = host_triple();
+        if cfg!(target_os = "linux") {
+            let expected_env = if cfg!(target_env = "musl") {
+                "-unknown-linux-musl"
+            } else {
+                "-unknown-linux-gnu"
+            };
+            assert!(
+                host.ends_with(expected_env),
+                "{host} must name the env it was built for ({expected_env}), otherwise the \
+                 genuinely matching triple is refused as foreign"
+            );
+            assert!(
+                host.starts_with(std::env::consts::ARCH),
+                "{host} must start with {}",
+                std::env::consts::ARCH
+            );
+        }
+        if cfg!(target_os = "windows") {
+            let expected_env = if cfg!(target_env = "gnu") {
+                "-pc-windows-gnu"
+            } else {
+                "-pc-windows-msvc"
+            };
+            assert!(
+                host.ends_with(expected_env),
+                "{host} must name the Windows C library it was linked against ({expected_env})"
+            );
+        }
+        if cfg!(target_os = "macos") {
+            assert!(
+                host.ends_with("-apple-darwin"),
+                "{host} must name the Apple target it was built for"
+            );
+        }
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && tail -120 src/build.rs && grep -n "pub enum Error" -A 50 src/error.rs | head -70
+fn edge_aot_payload_round_trips_and_rejects_malformed_bytes() {
+        let chunk = b"chunk-bytes";
+        let code = b"\x90\x90\xc3\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90";
+        let seal = |bytes: &mut Vec<u8>| {
+            let checksum = fnv1a64_parts(&[&bytes[8..20], &bytes[AOT_HEADER_LEN..]]);
+            bytes[20..28].copy_from_slice(&checksum.to_le_bytes());
+        };
+        let relocations = [
+            AotRelocation {
+                offset: 0,
+                kind: AotRelocationKind::Trampoline(AotSymbol::Say),
+            },
+            AotRelocation {
+                offset: 4,
+                kind: AotRelocationKind::LiveList(3),
+            },
+        ];
+        let encoded = encode_aot_payload(chunk, code, &relocations).expect("payload encodes");
+        let decoded = decode_aot_payload(&encoded).expect("payload decodes");
+        assert_eq!(decoded.chunk, chunk);
+        assert_eq!(decoded.machine_code, code);
+        assert_eq!(decoded.relocations, relocations);
+
+        for cut in 0..encoded.len() {
+            assert!(
+                decode_aot_payload(&encoded[..cut]).is_err(),
+                "prefix of {cut} bytes must not decode as a complete payload"
+            );
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(
+            decode_aot_payload(&trailing).is_err(),
+            "trailing bytes must be refused"
+        );
+
+        let mut corrupt_body = encoded.clone();
+        let code_at = AOT_HEADER_LEN + chunk.len();
+        corrupt_body[code_at + 2] ^= 0x01;
+        assert!(
+            decode_aot_payload(&corrupt_body).is_err(),
+            "a corrupted machine-code byte must fail the payload checksum"
+        );
+
+        let mut corrupt_length = encoded.clone();
+        corrupt_length[8] ^= 0x01;
+        assert!(
+            decode_aot_payload(&corrupt_length).is_err(),
+            "a corrupted header length must fail the payload checksum"
+        );
+
+        let mut bad_tag = encoded.clone();
+        bad_tag[AOT_HEADER_LEN + chunk.len() + code.len() + 4] = 9;
+        seal(&mut bad_tag);
+        assert!(
+            decode_aot_payload(&bad_tag).is_err(),
+            "unknown relocation tag must be refused"
+        );
+
+        let mut bad_symbol = encoded.clone();
+        let symbol_at = AOT_HEADER_LEN + chunk.len() + code.len() + 5;
+        bad_symbol[symbol_at..symbol_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        seal(&mut bad_symbol);
+        assert!(
+            decode_aot_payload(&bad_symbol).is_err(),
+            "unknown trampoline symbol must be refused"
+        );
+
+        let mut out_of_bounds = encoded.clone();
+        let offset_at = AOT_HEADER_LEN + chunk.len() + code.len();
+        out_of_bounds[offset_at..offset_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        seal(&mut out_of_bounds);
+        assert!(
+            decode_aot_payload(&out_of_bounds).is_err(),
+            "relocation outside machine code must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_make_executable_adds_execute_bits_without_widening_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/build-unit")
+            .join("exec-mode");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir should be creatable");
+        let artifact = dir.join("artifact.rba");
+        fs::write(&artifact, b"artifact").expect("artifact should be writable");
+
+        let mode_of = |path: &Path| {
+            fs::metadata(path)
+                .expect("artifact metadata should be readable")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o600))
+            .expect("a 0o600 file should be settable");
+        make_executable(artifact.to_str().expect("utf-8 path")).expect("chmod should succeed");
+        assert_eq!(
+            mode_of(&artifact),
+            0o711,
+            "0o600 gains the execute bits and keeps its restrictive read/write bits"
+        );
+
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(0o750))
+            .expect("a 0o750 file should be settable");
+        make_executable(artifact.to_str().expect("utf-8 path")).expect("chmod should succeed");
+        assert_eq!(
+            mode_of(&artifact),
+            0o751,
+            "0o750 gains execute only where it was missing"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+154:pub enum Error {
+155-    Lexer(String, Span),
+156-    Parser(String, Span),
+157-    Analyzer(String, Span),
+158-    Runtime(String, Span),
+159-    /// One of the host's own resource limits — the step budget, the call-depth
+160-    /// limit, the output cap, or a loop's iteration cap.
+161-    ///
+162-    /// A variant rather than a `Runtime` whose message happens to read like one,
+163-    /// because the question `might fail` asks of a failure — *is this the host
+164-    /// stopping the program, or the program's own expression going wrong?* — has
+165-    /// to be answerable from the failure itself. Matching a message prefix made
+166-    /// the answer depend on the wording: rewording a limit message would silently
+167-    /// turn every guard around a runaway program into one that swallows it, and
+168-    /// any failure a program produced that began the same way would be reported as
+169-    /// a resource error and escape the guard written for it. It renders as a
+170-    /// `RuntimeError` and reads exactly as one — a limit is a runtime failure — but
+171-    /// nothing has to agree on how it is spelled for it to be told apart.
+172-    Limit(LimitKind, String, Span),
+173-    Io(String),
+174-}
+175-
+176-impl Error {
+177-    /// The source position of this failure, or `None` for failures that have
+178-    /// no position at all (`Io`) and for failures reported as `unknown`.
+179-    pub fn span(&self) -> Option<&Span> {
+180-        let span = match self {
+181-            Error::Lexer(_, span)
+182-            | Error::Parser(_, span)
+183-            | Error::Analyzer(_, span)
+184-            | Error::Runtime(_, span)
+185-            | Error::Limit(_, _, span) => span,
+186-            Error::Io(_) => return None,
+187-        };
+188-
+189-        if span.is_known() {
+190-            Some(span)
+191-        } else {
+192-            None
+193-        }
+194-    }
+195-
+196-    /// The name of this error's kind, as it appears in a rendered failure.
+197-    ///
+198-    /// Public so that a caller comparing two failures — the bytecode VM against
+199-    /// the tree-walking one — can assert on the kind without matching the whole
+200-    /// rendered string.
+201-    pub fn label(&self) -> &'static str {
+202-        match self {
+203-            Error::Lexer(_, _) => "LexerError",
+204-            Error::Parser(_, _) => "ParserError",
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "impl Span" -A 30 src/error.rs | head -50 && grep -n "UnsupportedOpcode\|UnsupportedPlatform\|UnsupportedOperation" src/bytecode/jit.rs | head -30
+44:impl Span {
+45-    pub fn new(line: usize, column: usize) -> Self {
+46-        Self {
+47-            line,
+48-            column,
+49-            end_line: line,
+50-            end_column: column,
+51-        }
+52-    }
+53-
+54-    /// A span that starts at `line:column` and stops at `end_line:end_column`.
+55-    ///
+56-    /// The end column is exclusive, as a lexer's position after a token is:
+57-    /// a two-character token that starts at column 7 ends at column 9, and the
+58-    /// renderer underlines the two cells between them. An end that is not past
+59-    /// the start is dropped, so the result is the plain position [`Span::new`]
+60-    /// returns.
+61-    pub fn between(line: usize, column: usize, end_line: usize, end_column: usize) -> Self {
+62-        if end_line < line || (end_line == line && end_column <= column) {
+63-            return Self::new(line, column);
+64-        }
+65-
+66-        Self {
+67-            line,
+68-            column,
+69-            end_line,
+70-            end_column,
+71-        }
+72-    }
+73-
+74-    /// This span, extended to cover up to `end_line:end_column`.
+17://! [`JitError::UnsupportedOpcode`]; runtime failures keep their exact
+183:    UnsupportedOpcode { offset: u32, opcode: Opcode },
+185:    UnsupportedOperation(String),
+189:    UnsupportedPlatform(String),
+207:            JitError::InvalidIr(_) | JitError::UnsupportedOperation(_) => "InvalidIr",
+209:            JitError::UnsupportedOpcode { .. } => "UnsupportedOpcode",
+211:            JitError::UnsupportedPlatform(_) => "UnsupportedPlatform",
+227:            JitError::UnsupportedOpcode { offset, opcode } => {
+230:            JitError::UnsupportedOperation(message) => message.clone(),
+232:            JitError::UnsupportedPlatform(message) => message.clone(),
+270:            LowerError::UnsupportedOpcode { offset, opcode } => {
+271:                JitError::UnsupportedOpcode { offset, opcode }
+665:                    Err(JitError::UnsupportedPlatform(
+1126:        return Err(JitError::UnsupportedPlatform(
+1190:        Err(JitError::UnsupportedPlatform(
+1461:                return Err(JitError::UnsupportedOperation(format!(
+1466:                return Err(JitError::UnsupportedOperation(format!(
+1471:                return Err(JitError::UnsupportedOperation(format!(
+1478:                JitError::UnsupportedOperation(format!(
+1496:                JitError::UnsupportedOperation(format!(
+1546:                return Err(JitError::UnsupportedOperation(format!(
+1552:                return Err(JitError::UnsupportedOperation(format!(
+1558:                return Err(JitError::UnsupportedOperation(format!(
+2056:                return Err(JitError::UnsupportedOperation(
+2094:        return Err(JitError::UnsupportedPlatform(
+2160:                Err(JitError::UnsupportedPlatform(
+2325:                            return Err(JitError::UnsupportedOperation(format!(
+2334:                        return Err(JitError::UnsupportedOperation(format!(
+2350:                        return Err(JitError::UnsupportedOperation(format!(
+2375:                        return Err(JitError::UnsupportedOpcode {
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "impl .*Display for JitError\|impl std::error::Error for JitError\|impl fmt::Display for JitError" -A 15 src/bytecode/jit.rs && grep -n "use crate::bytecode::jit" -A 5 src/build.rs
+247:impl fmt::Display for JitError {
+248-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+249-        match self {
+250-            JitError::Runtime(error) => fmt::Display::fmt(error, formatter),
+251-            JitError::Trap(TrapKind::RecursionDepthLimit { span, .. }) => {
+252-                write!(formatter, "RuntimeError: {}", self.message())?;
+253-                if let Some(span) = span {
+254-                    if span.is_known() {
+255-                        write!(formatter, " at line {}, column {}", span.line, span.column)?;
+256-                    }
+257-                }
+258-                Ok(())
+259-            }
+260-            _ => formatter.write_str(&self.message()),
+261-        }
+262-    }
+--
+265:impl std::error::Error for JitError {}
+266-
+267-impl From<LowerError> for JitError {
+268-    fn from(error: LowerError) -> Self {
+269-        match error {
+270-            LowerError::UnsupportedOpcode { offset, opcode } => {
+271-                JitError::UnsupportedOpcode { offset, opcode }
+272-            }
+273-            LowerError::TooLarge {
+274-                instructions,
+275-                max_instructions,
+276-                blocks,
+277-                max_blocks,
+278-            } => JitError::TooLarge(format!(
+279-                "block has {instructions} instruction(s) and {blocks} basic block(s), \
+280-                 above lowering limits {max_instructions} and {max_blocks}"
+25:use crate::bytecode::jit::{AotRelocation, AotRelocationKind, AotSymbol, JitError};
+26-
+27-/// The magic that marks a native executable carrying an appended program.
+28-const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
+29-
+30-/// The smallest possible trailer: the magic, the metadata length and the
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "cfg(all(unix, target_arch" src/bytecode/jit.rs | head -20 && grep -n "pub use.*Opcode\|pub mod opcode\|pub enum Opcode" src/bytecode/mod.rs | head
+517:    #[cfg(all(unix, target_arch = "x86_64"))]
+658:                #[cfg(all(unix, target_arch = "x86_64"))]
+1155:    #[cfg(all(unix, target_arch = "x86_64"))]
+2127:            #[cfg(all(unix, target_arch = "x86_64"))]
+2132:            #[cfg(all(unix, target_arch = "x86_64"))]
+3779:#[cfg(all(unix, target_arch = "x86_64"))]
+5162:#[cfg(all(unix, target_arch = "x86_64"))]
+5322:    #[cfg(all(unix, target_arch = "x86_64"))]
+5372:    #[cfg(all(unix, target_arch = "x86_64"))]
+5394:    #[cfg(all(unix, target_arch = "x86_64"))]
+43:pub use opcode::Opcode;
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn load_embedded_program\|fn .*program" src/build.rs | head -20 && sed -n '690,745p' src/build.rs
+731:pub fn run_embedded_program() -> Option<Result<(), String>> {
+        format!("rb build cannot locate the rb executable to package the program in: {error}")
+    })?;
+    let image = fs::read(&executable).map_err(|error| {
+        format!(
+            "rb build cannot read {} to package the program in: {error}",
+            executable.display()
+        )
+    })?;
+    Ok(append_embedded_trailer(
+        strip_embedded_trailer(&image),
+        metadata,
+        payload,
+    ))
+}
+
+#[cfg(unix)]
+fn make_executable(path: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = fs::metadata(path)
+        .map_err(|error| format!("cannot inspect {path}: {error}"))?
+        .permissions();
+    // Add the execute bits instead of replacing the whole mode: `-o` may name a
+    // file the caller already made deliberately restrictive (a `0o600` artifact
+    // in a private directory), and building over it must not silently widen it
+    // to world-readable `0o755`.
+    permissions.set_mode(permissions.mode() | 0o111);
+    fs::set_permissions(path, permissions)
+        .map_err(|error| format!("cannot mark {path} executable: {error}"))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_path: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Runs the program appended to this binary, if it carries one.
+///
+/// Called before command dispatch: a `rb build --target <host>` executable is
+/// this binary plus a program trailer, so running it runs the program and
+/// nothing else. Returns `None` for an ordinary `rb` binary.
+pub fn run_embedded_program() -> Option<Result<(), String>> {
+    let executable = std::env::current_exe().ok()?;
+    let mut file = fs::File::open(&executable).ok()?;
+    let length = file.metadata().ok()?.len();
+    if length < EMBEDDED_TRAILER_MIN {
+        return None;
+    }
+    file.seek(SeekFrom::End(-8)).ok()?;
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != EMBEDDED_MAGIC {
+        return None;
+    }
+
+    let bytes = fs::read(&executable).ok()?;
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -21,9 +21,11 @@
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use crate::bytecode;
+-use crate::bytecode::jit::{AotRelocation, AotRelocationKind, AotSymbol, JitError};
++use crate::bytecode::jit::{
++    AotRelocation, AotRelocationKind, AotSymbol, JitError, NativeOutput, NativeProgram,
++};
+ 
+ /// The magic that marks a native executable carrying an appended program.
+ const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
+ 
+
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -804,10 +804,10 @@
+                         "This Redblue executable cannot load its AOT native code: {error}"
+                     )))
+                 }
+             };
+-        match program.run(&[]) {
+-            Ok(output) => {
++        match classify_native_run(program.run(&[])) {
++            NativeRunOutcome::EmitOutput(output) => {
+                 for line in output.output {
+                     crate::wasm::emit(&format!("{line}\n"));
+                 }
+                 return Some(Ok(()));
+@@ -815,15 +815,10 @@
+             // A genuine user runtime failure (including a resource limit or
+             // guarded recursion trap) is replayed on the bytecode VM so the
+             // built executable reports the exact same buffered output,
+             // diagnostic and exit status as `rb vm` / `rb run`.
+-            Err(JitError::Runtime(_)) | Err(JitError::Trap(_)) => {}
+-            Err(error) => {
+-                return Some(Err(format!(
+-                    "This Redblue executable cannot run its AOT native code \
+-                     (loader/emitter failure): {error}"
+-                )))
+-            }
++            NativeRunOutcome::ReplayOnVm => {}
++            NativeRunOutcome::SurfaceError(message) => return Some(Err(message)),
+         }
+         let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
+         return Some(
+             vm.run(&chunk)
+
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -949,18 +949,18 @@
+     let mut native_code_bytes = 0usize;
+     let mut native_relocations = 0usize;
+     let mut artifact_payload = payload.clone();
+     if native_aot_requested {
+-        match bytecode::jit::compile_chunk(&chunk) {
+-            Ok(program) if !program.machine_code().is_empty() => {
++        match classify_aot_emit(bytecode::jit::compile_chunk(&chunk))? {
++            AotEmitDecision::Emit(program) => {
+                 let code = program.machine_code();
+                 let relocations = program.aot_relocations();
+                 artifact_payload = encode_aot_payload(&payload, code, relocations)?;
+                 native_code_bytes = code.len();
+                 native_relocations = relocations.len();
+                 codegen_line = Some("aot-native".to_string());
+             }
+-            _ => {
++            AotEmitDecision::Fallback => {
+                 codegen_line = Some("bytecode-fallback".to_string());
+             }
+         }
+     }
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -724,8 +724,61 @@
+ fn make_executable(_path: &str) -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// What build-time AOT emission decided for a program.
++enum AotEmitDecision {
++    /// Emitted non-empty native machine code to embed in the artifact.
++    Emit(NativeProgram),
++    /// The program is outside the native subset; fall back to the bytecode VM.
++    Fallback,
++}
++
++/// Classifies the build-time emitter result.
++///
++/// Only unsupported-subset rejections are ordinary fallbacks. An invalid IR,
++/// resource cap, or executable-memory failure is a backend failure and must be
++/// reported to the caller rather than disguised as a working bytecode fallback.
++fn classify_aot_emit(
++    result: std::result::Result<NativeProgram, JitError>,
++) -> Result<AotEmitDecision, String> {
++    match result {
++        Ok(program) if !program.machine_code().is_empty() => Ok(AotEmitDecision::Emit(program)),
++        Ok(_) => Ok(AotEmitDecision::Fallback),
++        Err(JitError::UnsupportedOpcode { .. })
++        | Err(JitError::UnsupportedOperation(_))
++        | Err(JitError::UnsupportedPlatform(_)) => Ok(AotEmitDecision::Fallback),
++        Err(error) => Err(format!(
++            "rb build --native could not emit native code: {error}"
++        )),
++    }
++}
++
++/// What an embedded AOT executable should do with a native run result.
++enum NativeRunOutcome {
++    /// Native execution produced output to write and a successful exit.
++    EmitOutput(NativeOutput),
++    /// A user runtime failure or guarded trap: replay on the bytecode VM so
++    /// the diagnostic, buffered output and exit status match `rb run`.
++    ReplayOnVm,
++    /// An internal loader/emitter failure that must be surfaced, not masked.
++    SurfaceError(String),
++}
++
++/// Classifies the result of `NativeProgram::run` inside an embedded AOT
++/// executable. Runtime failures and guarded traps replay on the VM for
++/// diagnostic parity; every other emitter/loader error is surfaced.
++fn classify_native_run(result: std::result::Result<NativeOutput, JitError>) -> NativeRunOutcome {
++    match result {
++        Ok(output) => NativeRunOutcome::EmitOutput(output),
++        Err(JitError::Runtime(_)) | Err(JitError::Trap(_)) => NativeRunOutcome::ReplayOnVm,
++        Err(error) => NativeRunOutcome::SurfaceError(format!(
++            "This Redblue executable cannot run its AOT native code \
++             (loader/emitter failure): {error}"
++        )),
++    }
++}
++
+ /// Runs the program appended to this binary, if it carries one.
+ ///
+ /// Called before command dispatch: a `rb build --target <host>` executable is
+ /// this binary plus a program trailer, so running it runs the program and
+
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -1621,8 +1621,128 @@
+             "relocation outside machine code must be refused"
+         );
+     }
+ 
++    #[test]
++    fn classify_aot_emit_falls_back_only_on_unsupported_subset_errors() {
++        use crate::bytecode::jit::TrapKind;
++
++        let fallback_cases = [
++            JitError::UnsupportedOpcode {
++                offset: 4,
++                opcode: bytecode::Opcode::Nop,
++            },
++            JitError::UnsupportedOperation("unsupported operation".to_string()),
++            JitError::UnsupportedPlatform("no native backend".to_string()),
++        ];
++        for error in fallback_cases {
++            let label = error.label();
++            assert!(
++                matches!(classify_aot_emit(Err(error)), Ok(AotEmitDecision::Fallback)),
++                "{label} is a legitimate bytecode fallback"
++            );
++        }
++
++        let failure_cases = [
++            (
++                JitError::InvalidIr("bad ir".to_string()),
++                "invalid IR",
++            ),
++            (
++                JitError::TooLarge("too large".to_string()),
++                "too large",
++            ),
++            (
++                JitError::Memory("mmap failed".to_string()),
++                "mmap failed",
++            ),
++        ];
++        for (error, expected_message) in failure_cases {
++            let message = match classify_aot_emit(Err(error)) {
++                Err(message) => message,
++                Ok(_) => panic!("{expected_message} must not become a fallback"),
++            };
++            assert!(
++                message.contains("rb build --native could not emit native code"),
++                "{message}"
++            );
++            assert!(message.contains(expected_message), "{message}");
++        }
++
++        let _ = TrapKind::RecursionDepthLimit {
++            limit: 1,
++            called_as: "f".to_string(),
++            span: None,
++        };
++    }
++
++    #[cfg(all(unix, target_arch = "x86_64"))]
++    #[test]
++    fn classify_aot_emit_emits_compiled_machine_code() {
++        let chunk = bytecode::compile_source("say 1\n").expect("source should compile");
++        match classify_aot_emit(bytecode::jit::compile_chunk(&chunk)) {
++            Ok(AotEmitDecision::Emit(program)) => {
++                assert!(!program.machine_code().is_empty());
++            }
++            Ok(AotEmitDecision::Fallback) => panic!("a simple say program is in the native subset"),
++            Err(error) => panic!("the host backend should emit native code: {error}"),
++        }
++    }
++
++    #[test]
++    fn classify_native_run_surfaces_loader_errors_and_replays_user_failures() {
++        use crate::bytecode::jit::TrapKind;
++
++        let output = NativeOutput {
++            value: crate::Value::Nothing,
++            output: vec!["hello".to_string()],
++            stats: Default::default(),
++        };
++        match classify_native_run(Ok(output)) {
++            NativeRunOutcome::EmitOutput(output) => {
++                assert_eq!(output.output, vec!["hello".to_string()]);
++            }
++            _ => panic!("successful native run must emit its output"),
++        }
++
++        let runtime = JitError::Runtime(crate::Error::Runtime(
++            "division by zero".to_string(),
++            crate::error::Span::new(1, 1),
++        ));
++        assert!(
++            matches!(classify_native_run(Err(runtime)), NativeRunOutcome::ReplayOnVm),
++            "a user runtime failure must replay on the VM for diagnostic parity"
++        );
++
++        let trap = JitError::Trap(TrapKind::RecursionDepthLimit {
++            limit: 100,
++            called_as: "f".to_string(),
++            span: None,
++        });
++        assert!(
++            matches!(classify_native_run(Err(trap)), NativeRunOutcome::ReplayOnVm),
++            "a guarded recursion trap must replay on the VM"
++        );
++
++        for error in [
++            JitError::InvalidIr("bad ir".to_string()),
++            JitError::TooLarge("too large".to_string()),
++            JitError::Memory("mmap failed".to_string()),
++            JitError::UnsupportedPlatform("no backend".to_string()),
++            JitError::UnsupportedOperation("unsupported".to_string()),
++            JitError::OsrUnsupported("bad entry".to_string()),
++        ] {
++            let message = match classify_native_run(Err(error)) {
++                NativeRunOutcome::SurfaceError(message) => message,
++                _ => panic!("an internal loader/emitter failure must be surfaced"),
++            };
++            assert!(
++                message.contains("cannot run its AOT native code"),
++                "{message}"
++            );
++        }
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn edge_make_executable_adds_execute_bits_without_widening_the_mode() {
+         use std::os::unix::fs::PermissionsExt;
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -1623,10 +1623,8 @@
+     }
+ 
+     #[test]
+     fn classify_aot_emit_falls_back_only_on_unsupported_subset_errors() {
+-        use crate::bytecode::jit::TrapKind;
+-
+         let fallback_cases = [
+             JitError::UnsupportedOpcode {
+                 offset: 4,
+                 opcode: bytecode::Opcode::Nop,
+
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -1664,14 +1664,8 @@
+                 "{message}"
+             );
+             assert!(message.contains(expected_message), "{message}");
+         }
+-
+-        let _ = TrapKind::RecursionDepthLimit {
+-            limit: 1,
+-            called_as: "f".to_string(),
+-            span: None,
+-        };
+     }
+ 
+     #[cfg(all(unix, target_arch = "x86_64"))]
+     #[test]
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo check --lib --tests 2>&1 | tail -40
+[1m[92m   Compiling[0m redblue v0.54.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[E0308][0m[1m: mismatched types[0m
+    [1m[94m--> [0msrc/build.rs:1679:20
+     [1m[94m|[0m
+[1m[94m1679[0m [1m[94m|[0m             value: crate::Value::Nothing,
+     [1m[94m|[0m                    [1m[91m^^^^^^^^^^^^^^^^^^^^^[0m [1m[91mexpected `Value`, found fn item[0m
+     [1m[94m|[0m
+    [1m[94m::: [0msrc/value.rs:2593:5
+     [1m[94m|[0m
+[1m[94m2593[0m [1m[94m|[0m     pub fn Nothing() -> Value {
+     [1m[94m|[0m     [1m[94m-------------------------[0m [1m[94massociated function `Nothing` defined here[0m
+     [1m[94m|[0m
+     [1m[94m= [0m[1mnote[0m: expected struct `[1m[35mvalue::Value[0m`
+               found fn item `[1m[35mfn() -> value::Value {value::Value::Nothing}[0m`
+[1m[96mhelp[0m: use parentheses to call this associated function
+     [1m[94m|[0m
+[1m[94m1679[0m [1m[94m| [0m            value: crate::Value::Nothing[92m()[0m,
+     [1m[94m|[0m                                         [92m++[0m
+
+[1mFor more information about this error, try `rustc --explain E0308`.[0m
+[1m[91merror[0m: could not compile `redblue` (lib test) due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -1675,9 +1675,9 @@
+     fn classify_native_run_surfaces_loader_errors_and_replays_user_failures() {
+         use crate::bytecode::jit::TrapKind;
+ 
+         let output = NativeOutput {
+-            value: crate::Value::Nothing,
++            value: crate::Value::Nothing(),
+             output: vec!["hello".to_string()],
+             stats: Default::default(),
+         };
+         match classify_native_run(Ok(output)) {
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.54.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[91merror[0m[1m: large size difference between variants[0m
+   [1m[94m--> [0msrc/build.rs:729:1
+    [1m[94m|[0m
+[1m[94m729[0m [1m[94m|[0m [1m[91m/[0m enum AotEmitDecision {
+[1m[94m730[0m [1m[94m|[0m [1m[91m|[0m     /// Emitted non-empty native machine code to embed in the artifact.
+[1m[94m731[0m [1m[94m|[0m [1m[91m|[0m     Emit(NativeProgram),
+    [1m[94m|[0m [1m[91m|[0m     [1m[94m-------------------[0m [1m[94mthe largest variant contains at least 472 bytes[0m
+[1m[94m732[0m [1m[94m|[0m [1m[91m|[0m     /// The program is outside the native subset; fall back to the bytecode VM.
+[1m[94m733[0m [1m[94m|[0m [1m[91m|[0m     Fallback,
+    [1m[94m|[0m [1m[91m|[0m     [1m[94m--------[0m [1m[94mthe second-largest variant carries no data at all[0m
+[1m[94m734[0m [1m[94m|[0m [1m[91m|[0m }
+    [1m[94m|[0m [1m[91m|_^[0m [1m[91mthe entire enum is at least 472 bytes[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mhelp[0m: for further information visit https://clippy.rust-lang.org/rust-1.101.0/index.html#large_enum_variant
+    [1m[94m= [0m[1mnote[0m: `-D clippy::large-enum-variant` implied by `-D warnings`
+    [1m[94m= [0m[1mhelp[0m: to override `-D warnings` add `#[allow(clippy::large_enum_variant)]`
+[1m[96mhelp[0m: consider boxing the large fields or introducing indirection in some other way to reduce the total size of the enum
+    [1m[94m|[0m
+[1m[94m731[0m [91m- [0m    Emit([91mNativeProgram[0m),
+[1m[94m731[0m [92m+ [0m    Emit([92mBox<NativeProgram>[0m),
+    [1m[94m|[0m
+
+[1m[91merror[0m: could not compile `redblue` (lib) due to 1 previous error
+[1m[33mwarning[0m: build failed, waiting for other jobs to finish...
+[1m[91merror[0m: could not compile `redblue` (lib test) due to 1 previous error
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -727,9 +727,9 @@
+ 
+ /// What build-time AOT emission decided for a program.
+ enum AotEmitDecision {
+     /// Emitted non-empty native machine code to embed in the artifact.
+-    Emit(NativeProgram),
++    Emit(Box<NativeProgram>),
+     /// The program is outside the native subset; fall back to the bytecode VM.
+     Fallback,
+ }
+ 
+
+[0m← [0mEdit src/build.rs
+Index: src/build.rs
+===================================================================
+--- src/build.rs
++++ src/build.rs
+@@ -741,9 +741,11 @@
+ fn classify_aot_emit(
+     result: std::result::Result<NativeProgram, JitError>,
+ ) -> Result<AotEmitDecision, String> {
+     match result {
+-        Ok(program) if !program.machine_code().is_empty() => Ok(AotEmitDecision::Emit(program)),
++        Ok(program) if !program.machine_code().is_empty() => {
++            Ok(AotEmitDecision::Emit(Box::new(program)))
++        }
+         Ok(_) => Ok(AotEmitDecision::Fallback),
+         Err(JitError::UnsupportedOpcode { .. })
+         | Err(JitError::UnsupportedOperation(_))
+         | Err(JitError::UnsupportedPlatform(_)) => Ok(AotEmitDecision::Fallback),
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo clippy --all-targets -- -D warnings 2>&1 | tail -30
+[1m[92m   Compiling[0m redblue v0.54.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 14.22s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test phase_210_aot_native_test 2>&1 | tail -35
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on shared package cache
+[1m[92m    Blocking[0m waiting for file lock on build directory
+[1m[92m   Compiling[0m redblue v0.54.0 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 29.73s
+[1m[92m     Running[0m tests/phase_210_aot_native_test.rs (target/debug/build/redblue/1efcf3b66a8d763b/out/phase_210_aot_native_test-1efcf3b66a8d763b)
+
+running 12 tests
+test edge_aot_loader_rejects_bad_machine_code_and_relocations ... ok
+test aot_native_loaded_program_run_returns_ok_with_expected_output ... ok
+test edge_aot_native_empty_program_is_runnable ... ok
+test edge_aot_native_flag_conflicts_with_target_and_repeats ... ok
+test aot_native_build_runs_integer_loop_and_matches_rb_run ... ok
+test edge_aot_native_direct_call_inlined_matches_rb_run ... ok
+test edge_aot_native_float_loop_matches_rb_run ... ok
+test edge_aot_native_corrupted_payload_reports_an_error ... ok
+test edge_aot_native_unsupported_list_program_falls_back_cleanly ... ok
+test edge_aot_native_runtime_error_matches_rb_run ... ok
+test edge_target_native_and_host_aliases_emit_identical_bytecode_payloads ... ok
+test edge_aot_native_recycles_dynamic_float_slots_in_a_loop ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --lib 2>&1 | tail -25
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
+test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
+test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
+test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
+test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 1130 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.05s
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-210/REPORT.md
+Index: phases/phase-210/REPORT.md
+===================================================================
+--- phases/phase-210/REPORT.md
++++ phases/phase-210/REPORT.md
+@@ -3,9 +3,9 @@
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
+ | `src/bytecode/jit.rs` | +309 −7 | Record absolute-address AOT relocations for every emitted runtime trampoline call and loop-header liveness-root pointer; expose `AotSymbol`, `AotRelocationKind`, `AotRelocation`, `NativeProgram::aot_relocations`, and `load_aot_chunk` (relocates build-time machine code to process addresses and maps it W^X without re-emitting machine code); reject oversized AOT code before relocation. |
+-| `src/build.rs` | +394 −11 | Parse `--native`, emit machine code at build time via `compile_chunk`, encode/decode the checksummed `RBAOT001` payload (`chunk + machine code + relocations`), embed it in the native executable trailer, strictly report corrupt AOT payloads, replay only genuine native runtime failures through the bytecode VM, and propagate AOT loader/emitter errors explicitly. |
++| `src/build.rs` | +394 −11 | Parse `--native`, emit machine code at build time via `compile_chunk`, encode/decode the checksummed `RBAOT001` payload (`chunk + machine code + relocations`), embed it in the native executable trailer, strictly report corrupt AOT payloads, classify emit/run outcomes through pure helpers (`classify_aot_emit`, `classify_native_run`) so only unsupported-subset/fallback cases fall back while `InvalidIr`/`TooLarge`/`Memory` emitter and loader errors are surfaced, and replay only genuine native runtime failures/traps through the bytecode VM. |
+ | `src/lib.rs` | +1 −1 | Update `rb build` help text to document `--native`. |
+ | `scripts/bench_vs_rust.py` | +28 −7 | Build each benchmark with `rb build --native`, run it, verify output parity, and report AOT vs `rb run` and `rustc -O` medians and ratios. |
+ | `docs/PERFORMANCE_HISTORY.md` | +49 | Append phase-210 hardware profile, AOT benchmark table, fallback explanation, and reproduction commands. |
+ | `tests/phase_210_aot_native_test.rs` | +430 | 12 integration tests covering AOT parity, emitted machine-code metadata/relocations, live-list relocation success and float-slot recycling, fallback, runtime-error parity, flag errors, alias payload identity, and corrupt payload checksum/magic rejection. |
+
+[0m← [0mEdit phases/phase-210/REPORT.md
+Index: phases/phase-210/REPORT.md
+===================================================================
+--- phases/phase-210/REPORT.md
++++ phases/phase-210/REPORT.md
+@@ -29,8 +29,11 @@
+ | `bytecode::jit::tests::edge_aot_live_list_relocation_recycles_dynamic_float_slots` | Loaded AOT loop allocates past the float-slot cap and recycles successfully |
+ | `bytecode::jit::tests::edge_aot_load_rejects_oversized_machine_code_before_relocating` | Oversized AOT code returns `TooLarge` before relocation runs |
+ | `build::tests::parse_build_args_accepts_native_flag_and_rejects_repeats` | `--native` parsing and repeated-flag refusal |
+ | `build::tests::edge_aot_payload_round_trips_and_rejects_malformed_bytes` | Payload round-trip plus truncation, trailing bytes, checksum corruption, bad tag/symbol, out-of-bounds relocation |
++| `build::tests::classify_aot_emit_falls_back_only_on_unsupported_subset_errors` | Asserts unsupported opcode/operation/platform fall back while `InvalidIr`, `TooLarge`, and `Memory` are propagated as build errors |
++| `build::tests::classify_aot_emit_emits_compiled_machine_code` | Asserts a native-subset program emits non-empty machine code |
++| `build::tests::classify_native_run_surfaces_loader_errors_and_replays_user_failures` | Asserts `Ok` emits output, `Runtime`/`Trap` replay on the VM, and loader/emitter failures are surfaced |
+ 
+ ## Gates
+ | Gate | Result |
+ |---|---|
+
+[0m← [0mEdit phases/phase-210/REPORT.md
+Index: phases/phase-210/REPORT.md
+===================================================================
+--- phases/phase-210/REPORT.md
++++ phases/phase-210/REPORT.md
+@@ -38,9 +38,9 @@
+ | Gate | Result |
+ |---|---|
+ | `cargo fmt --all -- --check` | pass |
+ | `cargo clippy --all-targets -- -D warnings` | pass |
+-| `cargo test --lib` | 1127 passed, 0 failed |
++| `cargo test --lib` | 1130 passed, 0 failed |
+ | `cargo test --test phase_210_aot_native_test` | 12 passed, 0 failed |
+ | `cargo test --test build_target_test` | 23 passed, 0 failed |
+ | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210"` | PREFLIGHT CLEAN (all diff/report/test-policy checks passed) |
+ 
+
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo test --test build_target_test 2>&1 | tail -15 && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210" 2>&1 | tail -40
+test edge_rb_build_missing_source_file_names_path_and_writes_nothing ... ok
+test edge_rb_build_missing_output_value_is_refused ... ok
+test edge_rb_build_option_terminator_allows_a_source_named_like_a_flag ... ok
+test edge_rb_build_host_target_emits_a_runnable_native_executable ... ok
+test edge_rb_build_refuses_a_foreign_triple_instead_of_writing_an_inert_artifact ... ok
+test edge_rb_build_rejects_unsupported_target_with_valid_options ... ok
+test edge_rb_build_second_positional_is_refused_and_writes_nothing ... ok
+test edge_rb_build_wasm32_aliases_are_refused_with_a_reason_and_no_artifact ... ok
+test rb_build_bytecode_target_emits_runnable_artifact_and_metadata ... ok
+test edge_rb_build_post_write_failure_leaves_no_artifact_and_one_error_prefix ... ok
+test edge_rb_build_over_a_restrictive_existing_output_keeps_its_mode ... ok
+test edge_rb_build_host_aliases_emit_runnable_executables ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-210 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+  [32mPASS[0m dep phase-209 done
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-210/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +387 -23 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/ docs/PERFORMANCE_HISTORY.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 2
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 5
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1127 passing, actual run has 5250 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1127) does not exceed actual (5250)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-210           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "1127\|1130" phases/phase-210/REPORT.md
+42:| `cargo test --lib` | 1130 passed, 0 failed |
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && ls -ld phases redblue/phases && grep -n "1127\|1130" phases/phase-210/REPORT.md | head && git status --short
+drwxr-xr-x 218 runner runner 12288 Dec 28 22:57 phases
+drwxr-xr-x 197 runner runner  4096 Dec 28 22:59 redblue/phases
+39:| `cargo test --lib` | 1127 passed, 0 failed |
+ M logs/phase-210.fix.1.log
+ M logs/phase-210.log
+ M logs/phase-210.review.1.log
+ M phases/phase-210/.base
+ M phases/phase-210/REPORT.md
+?? logs/phase-210.fix.2.log
+?? logs/phase-210.fix.3.log
+?? logs/phase-210.gateout
+?? logs/phase-210.review.2.log
+?? logs/phase-210.review.3.log
+?? phases/phase-210/.recovered
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && git rev-parse --show-toplevel && git status --short | head -20 && cd redblue && git rev-parse --show-toplevel && git status --short | head -20 && ls -ld /home/runner/work/rbops/rbops/phases/phase-210 /home/runner/work/rbops/rbops/redblue/phases/phase-210 && diff -q /home/runner/work/rbops/rbops/phases/phase-210/REPORT.md /home/runner/work/rbops/rbops/redblue/phases/phase-210/REPORT.md
+/home/runner/work/rbops/rbops
+ M logs/phase-210.fix.1.log
+ M logs/phase-210.log
+ M logs/phase-210.review.1.log
+ M phases/phase-210/.base
+ M phases/phase-210/REPORT.md
+?? logs/phase-210.fix.2.log
+?? logs/phase-210.fix.3.log
+?? logs/phase-210.gateout
+?? logs/phase-210.review.2.log
+?? logs/phase-210.review.3.log
+?? phases/phase-210/.recovered
+/home/runner/work/rbops/rbops/redblue
+ M phases/phase-210/REPORT.md
+ M src/build.rs
+ M src/bytecode/jit.rs
+ M tests/phase_210_aot_native_test.rs
+drwxr-xr-x 2 runner runner 4096 Dec 28 23:18 /home/runner/work/rbops/rbops/phases/phase-210
+drwxr-xr-x 2 runner runner 4096 Dec 28 22:59 /home/runner/work/rbops/rbops/redblue/phases/phase-210
+Files /home/runner/work/rbops/rbops/phases/phase-210/REPORT.md and /home/runner/work/rbops/rbops/redblue/phases/phase-210/REPORT.md differ
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && ls -la phases/phase-210 && cat phases/phase-210/.base | head -20 && sed -n '1,70p' phases/phase-210/REPORT.md && ls logs/phase-210* && git diff --stat
+total 36
+drwxr-xr-x   2 runner runner  4096 Dec 28 23:18 .
+drwxr-xr-x 218 runner runner 12288 Dec 28 22:57 ..
+-rw-r--r--   1 runner runner    41 Dec 28 22:59 .base
+-rw-r--r--   1 runner runner     0 Dec 28 22:59 .recovered
+-rw-r--r--   1 runner runner   106 Dec 28 23:55 .seen_findings
+-rw-r--r--   1 runner runner  1091 Dec 28 22:57 PROMPT.md
+-rw-r--r--   1 runner runner  5285 Dec 28 23:38 REPORT.md
+04145bd7b9c9af8bb6c1e05c2b1c73cc8abb4847
+# Phase 210 — AOT Native Machine-Code Backend (`rb build --native`)
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| `src/bytecode/jit.rs` | +309 −7 | Record absolute-address AOT relocations for every emitted runtime trampoline call and loop-header liveness-root pointer; expose `AotSymbol`, `AotRelocationKind`, `AotRelocation`, `NativeProgram::aot_relocations`, and `load_aot_chunk` (relocates build-time machine code to process addresses and maps it W^X without re-emitting machine code); reject oversized AOT code before relocation. |
+| `src/build.rs` | +394 −11 | Parse `--native`, emit machine code at build time via `compile_chunk`, encode/decode the checksummed `RBAOT001` payload (`chunk + machine code + relocations`), embed it in the native executable trailer, strictly report corrupt AOT payloads, replay only genuine native runtime failures through the bytecode VM, and propagate AOT loader/emitter errors explicitly. |
+| `src/lib.rs` | +1 −1 | Update `rb build` help text to document `--native`. |
+| `scripts/bench_vs_rust.py` | +28 −7 | Build each benchmark with `rb build --native`, run it, verify output parity, and report AOT vs `rb run` and `rustc -O` medians and ratios. |
+| `docs/PERFORMANCE_HISTORY.md` | +49 | Append phase-210 hardware profile, AOT benchmark table, fallback explanation, and reproduction commands. |
+| `tests/phase_210_aot_native_test.rs` | +430 | 12 integration tests covering AOT parity, emitted machine-code metadata/relocations, live-list relocation success and float-slot recycling, fallback, runtime-error parity, flag errors, alias payload identity, and corrupt payload checksum/magic rejection. |
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| `aot_native_build_runs_integer_loop_and_matches_rb_run` | Happy path: build-time emitted x86-64 integer loop runs standalone with parity |
+| `edge_aot_native_direct_call_inlined_matches_rb_run` | Inlined direct call + loop parity |
+| `edge_aot_native_float_loop_matches_rb_run` | Unboxed float fast path parity |
+| `edge_aot_native_empty_program_is_runnable` | Empty program / zero output boundary |
+| `edge_aot_native_unsupported_list_program_falls_back_cleanly` | Runtime bytecode fallback for list construction |
+| `edge_aot_native_runtime_error_matches_rb_run` | Asserts division-by-zero failure, message, buffered output, and exit status parity |
+| `edge_aot_native_corrupted_payload_reports_an_error` | Asserts corrupt magic and corrupt machine code (checksum) fail instead of running or falling back to CLI |
+| `edge_aot_native_flag_conflicts_with_target_and_repeats` | Asserts `--native --target` conflict and repeated `--native` are refused with no artifact |
+| `aot_native_loaded_program_run_returns_ok_with_expected_output` | Asserts loaded AOT `program.run` returns `Ok` with expected output rather than a masked VM replay |
+| `edge_aot_native_recycles_dynamic_float_slots_in_a_loop` | Fresh-process AOT float loop past the slot cap exercises relocated root lists and matches `rb run` |
+| `edge_target_native_and_host_aliases_emit_identical_bytecode_payloads` | Pins `--target native` and `--target host` to identical plain-bytecode payloads |
+| `edge_aot_loader_rejects_bad_machine_code_and_relocations` | Asserts empty code, out-of-bounds relocation, and missing live-list block are rejected |
+| `bytecode::jit::tests::edge_aot_live_list_relocation_patches_loaded_root_pointer` | Asserts the patched LiveList immediate equals this process's root-list pointer |
+| `bytecode::jit::tests::edge_aot_live_list_relocation_recycles_dynamic_float_slots` | Loaded AOT loop allocates past the float-slot cap and recycles successfully |
+| `bytecode::jit::tests::edge_aot_load_rejects_oversized_machine_code_before_relocating` | Oversized AOT code returns `TooLarge` before relocation runs |
+| `build::tests::parse_build_args_accepts_native_flag_and_rejects_repeats` | `--native` parsing and repeated-flag refusal |
+| `build::tests::edge_aot_payload_round_trips_and_rejects_malformed_bytes` | Payload round-trip plus truncation, trailing bytes, checksum corruption, bad tag/symbol, out-of-bounds relocation |
+
+## Gates
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test --lib` | 1127 passed, 0 failed |
+| `cargo test --test phase_210_aot_native_test` | 12 passed, 0 failed |
+| `cargo test --test build_target_test` | 23 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210"` | PREFLIGHT CLEAN (all diff/report/test-policy checks passed) |
+
+## Invariants touched
+- None. Language syntax, `Value`, error variants, and existing `rb build --target` bytecode artifact format are unchanged. `rb build --native` adds the `RBAOT001` payload inside the existing trailer; `--target host` and `--target native` remain aliases emitting the same plain-bytecode payload.
+
+## Known gaps / follow-ups
+- Native machine code is emitted for the verified x86-64 Unix backend subset only. Programs using unsupported lowering (recursion, list construction, imports, etc.) still build and run via bytecode VM fallback instead of native code.
+- Built native executables currently package the `rb` runtime binary plus the AOT payload, so artifact size remains ~31 MB in debug builds.
+logs/phase-210.checkpoint.log
+logs/phase-210.ctx
+logs/phase-210.fix.1.ctx
+logs/phase-210.fix.1.log
+logs/phase-210.fix.2.ctx
+logs/phase-210.fix.2.log
+logs/phase-210.fix.3.ctx
+logs/phase-210.fix.3.log
+logs/phase-210.gateout
+logs/phase-210.log
+logs/phase-210.prompt
+logs/phase-210.review.1.ctx
+logs/phase-210.review.1.log
+logs/phase-210.review.2.ctx
+logs/phase-210.review.2.log
+logs/phase-210.review.3.ctx
+logs/phase-210.review.3.log
+ logs/phase-210.fix.1.log    |  3768 ++++++++----
+ logs/phase-210.log          | 13915 +-----------------------------------------
+ logs/phase-210.review.1.log |    42 +-
+ phases/phase-210/.base      |     2 +-
+ phases/phase-210/REPORT.md  |    21 +-
+ 5 files changed, 2971 insertions(+), 14777 deletions(-)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcp /home/runner/work/rbops/rbops/redblue/phases/phase-210/REPORT.md /home/runner/work/rbops/rbops/phases/phase-210/REPORT.md && cd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210" 2>&1 | tail -35
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-210/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +387 -23 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/ docs/PERFORMANCE_HISTORY.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 2
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 5
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1130 passing, actual run has 5250 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1130) does not exceed actual (5250)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-210           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+Fixed both findings in `src/build.rs`:
+
+1. **MAJOR — swallowed AOT emit errors**: Added `classify_aot_emit`:
+   - `UnsupportedOpcode`, `UnsupportedOperation`, `UnsupportedPlatform`, and empty-code results map to `Fallback`.
+   - `InvalidIr`, `TooLarge`, `Memory`, and any other error now propagate as `rb build --native could not emit native code: ...` instead of silently claiming `bytecode-fallback`.
+   - Added unit tests covering each fallback arm, each failure arm, and successful machine-code emission.
+
+2. **MINOR — untested native run classification**: Added `classify_native_run` returning `EmitOutput`, `ReplayOnVm`, or `SurfaceError`, and routed the embedded executable path through it. Unit tests cover `Ok` output, `Runtime` and `Trap` replay, and surfaced loader/emitter failures.
+
+Updated `phases/phase-210/REPORT.md` (both repo copies) with the new tests and gate counts.
+
+Validation run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 1130 passed, 0 failed
+- `cargo test --test phase_210_aot_native_test` — 12 passed, 0 failed
+- `cargo test --test build_target_test` — 23 passed, 0 failed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-210"` — PREFLIGHT CLEAN
