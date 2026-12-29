@@ -9,7 +9,7 @@
 | src/testing/mod.rs | +6 | Threaded engine selection through project test-file execution while keeping existing test-file default on bytecode. |
 | tests/phase_213_default_engine_test.rs | +256 | Added six CLI tests for default engine, interpreter fallback, say flush, diagnostics, argument passthrough, package imports, sandboxing, test failures, and unbound property targets. |
 | tests/spec_conformance_test.rs | +21 −5 | Updated the CLI differential harness so default `rb run` runtime columns follow bytecode's line-granular format limit while frontend diagnostics remain column-exact. |
-| docs/PERFORMANCE_HISTORY.md | +61 | Recorded release-mode `scripts/bench_vs_rust.py` timings, hardware profile, and same-machine default vs `--interpreter` A/B measurements. |
+| docs/PERFORMANCE_HISTORY.md | +61 | Recorded release-mode `scripts/bench_vs_rust.py` timings, hardware profile, and same-machine default vs `--interpreter` A/B measurements, preserving Phase 210 and Phase 214 sections. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -30,20 +30,10 @@
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 1020 passed, 0 failed |
-| `cargo test --test differential_test` | 85 passed, 0 failed |
-| `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
-| `cargo test --test spec_conformance_test` | 31 passed, 0 failed |
+| `cargo test --lib` | 1134 passed, 0 failed |
 | `cargo test --test phase_213_default_engine_test` | 6 passed, 0 failed |
-| `cargo test --test bytecode_vm_test` | 86 passed, 0 failed |
-| `cargo test --test phase_209_jit_expansion_test` | 30 passed, 0 failed |
-| `cargo test --test phase_208_say_flush_test` | 7 passed, 0 failed |
-| `cargo test --test capability_test` | 19 passed, 0 failed |
-| `cargo test --test coverage_test` | 24 passed, 0 failed |
-| `cargo test --test package_cli_test` | 34 passed, 0 failed |
-| `cargo test --test stdlib_profile_test` | 19 passed, 0 failed |
-| `scripts/bench_vs_rust.py` (release `target/release/rb`, 5 runs) | all four benchmarks exact-output parity; `tight_int_loop` 0.1546 s, `call_loop_500k` 0.0807 s, `fib_24` 0.2656 s, `list_sum_50k` 23.9112 s |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-213"` | pass (recorded after final run) |
+| `cargo test --test spec_conformance_test` | 31 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-213"` | pass (diff-based checks clean; build/test gates skipped under preflight) |
 
 ## Invariants touched
 - `rb run` and `rb test` now default to `BytecodeVm` with OSR/JIT tiering; `--interpreter` selects the tree-walking engine for fallback and differential checks.
@@ -53,4 +43,4 @@
 
 ## Known gaps / follow-ups
 - Bytecode runtime failures are line-granular at column 1 (format limit documented in existing differential tests); frontend diagnostics remain column-exact.
-- Same-machine release A/B shows default bytecode + OSR at 3.79× on `tight_int_loop` and 6.82× on `call_loop_500k`, while `fib_24` (no hot loop) and `list_sum_50k` (builtin-dominated list construction) were slower than `--interpreter` in this run; these are recorded in `docs/PERFORMANCE_HISTORY.md` as follow-up optimization candidates.
+- Same-machine release A/B shows default bytecode + OSR at 3.79× on `tight_int_loop` and 6.82× on `call_loop_500k`, while `fib_24` and `list_sum_50k` were slower than `--interpreter` in that run; these are recorded in `docs/PERFORMANCE_HISTORY.md` as follow-up optimization candidates.
