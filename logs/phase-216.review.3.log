@@ -1,0 +1,40 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the uncommitted fixes first (the round-2 findings), starting with the output-budget and fast-push changes.
+[0m✱ [0mGrep "native_output|run_verified|verified native|try_native|native_image|emit_native" [90min src/lib.rs · 1 match[0m
+[0m✱ [0mGrep "buffered_output_within_limit|charge_output_budget|MAX_OUTPUT_BYTES|fast_push_stores|try_fast_push_store" [90min src · 70 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the native fast-path integration in lib.rs and the new budget helper in vm.rs.
+[0m→ [0mRead src/lib.rs [90m[offset=780, limit=140][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=7640, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Now checking the output-budget helper semantics and whether the new whole-program native path enforces a call-depth/recursion limit that the bytecode VM has.
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=9740, limit=65][0m
+[0m✱ [0mGrep "MAX_CALL_DEPTH|depth|stack_overflow|fn run\(|call_depth|MAX_RECURSION|native.*depth|guard_depth" [90min src/bytecode/jit.rs · 72 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Call depth is guarded natively. Now checking the benchmark gate tail logic and the new integration tests for assertion quality.
+[0m→ [0mRead scripts/bench_vs_rust.py [90m[offset=430, limit=180][0m
+[0m✱ [0mGrep "assert!|assert_eq!|is_ok\(\)|unwrap_or_default|return Ok\(\(\)\)|expect\(" [90min tests/phase_216_fast_path_integration_test.rs · 120 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Checking the native-subset purity claim (no effectful builtins) and the output-limit fallback test.
+[0m→ [0mRead tests/phase_216_fast_path_integration_test.rs [90m[offset=640, limit=120][0m
+[0m✱ [0mGrep ""say"|Say|unsupported|Unsupported|logging|Random|random|builtin|Builtin" [90min src/bytecode/jit.rs · 76 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Checking whether the whole-program native path bounds buffered `say` output and loop iterations during execution (the interpreter/bytecode VM cap output at 4 MiB mid-run).
+[0m✱ [0mGrep "output|MAX_STEPS|MAX_ITERATIONS|iteration|step_count|fuel|Vec::new|push\(line|rt_say|OutputBuffer|NativeOutput" [90min src/bytecode/jit.rs · 100 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Verifying the native path's mid-run output cap and how `finish_output` handles overflow.
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=630, limit=140][0m
+[0m✱ [0mGrep "output_full|output_bytes|MAX_OUTPUT_BYTES|Output past the limit" [90min src/bytecode/jit.rs · 23 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+One final check: does the native `say` path stop executing/outputting once it hits the output limit, or keep buffering?
+[0m→ [0mRead src/bytecode/jit.rs [90m[offset=3700, limit=90][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/bytecode/vm.rs:7765 — The new `try_fast_push_store` has three decline branches with no test on either side. The most important is the shadowed-`push` check at `src/bytecode/vm.rs:7765-7767` (`match self.get_var(name)... Some(Builtin) if "push" => {}, _ => return Ok(false)`): `push` is now special-cased by name in the bytecode VM, so a program that defines its own `to push(a, b)` function and writes `set xs to push(xs, item)` must keep calling the user function, but no test in `tests/phase_216_fast_path_integration_test.rs` pins that (the same is true of the module/`globals_only` decline at `src/bytecode/vm.rs:7724-7726` and the loop-variable-target decline at `src/bytecode/vm.rs:7750-7752`). A regression that silently bypassed a user-defined `push` would still pass the whole suite. — Fix: add `edge_push_fast_path_declines_shadowed_user_push_function`, plus one test each for a loop-variable target and a module (`globals_only`) frame, asserting `fast_push_stores()==0` and that the user function / ordinary store result is preserved.
+2. [MINOR] docs/PERFORMANCE_HISTORY.md:1120 — The updated "Semantic Invariant" text claims `phase_216_fast_path_integration_test` has "(18 tests)", but the same fix round adds tests to that file (`tests/phase_216_fast_path_integration_test.rs:646`, `:690`, `:743`, …) and `phases/phase-216/REPORT.md:47` records `cargo test --test phase_216_fast_path_integration_test | 22 passed`. One of the two counts is wrong, so the recorded gate evidence is internally inconsistent. — Fix: recount the `#[test]` functions in the file and make docs/PERFORMANCE_HISTORY.md and REPORT.md agree.
+3. [MINOR] docs/PERFORMANCE_HISTORY.md:1083-1084 — Still states that "(stale or empty exemptions are rejected)", but `scripts/bench_vs_rust.py` (the `elif jit_exemption is not None: gate_passes.append(... "stale exemption ignored: ...")` branch added in this round) only rejects unknown benchmark names, invalid engines and empty reasons; a stale exemption whose workload clears the margin is *ignored* and reported as `GATE PASS`, which is what `phases/phase-216/REPORT.md` now describes. The two documents contradict each other about the gate's behaviour. — Fix: reword the PERFORMANCE_HISTORY entry to match the implementation (unknown-benchmark/invalid-engine/empty-reason entries are rejected; a stale exemption is ignored and named in the pass line).
+4. [MINOR] docs/PERFORMANCE_HISTORY.md:1078 — The exact-stdout parity check is now documented as "`<expected>\n` exactly after `\r\n` normalization". Normalizing CRLF unconditionally (rather than only on Windows) loosens the parity gate on Unix: an engine that wrongly emits `\r\n` on Linux would now pass the full-stdout equality check that previously failed. I did not read the updated `measure()` lines directly (the uncommitted diff for `scripts/bench_vs_rust.py` is truncated), so this is inferred from the docs + the `+9 −7` diff size. — Fix: normalize only when `os.name == "nt"` (or compare `expected + os.linesep`-normalized on that platform), keeping Unix parity byte-exact.
+5. [STYLE] src/lib.rs:838-839 — The comment still says "The bytecode VM owns the output flush, diagnostics and limits", but the round-3 change at `src/lib.rs:844-848` now checks `buffered_output_within_limit` and emits the buffered lines through `crate::wasm::emit` itself, returning before the VM is ever constructed. The header comment now misdescribes the control flow for the successful native path. — Fix: update the comment to state that the native path owns the budget check and flush on success, while the bytecode VM owns diagnostics and limits on the fallback path.
+
+REVIEW VERDICT: FINDINGS 5
