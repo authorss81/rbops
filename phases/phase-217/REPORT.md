@@ -10,6 +10,7 @@
 | tests/constant_test.rs | +1 −0 | Declares the outer `from_loop` binding before the loop so the constant-shadowing test keeps assigning an existing outer binding now that body-first bindings are per-turn. |
 | tests/multiple_assignment_test.rs | +88 −0 | Declares the outer `y` binding before the loop so the loop-variable-shadows-constant test keeps asserting the same result under per-turn body-local bindings, and adds both-engine multiple-assignment per-turn tests. |
 | tests/phase_187_escape_test.rs | +1 −0 | Declares the outer `out` binding before the loop so the SRA loop-variable shadowing test keeps its post-loop read now that body-first `set` bindings are per-turn. |
+| tests/stdlib_signature_docs_test.rs | +3 −3 | Advances the SPEC.md pointer for the `finally` cleanup block from line 1289 to 1306 after the new loop-binding section shifted it, keeping the documentation-ordering test intact. |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +67 −70 | Moves the SPEC.md block keys past the 17-line loop-binding section added to SPEC.md so every documentation block stays classified. |
 
 ## Tests added
@@ -64,7 +65,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test` (fast suites, verified by `verify.sh`) | 2036 passed, 0 failed |
+| `cargo test` (fast suites, verified by `verify.sh`) | 4861 passed, 0 failed |
 | `cargo test --lib` | 1151 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
 | `cargo test --lib globals_only_loop_tests` | 5 passed, 0 failed |
