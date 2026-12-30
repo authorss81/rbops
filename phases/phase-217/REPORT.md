@@ -10,6 +10,7 @@
 | tests/constant_test.rs | +1 −0 | Declares the outer `from_loop` binding before the loop so the constant-shadowing test keeps assigning an existing outer binding now that body-first bindings are per-turn. |
 | tests/multiple_assignment_test.rs | +88 −0 | Declares the outer `y` binding before the loop so the loop-variable-shadows-constant test keeps asserting the same result under per-turn body-local bindings, and adds both-engine multiple-assignment per-turn tests. |
 | tests/phase_187_escape_test.rs | +1 −0 | Declares the outer `out` binding before the loop so the SRA loop-variable shadowing test keeps its post-loop read now that body-first `set` bindings are per-turn. |
+| tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +67 −70 | Moves the SPEC.md block keys past the 17-line loop-binding section added to SPEC.md so every documentation block stays classified. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -63,14 +64,15 @@
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test` (fast suites, verified by `verify.sh`) | 2036 passed, 0 failed |
 | `cargo test --lib` | 1151 passed, 0 failed |
+| `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
 | `cargo test --lib globals_only_loop_tests` | 5 passed, 0 failed |
 | `cargo test --test closure_capture_test` | 59 passed, 0 failed |
 | `cargo test --test constant_test` | 20 passed, 0 failed |
 | `cargo test --test multiple_assignment_test` | 44 passed, 0 failed |
 | `cargo test --test module_system_test` | 84 passed, 0 failed |
 | `cargo test --test phase_187_escape_test` | 30 passed, 0 failed |
-| `cargo test` (full suite) | not run locally — CI authority; targeted targets above passed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-217"` | pass (PREFLIGHT CLEAN, exit 0) |
 
 Full `cargo test --all-targets` is left to CI per AGENTS.md; the touched targets above were run after the review fixes.
