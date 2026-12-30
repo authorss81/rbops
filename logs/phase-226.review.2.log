@@ -1,0 +1,33 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the changed code regions, starting with the new shared helpers in `src/runtime.rs` and the parser change.
+[0m✱ [0mGrep "module_search_candidates|declared_module_name|module_body_for|module_bindings_named|snake_case|to_snake|module_body_named" [90min src · 49 matches[0m
+[0m✱ [0mGrep "fn module_search_candidates|fn declared_module_name|fn module_body_for|fn module_bindings_named|fn to_snake_case|fn snake_case" [90min src · 5 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[offset=30, limit=180][0m
+[0m→ [0mRead src/parser.rs [90m[offset=750, limit=90][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[offset=240, limit=170][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=1195, limit=160][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bundle.rs [90m[offset=880, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bundle.rs [90m[offset=1215, limit=190][0m
+[0m✱ [0mGrep "fn find_test_root" [90min src/project.rs · 1 match[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=2470, limit=150][0m
+[0m→ [0mRead src/project.rs [90m[offset=40, limit=100][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_226_module_resolution_edge_test.rs [90m[offset=1, limit=195][0m
+[0m→ [0mRead tests/phase_226_module_resolution_edge_test.rs [90m[offset=196, limit=190][0m
+> reviewer · deepseek-v4.1-flash-free
+I've inspected the full change set (runtime helpers, parser selection, both engines' call sites, bundler inline path, project marker docs, and all 9 new tests). Findings:
+
+FINDINGS:
+1. [MAJOR] src/bundle.rs:928 — `inline_source` emits `rewritten` verbatim, and `rewritten` is the *entire* module file (`apply_edits(source, edits)` at line 878), not just the selected declaration. Now that lines 914–923 explicitly permit `Statement::Import(_)` and multiple `Statement::Module`s, bundling a multi-module file leaks the sibling declarations into the bundle output: `edge_bundler_inlines_selected_module_from_multi_module_file` (tests/phase_226_module_resolution_edge_test.rs:277-307) only asserts `sl.viewport()`, so it never notices that the bundled program also now declares `module helper_module ... export unused end`, and a leading `import <local_module>` from the module file survives into the supposedly self-contained bundle (the phase test at line 102-127 only uses `import text`, a builtin namespace, so it does not exercise a real file import). Why it matters: the bundle's declared module set now depends on whatever siblings happen to sit in the source file, and a sibling whose name collides with a module the entry imports produces a duplicate `module` declaration at bundle compile time. Fix: slice the rewritten text to the selected module's span (or strip non-selected `Statement::Module` and top-level `Statement::Import` lines via `Edits`), and add a test asserting the bundled output contains no sibling declaration. (I could not execute the bundler to confirm the duplicate-module failure mode; the sibling leak is directly readable from lines 878 + 928.)
+2. [MAJOR] src/runtime.rs:153-163 — `declared_module_name` returns the *first* declaration accepted by `module_name_matches`, not the exact-spelling declaration. Its own doc (lines 151-152) promises "the exact spelling when the file declares it, otherwise a snake_case match", but `module_name_matches("todo_cli", "TodoCli")` is true (line 148), so a file declaring `module todo_cli` before `module TodoCli` makes `import TodoCli` select `todo_cli` (`find_map` at 157 stops on the first hit). Both engines (`module_body_for`, line 171) and the bundler (`effective`, bundle.rs:887) therefore bind the wrong module body, defeating the exact-case precedence the phase claims to enforce (and `edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines`, lines 195-219, only tests precedence between two *files*, never two declarations in one file). Fix: do two passes — first `find(|d| d == name)`, then the snake_case pass — and add a test with both declarations in the same file in snake-then-exact order.
+3. [MAJOR] src/runtime.rs:78-82 — the acronym and digit boundary branches of `snake_case_module_name` (`previous.is_uppercase() && next_is_lower`, `previous.is_numeric()`) have no test on either side. Every snake-case fallback test in tests/phase_226_module_resolution_edge_test.rs (lines 195-347) uses `TodoCli` → `todo_cli`, which only exercises the `previous.is_lowercase()` branch at line 80. An acronym import such as `HTTPServer` (expected `http_server`) or `V2Client` (expected `v2_client`) would take untested logic; an off-by-one there silently breaks the entire PascalCase fallback for exactly the package names the nightly sweep hits. Add `edge_acronym_import_falls_back_to_snake_case_file` (e.g. `import HTTPServer` resolving `modules/http_server.rbl`) and a digit case.
+4. [MAJOR] src/bundle.rs:895-913 — the new multi-module error path (`modules.len() != 1` and no declaration matches the import name) has no test, and it introduces a bundler-only failure that the engines do not mirror: for a file declaring `module a ... end` and `module b ... end`, `import c` makes the bundler return "declares module 'a', so it cannot be imported as 'c'" (line 901), while both engines call `module_body_for(&program, "c")` (interpreter.rs:2499, bytecode/vm.rs:9554), which finds no declared match and falls back through `module_body_named` (src/parser.rs:797) to `module_body(program)` → `&program.statements` when there are 2+ modules, so the engines do not produce that error at all. Bundler and engines disagree on the same input, and the new branch is unverified by any test. Fix: decide one rule (either both refuse or both fall back) and add an `edge_*` test asserting the chosen failure on both engines and the bundler.
+5. [MINOR] src/bundle.rs:1030-1032 — `insert_module_getters` returns `Ok(text.to_string())` when it cannot re-locate the selected module in the rewritten text. That swallows the failure: `bare_module_bindings` (line 1072) still emits `set <name> to <emitted_name>.__rb_bundle_value_N()` calls that reference a getter that was never inserted, so the bundle compiles and only fails at runtime with an unknown-function error naming an internal `__rb_bundle_value` symbol. Fix: return `Err(format!("cannot locate module '{name}' when inserting bundle getters"))` instead of `Ok(text.to_string())`.
+
+REVIEW VERDICT: FINDINGS 5

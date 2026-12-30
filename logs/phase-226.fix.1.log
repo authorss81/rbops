@@ -1,0 +1,3196 @@
+[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bundle.rs [90m[offset=500, limit=500][0m
+[0m→ [0mRead src/runtime.rs [90m[offset=1, limit=320][0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git status && git log --oneline -5
+On branch main
+Your branch is up to date with 'origin/main'.
+
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+	modified:   docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
+	new file:   phases/phase-226/REPORT.md
+	modified:   src/analyzer.rs
+	modified:   src/bundle.rs
+	modified:   src/bytecode/vm.rs
+	modified:   src/interpreter.rs
+	modified:   src/parser.rs
+	modified:   src/project.rs
+	modified:   src/runtime.rs
+	new file:   tests/phase_226_module_resolution_edge_test.rs
+
+no changes added to commit (use "git add" and/or "git commit -a")
+f50fc20 chore(release): bump patch v0.58.5 (phase-219)
+fdbd43f chore(audit): auto-acknowledge delivery commit(s) in unreviewed_work_ack_test
+9321857 rbops: phase-219 (2026-12-30T15:40:06Z)
+e71c81e resume phase-219: adopt preserved work
+3d9abb1 chore(release): bump patch v0.58.4 (phase-217)
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_226_module_resolution_edge_test.rs 
+[0m→ [0mRead src/parser.rs [90m[offset=700, limit=180][0m
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat && git diff src/parser.rs src/project.rs src/analyzer.rs src/interpreter.rs src/bytecode/vm.rs src/bundle.rs src/runtime.rs
+docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md           |   2 +-
+ phases/phase-226/REPORT.md                     |  54 ++++++
+ src/analyzer.rs                                |   2 +-
+ src/bundle.rs                                  | 147 ++++++++------
+ src/bytecode/vm.rs                             |  23 ++-
+ src/interpreter.rs                             |  34 ++--
+ src/parser.rs                                  |  22 +++
+ src/project.rs                                 |  22 ++-
+ src/runtime.rs                                 |  62 +++++-
+ tests/phase_226_module_resolution_edge_test.rs | 256 +++++++++++++++++++++++++
+ 10 files changed, 532 insertions(+), 92 deletions(-)
+diff --git a/src/analyzer.rs b/src/analyzer.rs
+index dadc83d..94c0370 100644
+--- a/src/analyzer.rs
++++ b/src/analyzer.rs
+@@ -3586,7 +3586,7 @@ fn resolve_module_effects(
+             return None;
+         }
+     };
+-    let body = crate::parser::module_body(&ast);
++    let body = crate::parser::module_body_named(&ast, name);
+     let mut module_declared = HashSet::new();
+     let mut module_imports = Vec::new();
+     collect_effect_scope(body, &mut module_declared, &mut module_imports);
+diff --git a/src/bundle.rs b/src/bundle.rs
+index 91cd331..aaf3879 100644
+--- a/src/bundle.rs
++++ b/src/bundle.rs
+@@ -857,6 +857,14 @@ impl Bundler<'_> {
+         relative.push(format!("src/{name}.redblue"));
+         relative.push(format!("modules/{name}.rb"));
+         relative.push(format!("src/{name}.rb"));
++        if let Some(snake) = crate::runtime::snake_case_module_name(name) {
++            relative.push(format!("modules/{snake}.rbl"));
++            relative.push(format!("src/{snake}.rbl"));
++            relative.push(format!("modules/{snake}.redblue"));
++            relative.push(format!("src/{snake}.redblue"));
++            relative.push(format!("modules/{snake}.rb"));
++            relative.push(format!("src/{snake}.rb"));
++        }
+         relative.push(format!("./modules/{name}"));
+         relative.push(name.to_string());
+ 
+@@ -886,44 +894,59 @@ fn inline_source(
+     edits: &Edits,
+ ) -> Result<String, String> {
+     let (mut rewritten, line_map) = apply_edits(source, edits);
+-    let getters = choose_bare_getters(program, &rewritten, emitted_name);
+-    let mut inlined = match program.statements.as_slice() {
+-        [] => wrap_module(emitted_name, &rewritten, &getters),
+-        [stmt] => match &stmt.statement {
+-            Statement::Module {
+-                name: declared, ..
+-            } if declared == name => {
+-                if emitted_name != name {
+-                    rewritten =
+-                        rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
+-                }
+-                let text = force_export_all(&rewritten, program, &line_map)?;
+-                if getters.is_empty() {
+-                    text
+-                } else {
+-                    insert_module_getters(&text, &getters)?
+-                }
+-            }
+-            Statement::Module {
+-                name: declared, ..
+-            } => {
+-                return Err(format!(
+-                    "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
+-                ))
+-            }
+-            _ => wrap_module(emitted_name, &rewritten, &getters),
+-        },
+-        _ => {
+-            let declares_module = program
+-                .statements
+-                .iter()
+-                .any(|stmt| matches!(stmt.statement, Statement::Module { .. }));
+-            if declares_module {
+-                return Err(format!(
+-                    "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
+-                ));
+-            }
+-            wrap_module(emitted_name, &rewritten, &getters)
++    let getters = choose_bare_getters(program, &rewritten, name, emitted_name);
++    let modules: Vec<&crate::parser::Stmt> = program
++        .statements
++        .iter()
++        .filter(|stmt| matches!(stmt.statement, Statement::Module { .. }))
++        .collect();
++    let mut inlined = if modules.is_empty() {
++        wrap_module(emitted_name, &rewritten, &getters)
++    } else {
++        let matching = modules.iter().copied().find(|stmt| {
++            matches!(
++                &stmt.statement,
++                Statement::Module { name: declared, .. } if declared == name
++            )
++        });
++        let target = matching.or_else(|| (modules.len() == 1).then(|| modules[0]));
++        let Some(stmt) = target else {
++            let declared = match &modules[0].statement {
++                Statement::Module { name, .. } => name.as_str(),
++                _ => unreachable!(),
++            };
++            return Err(format!(
++                "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
++            ));
++        };
++        let declared = match &stmt.statement {
++            Statement::Module { name, .. } => name.clone(),
++            _ => unreachable!(),
++        };
++        if declared != name {
++            return Err(format!(
++                "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
++            ));
++        }
++        if program.statements.iter().any(|stmt| {
++            !matches!(
++                stmt.statement,
++                Statement::Module { .. } | Statement::Import(_)
++            )
++        }) {
++            return Err(format!(
++                "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
++            ));
++        }
++        if emitted_name != name {
++            rewritten =
++                rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
++        }
++        let text = force_export_all(&rewritten, program, &line_map, name)?;
++        if getters.is_empty() {
++            text
++        } else {
++            insert_module_getters(&text, &getters, emitted_name)?
+         }
+     };
+     inlined.push_str(&bare_module_bindings(&getters, emitted_name));
+@@ -934,14 +957,14 @@ fn inline_source(
+ /// names in the importing program.
+ ///
+ /// Loading a module file binds those names directly into the importer
+-/// ([`crate::runtime::module_bindings`]), while a bundled file is emitted as a
++/// ([`crate::runtime::module_bindings_named`]), while a bundled file is emitted as a
+ /// `module ... end` declaration whose body is scoped and publishes only
+ /// `Name.member`. A `constant` is not listed: a module body's `constant`
+ /// already writes to the program's globals, so it is bound bare whether the
+ /// file is loaded or declared.
+-fn module_bare_names(program: &Program) -> Vec<String> {
++fn module_bare_names(program: &Program, name: &str) -> Vec<String> {
+     let mut names = Vec::new();
+-    for stmt in crate::parser::module_body(program) {
++    for stmt in crate::parser::module_body_named(program, name) {
+         match &stmt.statement {
+             Statement::Set { name, .. } => names.push(name.clone()),
+             Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+@@ -963,6 +986,7 @@ fn module_bare_names(program: &Program) -> Vec<String> {
+ fn choose_bare_getters(
+     program: &Program,
+     source: &str,
++    name: &str,
+     emitted_name: &str,
+ ) -> Vec<(String, String)> {
+     let mut used = identifiers_in(source);
+@@ -970,7 +994,7 @@ fn choose_bare_getters(
+     let mut seen = HashSet::new();
+     let mut getters = Vec::new();
+     let mut next = 0usize;
+-    for member in module_bare_names(program) {
++    for member in module_bare_names(program, name) {
+         if !seen.insert(member.clone()) {
+             continue;
+         }
+@@ -1007,17 +1031,22 @@ fn getter_block(getters: &[(String, String)]) -> String {
+ /// one that reads the whole body: either way the getters are members the export
+ /// covers. A declaration with no export falls back to just before its closing
+ /// `end`, which is the same place the widening put the one it added.
+-fn insert_module_getters(text: &str, getters: &[(String, String)]) -> Result<String, String> {
++fn insert_module_getters(
++    text: &str,
++    getters: &[(String, String)],
++    name: &str,
++) -> Result<String, String> {
+     let program = parse(text, Path::new("<bundle>"))?;
+-    let Some(module) = program
+-        .statements
+-        .iter()
+-        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
+-    else {
++    let Some(module) = program.statements.iter().find(|stmt| {
++        matches!(
++            &stmt.statement,
++            Statement::Module { name: declared, .. } if declared == name
++        )
++    }) else {
+         return Ok(text.to_string());
+     };
+     let mut lines: Vec<String> = source_lines(text).into_iter().map(str::to_string).collect();
+-    let last_export = crate::parser::module_body(&program)
++    let last_export = crate::parser::module_body_named(&program, name)
+         .iter()
+         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
+     if let Some(export) = last_export {
+@@ -1225,13 +1254,18 @@ fn wrap_module(name: &str, source: &str, getters: &[(String, String)]) -> String
+ /// loading a module file publishes every declaration it holds. Widening the
+ /// export is what makes a bundled module answer the same members as the file it
+ /// replaces.
+-fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Result<String, String> {
++fn force_export_all(
++    source: &str,
++    program: &Program,
++    line_map: &[usize],
++    name: &str,
++) -> Result<String, String> {
+     let mut lines: Vec<String> = source_lines(source)
+         .into_iter()
+         .map(str::to_string)
+         .collect();
+ 
+-    let last_export = crate::parser::module_body(program)
++    let last_export = crate::parser::module_body_named(program, name)
+         .iter()
+         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
+ 
+@@ -1245,11 +1279,12 @@ fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Resu
+                 lines[index] = replace_export_with_all(&lines[index], export.span.column)?;
+             }
+         }
+-    } else if let Some(module) = program
+-        .statements
+-        .iter()
+-        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
+-    {
++    } else if let Some(module) = program.statements.iter().find(|stmt| {
++        matches!(
++            &stmt.statement,
++            Statement::Module { name: declared, .. } if declared == name
++        )
++    }) {
+         let line = line_map
+             .get(module.span.end_line.saturating_sub(1))
+             .copied()
+diff --git a/src/bytecode/vm.rs b/src/bytecode/vm.rs
+index aac3d22..6592c03 100644
+--- a/src/bytecode/vm.rs
++++ b/src/bytecode/vm.rs
+@@ -920,6 +920,16 @@ fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec
+         format!("./modules/{name}"),
+         name.to_string(),
+     ]);
++    if let Some(snake) = crate::runtime::snake_case_module_name(name) {
++        paths.extend([
++            format!("modules/{snake}.rbl"),
++            format!("src/{snake}.rbl"),
++            format!("modules/{snake}.redblue"),
++            format!("src/{snake}.redblue"),
++            format!("modules/{snake}.rb"),
++            format!("src/{snake}.rb"),
++        ]);
++    }
+ 
+     paths
+         .into_iter()
+@@ -9566,12 +9576,13 @@ impl BytecodeVm {
+                 let _module_package_guard = crate::capability::enter_package(package_name, allowed);
+                 let chunk = Arc::new(compiled);
+                 self.record_chunk_invocation(&chunk);
+-                let published = parser::module_file_published_names(parser::module_body(&program));
++                let body = parser::module_body_named(&program, &name);
++                let published = parser::module_file_published_names(body);
+                 // A variable the export list leaves out stays inside the
+                 // module: its value is captured for the module's functions and
+                 // whatever the importer held under that name is put back.
+                 let mut private_variables: Vec<(String, Option<Value>, bool, bool)> = Vec::new();
+-                for member in parser::module_variable_names(parser::module_body(&program)) {
++                for member in parser::module_variable_names(body) {
+                     if published.iter().any(|exported| exported == &member)
+                         || private_variables
+                             .iter()
+@@ -9674,7 +9685,9 @@ impl BytecodeVm {
+                     }
+                 }
+                 let mut published_variables: Vec<(String, Value)> = Vec::new();
+-                for member in parser::module_variable_names(parser::module_body(&program)) {
++                for member in
++                    parser::module_variable_names(parser::module_body_named(&program, &name))
++                {
+                     if !published.iter().any(|exported| exported == &member)
+                         || functions.iter().any(|(declared, _)| declared == &member)
+                         || published_variables
+@@ -9766,7 +9779,7 @@ impl BytecodeVm {
+         let Some(program) = self.modules.get(module) else {
+             return false;
+         };
+-        crate::parser::module_private_names(crate::parser::module_body(program))
++        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
+             .iter()
+             .any(|private| private == member)
+     }
+@@ -10054,7 +10067,7 @@ impl BytecodeVm {
+             .map_err(|e| Error::Io(format!("Cannot load module '{path}': {e}")))?;
+         let tokens = Lexer::tokenize(&source)?;
+         let ast = parser::parse(tokens)?;
+-        let body = parser::module_body(&ast);
++        let body = parser::module_body_named(&ast, name);
+         if let Some(message) = parser::module_export_error(name, body) {
+             return Err(Error::Runtime(message, span));
+         }
+diff --git a/src/interpreter.rs b/src/interpreter.rs
+index 93564db..df85f12 100644
+--- a/src/interpreter.rs
++++ b/src/interpreter.rs
+@@ -1225,6 +1225,16 @@ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
+         format!("./modules/{name}"),
+         name.to_string(),
+     ]);
++    if let Some(snake) = crate::runtime::snake_case_module_name(name) {
++        paths.extend([
++            format!("modules/{snake}.rbl"),
++            format!("src/{snake}.rbl"),
++            format!("modules/{snake}.redblue"),
++            format!("src/{snake}.redblue"),
++            format!("modules/{snake}.rb"),
++            format!("src/{snake}.rb"),
++        ]);
++    }
+     paths
+ }
+ 
+@@ -1317,7 +1327,7 @@ pub(crate) fn module_bound_names(
+         return Vec::new();
+     };
+ 
+-    let body = redblue_parser::module_body(&ast);
++    let body = redblue_parser::module_body_named(&ast, name);
+     let published = redblue_parser::module_file_published_names(body);
+     redblue_parser::module_variable_names(body)
+         .into_iter()
+@@ -1347,10 +1357,10 @@ pub(crate) fn module_private_names_in(
+     let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
+         return Vec::new();
+     };
+-    redblue_parser::module_private_names(redblue_parser::module_body(&ast))
++    redblue_parser::module_private_names(redblue_parser::module_body_named(&ast, name))
+ }
+ 
+-/// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
++/// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings_named`]
+ /// reads them.
+ ///
+ /// It exists so a module's declarations bind through the same refusal as a
+@@ -2323,9 +2333,9 @@ impl Vm {
+         // rather than under a qualified name, so their ordinary binding is what
+         // the import contributes and what `.env` lists under the module.
+         if let Some(program) = self.context.modules.get(module) {
+-            for member in
+-                crate::parser::module_file_published_names(crate::parser::module_body(program))
+-            {
++            for member in crate::parser::module_file_published_names(
++                crate::parser::module_body_named(program, module),
++            ) {
+                 let qualified = qualified_member(module, &member);
+                 let value = if self.context.qualified_members.contains(&qualified) {
+                     self.globals.get(&qualified)
+@@ -2510,15 +2520,13 @@ impl Vm {
+             .map(|package| package.package.clone())
+             .unwrap_or_else(|| name.to_string());
+         let _module_package_guard = crate::capability::enter_package(package_name, allowed);
+-        if let Some(message) =
+-            crate::parser::module_export_error(name, crate::parser::module_body(&program))
+-        {
++        let body = crate::parser::module_body_named(&program, name);
++        if let Some(message) = crate::parser::module_export_error(name, body) {
+             self.importing.pop();
+             self.rollback_import();
+             return Err(Error::Runtime(message, span));
+         }
+-        let published =
+-            crate::parser::module_file_published_names(crate::parser::module_body(&program));
++        let published = crate::parser::module_file_published_names(body);
+         // The module's variables and functions live in a scope of the module's
+         // own. A listed variable is also bound into the importing program's
+         // globals; one left out of an explicit export list stays here, where the
+@@ -2536,7 +2544,7 @@ impl Vm {
+                 published: &published,
+                 private_constants: HashSet::new(),
+             };
+-            runtime::module_bindings(&program, &mut loader).err()
++            runtime::module_bindings_named(&program, Some(name), &mut loader).err()
+         };
+         self.importing.pop();
+ 
+@@ -2602,7 +2610,7 @@ impl Vm {
+         let Some(program) = self.context.modules.get(module) else {
+             return false;
+         };
+-        crate::parser::module_private_names(crate::parser::module_body(program))
++        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
+             .iter()
+             .any(|private| private == member)
+     }
+diff --git a/src/parser.rs b/src/parser.rs
+index e1d2f3c..8e513d2 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -775,6 +775,28 @@ pub fn module_body(program: &Program) -> &[Stmt] {
+     &program.statements
+ }
+ 
++/// The body of the declared module named `name` in a module file, even when
++/// the file holds leading `import` statements or other top-level modules.
++///
++/// A file that declares several modules is still one importable module file:
++/// `import <name>` selects the declaration that owns that name. When no
++/// declaration carries the name, the file keeps the single-module or bare-file
++/// behavior of [`module_body`].
++pub fn module_body_named<'a>(program: &'a Program, name: &str) -> &'a [Stmt] {
++    for stmt in &program.statements {
++        if let Statement::Module {
++            name: declared,
++            body,
++        } = &stmt.statement
++        {
++            if declared == name {
++                return body;
++            }
++        }
++    }
++    module_body(program)
++}
++
+ /// The names a module body's top-level statements declare: every `to`
+ /// function's, plus every `set`, `constant`, and name a multiple assignment
+ /// binds.
+diff --git a/src/project.rs b/src/project.rs
+index 82792cd..429ac90 100644
+--- a/src/project.rs
++++ b/src/project.rs
+@@ -121,10 +121,11 @@ fn has_test_root_marker(dir: &Path) -> bool {
+ /// package layout (`src/` or `tests/`) and the marker itself identifies a
+ /// Redblue package.
+ ///
+-/// A regular `rb.toml` carrying a top-level `[package]` table is an explicit
+-/// Redblue package descriptor, so it qualifies over the `src/`/`tests/` layout
+-/// regardless of the source extension — legacy `.rb` modules are valid Redblue
+-/// source (the package publishing path itself expects `src/<name>.rb`).
++/// A regular `rb.toml` carrying a top-level `[package]` or `[app]` table is an
++/// explicit Redblue package or application descriptor, so it qualifies over the
++/// `src/`/`tests/` layout regardless of the source extension — legacy `.rb`
++/// modules are valid Redblue source (the package publishing path itself expects
++/// `src/<name>.rb`).
+ ///
+ /// A bare `package.json` in an unrelated directory — a JavaScript or
+ /// TypeScript project with its own `src/`, say — is not a Redblue package and
+@@ -151,7 +152,8 @@ fn has_package_layout(dir: &Path) -> bool {
+ }
+ 
+ /// Whether `path` is a regular file whose `rb.toml` parses as TOML and carries
+-/// a top-level `[package]` table, the schema a Redblue package descriptor uses.
++/// a top-level `[package]` or `[app]` table, the schema a Redblue package or
++/// application descriptor uses.
+ fn has_redblue_toml_marker(path: &Path) -> bool {
+     if !is_regular_file(path) {
+         return false;
+@@ -163,10 +165,12 @@ fn has_redblue_toml_marker(path: &Path) -> bool {
+         return false;
+     };
+     match document.kind() {
+-        ValueKind::Record(fields) => matches!(
+-            fields.get("package").map(Value::kind),
+-            Some(ValueKind::Record(_))
+-        ),
++        ValueKind::Record(fields) => ["package", "app"].iter().any(|key| {
++            matches!(
++                fields.get(*key).map(Value::kind),
++                Some(ValueKind::Record(_))
++            )
++        }),
+         _ => false,
+     }
+ }
+diff --git a/src/runtime.rs b/src/runtime.rs
+index e1b740e..4ca7d6e 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -40,7 +40,7 @@ use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOpt
+ ///
+ /// The caller keeps the `Program` to remember that the module has already been
+ /// loaded, so a second `import` of the same name is a no-op rather than a second
+-/// binding of the same names. [`module_bindings`] reads the declarations out of
++/// binding of the same names. [`module_bindings_named`] reads the declarations out of
+ /// the same `Program`, so a module is read and parsed once however many names it
+ /// contributes.
+ ///
+@@ -60,10 +60,48 @@ pub fn module_program(path: &str, span: Span) -> Result<Program> {
+     crate::parser::Parser::new(tokens).parse()
+ }
+ 
++/// The snake_case spelling of a PascalCase module import name (`TodoCli` ->
++/// `todo_cli`), or `None` when the name has no uppercase letter.
++///
++/// Used only as a fallback when the exact-case module path does not exist, so
++/// an exact-case file always keeps precedence over its snake_case sibling.
++pub(crate) fn snake_case_module_name(name: &str) -> Option<String> {
++    let characters: Vec<char> = name.chars().collect();
++    let mut out = String::with_capacity(name.len() + 4);
++    let mut changed = false;
++    for (index, character) in characters.iter().copied().enumerate() {
++        if character.is_uppercase() {
++            changed = true;
++            if index > 0 {
++                let previous = characters[index - 1];
++                let next_is_lower = characters
++                    .get(index + 1)
++                    .is_some_and(|next| next.is_lowercase());
++                let boundary = previous.is_lowercase()
++                    || previous.is_numeric()
++                    || (previous.is_uppercase() && next_is_lower);
++                if boundary {
++                    out.push('_');
++                }
++            }
++            for lower in character.to_lowercase() {
++                out.push(lower);
++            }
++        } else {
++            out.push(character);
++        }
++    }
++    if changed {
++        Some(out)
++    } else {
++        None
++    }
++}
++
+ /// What running a module's declarations does to the importing program.
+ ///
+ /// Evaluation and binding are separate operations so the caller keeps its own
+-/// name resolution: [`module_bindings`] evaluates each declaration and hands
++/// name resolution: [`module_bindings_named`] evaluates each declaration and hands
+ /// the result to [`ModuleLoader::bind`], which refuses a second binding of a
+ /// constant exactly as the importing program's own `constant` would.
+ ///
+@@ -79,7 +117,7 @@ pub trait ModuleLoader {
+     /// Reports whether this loader would refuse a write of this name, without
+     /// writing anything.
+     ///
+-    /// [`module_bindings`] calls this for every target of a multiple assignment
++    /// [`module_bindings_named`] calls this for every target of a multiple assignment
+     /// before it binds any of them. That is what makes the statement atomic for
+     /// the loader by itself, not only when its caller happens to snapshot and
+     /// roll back the tables around the whole module.
+@@ -126,8 +164,18 @@ pub trait ModuleLoader {
+ /// [`ModuleLoader::bind_checked`], which cannot fail. A refusal therefore
+ /// leaves the loader unchanged, and the loader is atomic by itself rather than
+ /// only when its caller rolls the whole module back.
+-pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
+-    for stmt in crate::parser::module_body(program) {
++/// Binds a module file's declarations into `loader`; when the file declares
++/// several modules, `name` selects the declaration matching the imported name.
++pub fn module_bindings_named(
++    program: &Program,
++    name: Option<&str>,
++    loader: &mut impl ModuleLoader,
++) -> Result<()> {
++    let body = match name {
++        Some(name) => crate::parser::module_body_named(program, name),
++        None => crate::parser::module_body(program),
++    };
++    for stmt in body {
+         // Each declaration is bound as it is read, not collected and bound at
+         // the end: a module may read a name an earlier declaration of the same
+         // module bound, exactly as those statements would read it inline, and a
+@@ -228,7 +276,7 @@ mod module_binding_order_tests {
+             .expect("the module source should parse");
+ 
+         let mut loader = RecordingLoader::default();
+-        let error = module_bindings(&program, &mut loader)
++        let error = module_bindings_named(&program, None, &mut loader)
+             .expect_err("the loader refuses the constant target `a`");
+ 
+         assert!(matches!(error, Error::Runtime(_, _)));
+@@ -260,7 +308,7 @@ mod module_binding_order_tests {
+             allow_a: true,
+             ..RecordingLoader::default()
+         };
+-        module_bindings(&program, &mut loader)
++        module_bindings_named(&program, None, &mut loader)
+             .expect("checked targets should bind without the fallible `bind`");
+ 
+         assert_eq!(
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/interpreter.rs [90m[offset=1190, limit=180][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=880, limit=80][0m
+[0m→ [0mRead src/interpreter.rs [90m[offset=2280, limit=350][0m
+[0m→ [0mRead src/project.rs [90m[offset=1, limit=140][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bundle.rs [90m[offset=990, limit=340][0m
+[0m→ [0mRead src/analyzer.rs [90m[offset=3540, limit=100][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=9520, limit=240][0m
+[0m→ [0mRead src/bytecode/vm.rs [90m[offset=10020, limit=120][0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead phases/phase-226/REPORT.md 
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -R "module_body_named" -n src tests | head -50
+src/bundle.rs:967:    for stmt in crate::parser::module_body_named(program, name) {
+src/bundle.rs:1049:    let last_export = crate::parser::module_body_named(&program, name)
+src/bundle.rs:1268:    let last_export = crate::parser::module_body_named(program, name)
+src/parser.rs:785:pub fn module_body_named<'a>(program: &'a Program, name: &str) -> &'a [Stmt] {
+src/runtime.rs:175:        Some(name) => crate::parser::module_body_named(program, name),
+src/analyzer.rs:3589:    let body = crate::parser::module_body_named(&ast, name);
+src/interpreter.rs:1330:    let body = redblue_parser::module_body_named(&ast, name);
+src/interpreter.rs:1360:    redblue_parser::module_private_names(redblue_parser::module_body_named(&ast, name))
+src/interpreter.rs:2337:                crate::parser::module_body_named(program, module),
+src/interpreter.rs:2523:        let body = crate::parser::module_body_named(&program, name);
+src/interpreter.rs:2613:        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
+src/bytecode/vm.rs:9579:                let body = parser::module_body_named(&program, &name);
+src/bytecode/vm.rs:9689:                    parser::module_variable_names(parser::module_body_named(&program, &name))
+src/bytecode/vm.rs:9782:        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
+src/bytecode/vm.rs:10070:        let body = parser::module_body_named(&ast, name);
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -97,8 +97,75 @@
+         None
+     }
+ }
+ 
++/// The relative paths an `import` of `name` is looked for, in the one order
++/// every engine and the bundler uses.
++///
++/// The manifest's pinned path comes first, then the exact-case candidates under
++/// `modules/` and `src/` for each source extension, then the extensionless
++/// exact-case paths, and only after all of those the snake_case fallback files
++/// for a PascalCase import. Keeping the whole list in one place is what makes
++/// the tree-walker, the bytecode VM and the bundler select the same file when a
++/// root-level exact-case file and a snake_case sibling both exist.
++pub(crate) fn module_search_candidates(pinned: Option<&str>, name: &str) -> Vec<String> {
++    let mut paths = Vec::new();
++    if let Some(pinned) = pinned {
++        paths.push(pinned.to_string());
++    }
++    paths.extend([
++        format!("modules/{name}.rbl"),
++        format!("src/{name}.rbl"),
++        format!("modules/{name}.redblue"),
++        format!("src/{name}.redblue"),
++        format!("modules/{name}.rb"),
++        format!("src/{name}.rb"),
++        format!("./modules/{name}"),
++        name.to_string(),
++    ]);
++    if let Some(snake) = snake_case_module_name(name) {
++        paths.extend([
++            format!("modules/{snake}.rbl"),
++            format!("src/{snake}.rbl"),
++            format!("modules/{snake}.redblue"),
++            format!("src/{snake}.redblue"),
++            format!("modules/{snake}.rb"),
++            format!("src/{snake}.rb"),
++        ]);
++    }
++    paths
++}
++
++/// The declared module name in `program` that answers an import of `name`:
++/// the exact spelling when the file declares it, otherwise its snake_case
++/// fallback spelling.
++pub(crate) fn declared_module_name<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
++    let find = |candidate: &str| {
++        program.statements.iter().find_map(|stmt| match &stmt.statement {
++            Statement::Module {
++                name: declared, ..
++            } if declared == candidate => Some(declared.as_str()),
++            _ => None,
++        })
++    };
++    if let Some(found) = find(name) {
++        return Some(found);
++    }
++    let snake = snake_case_module_name(name)?;
++    find(&snake)
++}
++
++/// The body of the module an import of `name` selects from `program`.
++///
++/// A PascalCase import whose file declares the snake_case spelling selects that
++/// declaration, including when the file declares several sibling modules. With
++/// no declaration matching either spelling this falls back to
++/// [`crate::parser::module_body`].
++pub fn module_body_for<'a>(program: &'a Program, name: &str) -> &'a [Stmt] {
++    let declared = declared_module_name(program, name).unwrap_or(name);
++    crate::parser::module_body_named(program, declared)
++}
++
+ /// What running a module's declarations does to the importing program.
+ ///
+ /// Evaluation and binding are separate operations so the caller keeps its own
+ /// name resolution: [`module_bindings_named`] evaluates each declaration and hands
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -846,30 +846,9 @@
+     /// or `None` when no file is there.
+     fn resolve(&mut self, name: &str) -> Result<Option<String>, String> {
+         let pinned = self.pins.module(name).map_err(|error| error.to_string())?;
+ 
+-        let mut relative = Vec::new();
+-        if let Some(pinned) = pinned {
+-            relative.push(pinned);
+-        }
+-        relative.push(format!("modules/{name}.rbl"));
+-        relative.push(format!("src/{name}.rbl"));
+-        relative.push(format!("modules/{name}.redblue"));
+-        relative.push(format!("src/{name}.redblue"));
+-        relative.push(format!("modules/{name}.rb"));
+-        relative.push(format!("src/{name}.rb"));
+-        if let Some(snake) = crate::runtime::snake_case_module_name(name) {
+-            relative.push(format!("modules/{snake}.rbl"));
+-            relative.push(format!("src/{snake}.rbl"));
+-            relative.push(format!("modules/{snake}.redblue"));
+-            relative.push(format!("src/{snake}.redblue"));
+-            relative.push(format!("modules/{snake}.rb"));
+-            relative.push(format!("src/{snake}.rb"));
+-        }
+-        relative.push(format!("./modules/{name}"));
+-        relative.push(name.to_string());
+-
+-        Ok(relative
++        Ok(crate::runtime::module_search_candidates(pinned.as_deref(), name)
+             .into_iter()
+             .map(|path| vfs::rooted(self.root, &path))
+             .find(|path| vfs::is_file(path)))
+     }
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -905,34 +905,9 @@
+ /// is the text a filesystem is asked about. On `wasm32-unknown-unknown` the
+ /// filesystem is a map from path text to bytes, so a `std::fs` probe here would
+ /// compile, pass every native test, and find no module there at all.
+ fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec<String> {
+-    let mut paths: Vec<String> = Vec::new();
+-    if let Some(pinned) = pinned {
+-        paths.push(pinned.to_string());
+-    }
+-    paths.extend([
+-        format!("modules/{name}.rbl"),
+-        format!("src/{name}.rbl"),
+-        format!("modules/{name}.redblue"),
+-        format!("src/{name}.redblue"),
+-        format!("modules/{name}.rb"),
+-        format!("src/{name}.rb"),
+-        format!("./modules/{name}"),
+-        name.to_string(),
+-    ]);
+-    if let Some(snake) = crate::runtime::snake_case_module_name(name) {
+-        paths.extend([
+-            format!("modules/{snake}.rbl"),
+-            format!("src/{snake}.rbl"),
+-            format!("modules/{snake}.redblue"),
+-            format!("src/{snake}.redblue"),
+-            format!("modules/{snake}.rb"),
+-            format!("src/{snake}.rb"),
+-        ]);
+-    }
+-
+-    paths
++    crate::runtime::module_search_candidates(pinned, name)
+         .into_iter()
+         .map(|path| crate::vfs::rooted(root, &path))
+         .collect()
+ }
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -1210,33 +1210,9 @@
+ /// carries. Each of them is asked once per program rather than once per import,
+ /// which is both the honest reading of "one manifest per program" and the only
+ /// way the three agree about a program run from anywhere but its own directory.
+ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
+-    let mut paths = Vec::new();
+-    if let Some(pinned) = pinned {
+-        paths.push(pinned);
+-    }
+-    paths.extend([
+-        format!("modules/{name}.rbl"),
+-        format!("src/{name}.rbl"),
+-        format!("modules/{name}.redblue"),
+-        format!("src/{name}.redblue"),
+-        format!("modules/{name}.rb"),
+-        format!("src/{name}.rb"),
+-        format!("./modules/{name}"),
+-        name.to_string(),
+-    ]);
+-    if let Some(snake) = crate::runtime::snake_case_module_name(name) {
+-        paths.extend([
+-            format!("modules/{snake}.rbl"),
+-            format!("src/{snake}.rbl"),
+-            format!("modules/{snake}.redblue"),
+-            format!("src/{snake}.redblue"),
+-            format!("modules/{snake}.rb"),
+-            format!("src/{snake}.rb"),
+-        ]);
+-    }
+-    paths
++    crate::runtime::module_search_candidates(pinned.as_deref(), name)
+ }
+ 
+ /// The file the module `name` resolves to under `root`, reading `pinned` first,
+ /// or `None` when no path is there.
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -881,12 +881,14 @@
+         .collect();
+     let mut inlined = if modules.is_empty() {
+         wrap_module(emitted_name, &rewritten, &getters)
+     } else {
++        let effective = crate::runtime::declared_module_name(program, name);
+         let matching = modules.iter().copied().find(|stmt| {
+             matches!(
+                 &stmt.statement,
+-                Statement::Module { name: declared, .. } if declared == name
++                Statement::Module { name: declared, .. }
++                    if effective == Some(declared.as_str())
+             )
+         });
+         let target = matching.or_else(|| (modules.len() == 1).then(|| modules[0]));
+         let Some(stmt) = target else {
+@@ -901,9 +903,9 @@
+         let declared = match &stmt.statement {
+             Statement::Module { name, .. } => name.clone(),
+             _ => unreachable!(),
+         };
+-        if declared != name {
++        if effective != Some(declared.as_str()) {
+             return Err(format!(
+                 "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
+             ));
+         }
+
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -238,9 +238,9 @@
+     name: Option<&str>,
+     loader: &mut impl ModuleLoader,
+ ) -> Result<()> {
+     let body = match name {
+-        Some(name) => crate::parser::module_body_named(program, name),
++        Some(name) => module_body_for(program, name),
+         None => crate::parser::module_body(program),
+     };
+     for stmt in body {
+         // Each declaration is bound as it is read, not collected and bound at
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -944,9 +944,9 @@
+ /// already writes to the program's globals, so it is bound bare whether the
+ /// file is loaded or declared.
+ fn module_bare_names(program: &Program, name: &str) -> Vec<String> {
+     let mut names = Vec::new();
+-    for stmt in crate::parser::module_body_named(program, name) {
++    for stmt in crate::runtime::module_body_for(program, name) {
+         match &stmt.statement {
+             Statement::Set { name, .. } => names.push(name.clone()),
+             Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+             _ => {}
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -1017,18 +1017,20 @@
+     getters: &[(String, String)],
+     name: &str,
+ ) -> Result<String, String> {
+     let program = parse(text, Path::new("<bundle>"))?;
++    let effective = crate::runtime::declared_module_name(&program, name);
+     let Some(module) = program.statements.iter().find(|stmt| {
+         matches!(
+             &stmt.statement,
+-            Statement::Module { name: declared, .. } if declared == name
++            Statement::Module { name: declared, .. }
++                if effective == Some(declared.as_str())
+         )
+     }) else {
+         return Ok(text.to_string());
+     };
+     let mut lines: Vec<String> = source_lines(text).into_iter().map(str::to_string).collect();
+-    let last_export = crate::parser::module_body_named(&program, name)
++    let last_export = crate::runtime::module_body_for(&program, name)
+         .iter()
+         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
+     if let Some(export) = last_export {
+         if let Some(index) = export.span.line.checked_sub(1) {
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -1247,9 +1247,9 @@
+         .into_iter()
+         .map(str::to_string)
+         .collect();
+ 
+-    let last_export = crate::parser::module_body_named(program, name)
++    let last_export = crate::runtime::module_body_for(program, name)
+         .iter()
+         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
+ 
+     if let Some(export) = last_export {
+
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -1261,14 +1261,38 @@
+             if index < lines.len() {
+                 lines[index] = replace_export_with_all(&lines[index], export.span.column)?;
+             }
+         }
+-    } else if let Some(module) = program.statements.iter().find(|stmt| {
+-        matches!(
+-            &stmt.statement,
+-            Statement::Module { name: declared, .. } if declared == name
+-        )
+-    }) {
++    } else if {
++        let effective = crate::runtime::declared_module_name(program, name);
++        let found = program.statements.iter().find(|stmt| {
++            matches!(
++                &stmt.statement,
++                Statement::Module { name: declared, .. }
++                    if effective == Some(declared.as_str())
++            )
++        });
++        found
++    }
++        .is_some_and(|module| {
++            let line = line_map
++                .get(module.span.end_line.saturating_sub(1))
++                .copied()
++                .unwrap_or(module.span.end_line);
++            if let Some(index) = line.checked_sub(1) {
++                if index <= lines.len() {
++                    return insert_export_all_before_end(&mut lines, index, module.span.end_column)
++                        .is_ok();
++                }
++            }
++            false
++        })
++    {
++        // The export insertion above handled the declaration.
++    }
++    if false {
++        let module = program.statements[0];
++        let _ = module;
+         let line = line_map
+             .get(module.span.end_line.saturating_sub(1))
+             .copied()
+             .unwrap_or(module.span.end_line);
+
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/bundle.rs [90m[offset=1235, limit=110][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -1261,46 +1261,26 @@
+             if index < lines.len() {
+                 lines[index] = replace_export_with_all(&lines[index], export.span.column)?;
+             }
+         }
+-    } else if {
++    } else {
+         let effective = crate::runtime::declared_module_name(program, name);
+-        let found = program.statements.iter().find(|stmt| {
++        if let Some(module) = program.statements.iter().find(|stmt| {
+             matches!(
+                 &stmt.statement,
+                 Statement::Module { name: declared, .. }
+                     if effective == Some(declared.as_str())
+             )
+-        });
+-        found
+-    }
+-        .is_some_and(|module| {
++        }) {
+             let line = line_map
+                 .get(module.span.end_line.saturating_sub(1))
+                 .copied()
+                 .unwrap_or(module.span.end_line);
+             if let Some(index) = line.checked_sub(1) {
+                 if index <= lines.len() {
+-                    return insert_export_all_before_end(&mut lines, index, module.span.end_column)
+-                        .is_ok();
++                    insert_export_all_before_end(&mut lines, index, module.span.end_column)?;
+                 }
+             }
+-            false
+-        })
+-    {
+-        // The export insertion above handled the declaration.
+-    }
+-    if false {
+-        let module = program.statements[0];
+-        let _ = module;
+-        let line = line_map
+-            .get(module.span.end_line.saturating_sub(1))
+-            .copied()
+-            .unwrap_or(module.span.end_line);
+-        if let Some(index) = line.checked_sub(1) {
+-            if index <= lines.len() {
+-                insert_export_all_before_end(&mut lines, index, module.span.end_column)?;
+-            }
+         }
+     }
+ 
+     let mut text = lines.join("\n");
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -1302,9 +1302,9 @@
+     let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
+         return Vec::new();
+     };
+ 
+-    let body = redblue_parser::module_body_named(&ast, name);
++    let body = crate::runtime::module_body_for(&ast, name);
+     let published = redblue_parser::module_file_published_names(body);
+     redblue_parser::module_variable_names(body)
+         .into_iter()
+         .filter(|name| published.iter().any(|member| member == name))
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -9550,9 +9550,9 @@
+                     .unwrap_or_else(|| name.clone());
+                 let _module_package_guard = crate::capability::enter_package(package_name, allowed);
+                 let chunk = Arc::new(compiled);
+                 self.record_chunk_invocation(&chunk);
+-                let body = parser::module_body_named(&program, &name);
++                let body = crate::runtime::module_body_for(&program, &name);
+                 let published = parser::module_file_published_names(body);
+                 // A variable the export list leaves out stays inside the
+                 // module: its value is captured for the module's functions and
+                 // whatever the importer held under that name is put back.
+
+[0m← [0mEdit src/analyzer.rs
+Index: src/analyzer.rs
+===================================================================
+--- src/analyzer.rs
++++ src/analyzer.rs
+@@ -3585,9 +3585,9 @@
+             visiting.remove(name);
+             return None;
+         }
+     };
+-    let body = crate::parser::module_body_named(&ast, name);
++    let body = crate::runtime::module_body_for(&ast, name);
+     let mut module_declared = HashSet::new();
+     let mut module_imports = Vec::new();
+     collect_effect_scope(body, &mut module_declared, &mut module_imports);
+     let imports = resolve_import_bindings(
+
+[0m← [0mEdit src/project.rs
+Index: src/project.rs
+===================================================================
+--- src/project.rs
++++ src/project.rs
+@@ -56,16 +56,17 @@
+ 
+ /// The root a test file belongs to.
+ ///
+ /// Test-file root discovery recognizes the nearest `redblue.manifest` or the
+-/// nearest Redblue package root: a directory carrying a regular `rb.toml` with
+-/// a top-level `[package]` table beside a `src/` or `tests/` directory, or a
+-/// regular `package.json` beside a `src/` or `tests/` directory holding Redblue
+-/// `.rbl`/`.redblue` source. Packages published by the registry carry that
+-/// marker beside `src/` and `tests/` instead of `redblue.manifest`; walking
+-/// past the package root to an enclosing checkout's manifest would make the
+-/// test's `import <name>` look under `tests/`. A manifest at the same directory
+-/// still takes precedence and is validated by [`check_project_root`].
++/// nearest Redblue package or application root: a directory carrying a regular
++/// `rb.toml` with a top-level `[package]` or `[app]` table beside a `src/` or
++/// `tests/` directory, or a regular `package.json` beside a `src/` or `tests/`
++/// directory holding Redblue `.rbl`/`.redblue` source. Packages and applications
++/// published by the registry carry that marker beside `src/` and `tests/`
++/// instead of `redblue.manifest`; walking past the root to an enclosing
++/// checkout's manifest would make the test's `import <name>` look under
++/// `tests/`. A manifest at the same directory still takes precedence and is
++/// validated by [`check_project_root`].
+ pub fn find_test_root(start: &Path) -> Option<PathBuf> {
+     walk_up(start, has_test_root_marker)
+ }
+ 
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -1332,9 +1332,9 @@
+     };
+     let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
+         return Vec::new();
+     };
+-    redblue_parser::module_private_names(redblue_parser::module_body_named(&ast, name))
++    redblue_parser::module_private_names(crate::runtime::module_body_for(&ast, name))
+ }
+ 
+ /// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings_named`]
+ /// reads them.
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -9659,11 +9659,11 @@
+                         self.constants.remove(&member);
+                     }
+                 }
+                 let mut published_variables: Vec<(String, Value)> = Vec::new();
+-                for member in
+-                    parser::module_variable_names(parser::module_body_named(&program, &name))
+-                {
++                for member in parser::module_variable_names(
++                    crate::runtime::module_body_for(&program, &name),
++                ) {
+                     if !published.iter().any(|exported| exported == &member)
+                         || functions.iter().any(|(declared, _)| declared == &member)
+                         || published_variables
+                             .iter()
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -2309,9 +2309,9 @@
+         // rather than under a qualified name, so their ordinary binding is what
+         // the import contributes and what `.env` lists under the module.
+         if let Some(program) = self.context.modules.get(module) {
+             for member in crate::parser::module_file_published_names(
+-                crate::parser::module_body_named(program, module),
++                crate::runtime::module_body_for(program, module),
+             ) {
+                 let qualified = qualified_member(module, &member);
+                 let value = if self.context.qualified_members.contains(&qualified) {
+                     self.globals.get(&qualified)
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -9753,9 +9753,9 @@
+     fn member_is_private(&self, module: &str, member: &str) -> bool {
+         let Some(program) = self.modules.get(module) else {
+             return false;
+         };
+-        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
++        crate::parser::module_private_names(crate::runtime::module_body_for(program, module))
+             .iter()
+             .any(|private| private == member)
+     }
+ 
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -2495,9 +2495,9 @@
+             .as_ref()
+             .map(|package| package.package.clone())
+             .unwrap_or_else(|| name.to_string());
+         let _module_package_guard = crate::capability::enter_package(package_name, allowed);
+-        let body = crate::parser::module_body_named(&program, name);
++        let body = crate::runtime::module_body_for(&program, name);
+         if let Some(message) = crate::parser::module_export_error(name, body) {
+             self.importing.pop();
+             self.rollback_import();
+             return Err(Error::Runtime(message, span));
+
+[0m← [0mEdit src/bytecode/vm.rs
+Index: src/bytecode/vm.rs
+===================================================================
+--- src/bytecode/vm.rs
++++ src/bytecode/vm.rs
+@@ -10041,9 +10041,9 @@
+         let source = crate::vfs::read_to_string(path)
+             .map_err(|e| Error::Io(format!("Cannot load module '{path}': {e}")))?;
+         let tokens = Lexer::tokenize(&source)?;
+         let ast = parser::parse(tokens)?;
+-        let body = parser::module_body_named(&ast, name);
++        let body = crate::runtime::module_body_for(&ast, name);
+         if let Some(message) = parser::module_export_error(name, body) {
+             return Err(Error::Runtime(message, span));
+         }
+         let functions: Vec<ModuleFunction> = body
+
+[0m← [0mEdit src/interpreter.rs
+Index: src/interpreter.rs
+===================================================================
+--- src/interpreter.rs
++++ src/interpreter.rs
+@@ -2585,9 +2585,9 @@
+     fn member_is_private(&self, module: &str, member: &str) -> bool {
+         let Some(program) = self.context.modules.get(module) else {
+             return false;
+         };
+-        crate::parser::module_private_names(crate::parser::module_body_named(program, module))
++        crate::parser::module_private_names(crate::runtime::module_body_for(program, module))
+             .iter()
+             .any(|private| private == member)
+     }
+ 
+
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit tests/phase_226_module_resolution_edge_test.rs
+Index: tests/phase_226_module_resolution_edge_test.rs
+===================================================================
+--- tests/phase_226_module_resolution_edge_test.rs
++++ tests/phase_226_module_resolution_edge_test.rs
+@@ -218,8 +218,136 @@
+     );
+ }
+ 
+ #[test]
++fn edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module() {
++    let dir = scratch_dir("pascal-snake-two-modules");
++    write(
++        &dir.join("src/todo_cli.rb"),
++        "module helper_module\n\
++         \x20   to helper()\n\
++         \x20       give back 1\n\
++         \x20   end\n\
++         \x20   export all\n\
++         end\n\
++         \n\
++         module todo_cli\n\
++         \x20   set answer to 42\n\
++         \x20   to value()\n\
++         \x20       give back answer\n\
++         \x20   end\n\
++         \x20   export all\n\
++         end\n",
++    );
++
++    assert_eq!(
++        analyzed_both_engines("import TodoCli\nTodoCli.value()", &dir),
++        number(42.0),
++        "a snake_case file with several modules must bind the selected declaration"
++    );
++}
++
++#[test]
++fn edge_bundler_inlines_snake_case_module_for_pascal_case_import() {
++    let dir = scratch_dir("bundle-pascal-snake");
++    write(
++        &dir.join("src/todo_cli.rb"),
++        "module todo_cli\n\
++         \x20   set answer to 42\n\
++         \x20   to value()\n\
++         \x20       give back answer\n\
++         \x20   end\n\
++         \x20   export all\n\
++         end\n",
++    );
++    let entry = dir.join("main.rbl");
++    write(&entry, "import TodoCli\nTodoCli.value()\n");
++
++    let bundled = redblue::bundle::bundle_source(&entry)
++        .expect("a PascalCase import should bundle its snake_case module file");
++    fs::remove_dir_all(dir.join("src")).expect("source module directory should be removable");
++
++    assert_eq!(
++        both_engines(&bundled, &dir).expect("bundled snake_case module should run on both engines"),
++        number(42.0),
++        "bundling must accept a snake_case declaration for a PascalCase import"
++    );
++}
++
++#[test]
++fn edge_bundler_inlines_selected_module_from_multi_module_file() {
++    let dir = scratch_dir("bundle-multi-module");
++    write(
++        &dir.join("modules/gui_scroll_list.rbl"),
++        "module helper_module\n\
++         \x20   to unused()\n\
++         \x20       give back 0\n\
++         \x20   end\n\
++         \x20   export unused\n\
++         end\n\
++         \n\
++         module gui_scroll_list\n\
++         \x20   to viewport()\n\
++         \x20       give back 9\n\
++         \x20   end\n\
++         \x20   export viewport\n\
++         end\n",
++    );
++    let entry = dir.join("main.rbl");
++    write(&entry, "import gui_scroll_list as sl\nsl.viewport()\n");
++
++    let bundled = redblue::bundle::bundle_source(&entry)
++        .expect("a multi-module file should bundle its matching declaration");
++    fs::remove_dir_all(dir.join("modules")).expect("source module directory should be removable");
++
++    assert_eq!(
++        both_engines(&bundled, &dir).expect("bundled multi-module file should run on both engines"),
++        number(9.0),
++        "bundling must select the matching declaration from a multi-module file"
++    );
++}
++
++#[test]
++fn edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere() {
++    let dir = scratch_dir("exact-root-precedence");
++    write(
++        &dir.join("TodoCli"),
++        "module TodoCli\n\
++         \x20   to answer()\n\
++         \x20       give back 7\n\
++         \x20   end\n\
++         \x20   export all\n\
++         end\n",
++    );
++    write(
++        &dir.join("src/todo_cli.rb"),
++        "module todo_cli\n\
++         \x20   to answer()\n\
++         \x20       give back 42\n\
++         \x20   end\n\
++         \x20   export all\n\
++         end\n",
++    );
++    let entry = dir.join("main.rbl");
++    write(&entry, "import TodoCli\nTodoCli.answer()\n");
++
++    assert_eq!(
++        analyzed_both_engines("import TodoCli\nTodoCli.answer()", &dir),
++        number(7.0),
++        "the root-level exact-case file must win over the snake_case fallback on both engines"
++    );
++    let bundled =
++        redblue::bundle::bundle_source(&entry).expect("root-level exact-case module should bundle");
++    fs::remove_file(dir.join("TodoCli")).expect("root-level module should be removable");
++    fs::remove_dir_all(dir.join("src")).expect("snake module directory should be removable");
++    assert_eq!(
++        both_engines(&bundled, &dir).expect("bundled exact module should run on both engines"),
++        number(7.0),
++        "the bundler must select the same exact-case file the engines select"
++    );
++}
++
++#[test]
+ fn edge_missing_module_and_private_helper_fail_cleanly_on_both_engines() {
+     let dir = scratch_dir("failure-edges");
+     match both_engines("import MissingThing\n1", &dir) {
+         Err(Error::Runtime(message, _)) => assert!(
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && grep -n "fn visit\|read_to_string\|Path::new" src/bundle.rs | head -30
+69:    let source = bundle_source(Path::new(entry))?;
+96:    let text = vfs::read_to_string(&entry_text)
+100:    let root = entry.parent().unwrap_or_else(|| Path::new("."));
+102:        Path::new(".")
+348:    fn visit(&mut self, name: &str, batch: &mut Vec<Inlined>) -> Result<String, String> {
+477:        let source = vfs::read_to_string(path)
+479:        let program = parse(&source, Path::new(path))?;
+1020:    let program = parse(text, Path::new("<bundle>"))?;
+1545:        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo test --test phase_226_module_resolution_edge_test
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 12.11s
+[1m[92m     Running[0m tests/phase_226_module_resolution_edge_test.rs (target/debug/build/redblue/38e7c6ec0e9cd301/out/phase_226_module_resolution_edge_test-38e7c6ec0e9cd301)
+
+running 9 tests
+test edge_bundler_inlines_selected_module_from_multi_module_file ... ok
+test edge_bundler_inlines_declared_module_after_leading_import ... ok
+test edge_imported_file_with_leading_import_and_matching_module_exposes_exports ... ok
+test edge_app_toml_and_manifest_are_recognized_test_roots ... ok
+test edge_bundler_inlines_snake_case_module_for_pascal_case_import ... FAILED
+test edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere ... ok
+test edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module ... ok
+test edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines ... ok
+test edge_missing_module_and_private_helper_fail_cleanly_on_both_engines ... ok
+
+failures:
+
+---- edge_bundler_inlines_snake_case_module_for_pascal_case_import stdout ----
+
+thread 'edge_bundler_inlines_snake_case_module_for_pascal_case_import' (58275) panicked at tests/phase_226_module_resolution_edge_test.rs:270:38:
+bundled snake_case module should run on both engines: Runtime("Cannot find module 'TodoCli'", Span { line: 11, column: 1, end_line: 11, end_column: 1 })
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::result::unwrap_failed::unwrap_failed_inner
+   3: core::result::unwrap_failed::<redblue::error::Error>
+   4: <core::result::Result<redblue::value::Value, redblue::error::Error>>::expect
+   5: phase_226_module_resolution_edge_test::edge_bundler_inlines_snake_case_module_for_pascal_case_import
+   6: phase_226_module_resolution_edge_test::edge_bundler_inlines_snake_case_module_for_pascal_case_import::{closure#0}
+   7: <phase_226_module_resolution_edge_test::edge_bundler_inlines_snake_case_module_for_pascal_case_import::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+
+
+failures:
+    edge_bundler_inlines_snake_case_module_for_pascal_case_import
+
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[91merror[0m: test failed, to rerun pass `--test phase_226_module_resolution_edge_test`
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/bundle.rs
+Index: src/bundle.rs
+===================================================================
+--- src/bundle.rs
++++ src/bundle.rs
+@@ -920,9 +920,9 @@
+             return Err(format!(
+                 "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
+             ));
+         }
+-        if emitted_name != name {
++        if declared != emitted_name {
+             rewritten =
+                 rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
+         }
+         let text = force_export_all(&rewritten, program, &line_map, name)?;
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo test --test phase_226_module_resolution_edge_test
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 12.18s
+[1m[92m     Running[0m tests/phase_226_module_resolution_edge_test.rs (target/debug/build/redblue/38e7c6ec0e9cd301/out/phase_226_module_resolution_edge_test-38e7c6ec0e9cd301)
+
+running 9 tests
+test edge_bundler_inlines_selected_module_from_multi_module_file ... ok
+test edge_bundler_inlines_declared_module_after_leading_import ... ok
+test edge_bundler_inlines_snake_case_module_for_pascal_case_import ... ok
+test edge_app_toml_and_manifest_are_recognized_test_roots ... ok
+test edge_imported_file_with_leading_import_and_matching_module_exposes_exports ... ok
+test edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere ... ok
+test edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines ... ok
+test edge_missing_module_and_private_helper_fail_cleanly_on_both_engines ... ok
+test edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --lib && cargo test --test phase_226_module_resolution_edge_test && cargo test --test phase_218_module_resolution_visibility_test && cargo test --test bundle_test && cargo test --test module_system_test
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 14.63s
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 15.42s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/cf7cc1010e3f585b/out/redblue-cf7cc1010e3f585b)
+
+running 1161 tests
+test analyzer::tests::a_bound_name_is_readable_by_the_next_program ... ok
+test analyzer::tests::edge_a_name_the_session_bound_can_be_assigned_again ... ok
+test analyzer::tests::edge_a_name_the_session_never_bound_is_still_unknown ... ok
+test analyzer::tests::edge_a_standalone_program_may_still_bind_underscore ... ok
+test analyzer::tests::edge_a_session_refuses_underscore_even_before_it_is_bound ... ok
+test analyzer::tests::edge_module_metadata_does_not_leak_between_programs ... ok
+test analyzer::tests::edge_a_session_keeps_module_privacy_across_lines ... ok
+test analyzer::tests::edge_object_metadata_does_not_leak_between_programs ... ok
+test analyzer::tests::edge_the_underscore_binding_cannot_be_assigned ... ok
+test analyzer::tests::two_programs_of_one_session_both_pass ... ok
+test bigint::tests::edge_division_and_modulo_by_zero_are_refused ... ok
+test bigint::tests::arithmetic_and_division_match_hand_computed_values ... ok
+test bigint::tests::edge_parse_and_display_round_trip_boundaries ... ok
+test analyzer::tests::edge_an_in_memory_program_is_not_refused_by_the_import_directory_language ... ok
+test bigint::tests::edge_results_past_the_limb_cap_are_refused ... ok
+test bootstrap::tests::a_stage_two_refusal_keeps_its_kind_and_position ... ok
+test bootstrap::tests::an_empty_compiler_is_refused_by_the_rollback_path_too ... ok
+test bootstrap::tests::a_stage_two_that_is_not_the_fixed_point_ships_nothing ... ok
+test bootstrap::tests::edge_the_fixed_point_comparison_names_the_offset_that_differs ... ok
+test build::tests::artifact_metadata_names_the_container_format_it_is_written_in ... ok
+test build::tests::classify_aot_emit_emits_compiled_machine_code ... ok
+test build::tests::classify_aot_emit_falls_back_only_on_unsupported_subset_errors ... ok
+test build::tests::classify_native_run_surfaces_loader_errors_and_replays_user_failures ... ok
+test build::tests::edge_aot_payload_round_trips_and_rejects_malformed_bytes ... ok
+test build::tests::edge_artifact_metadata_marks_a_host_artifact_as_a_native_executable ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_root_with_control_characters ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_source_with_control_characters ... ok
+test build::tests::edge_default_output_path_keeps_the_source_directory_and_its_own_extension ... ok
+test build::tests::edge_embedded_source_cap_rejects_oversized_source_and_metadata ... ok
+test build::tests::edge_embedded_trailer_rejects_truncated_or_corrupted_tails ... ok
+test build::tests::edge_host_triple_for_names_every_platform_env_segment ... ok
+test build::tests::edge_host_triple_names_the_c_library_this_binary_was_linked_against ... ok
+test bootstrap::tests::a_stage_two_that_is_the_fixed_point_is_written ... ok
+test bootstrap::tests::a_stage_two_run_restores_the_arguments_it_published ... ok
+test build::tests::edge_no_embed_source_flag_disables_source_embedding_and_rejects_repeats ... ok
+test build::tests::edge_make_executable_adds_execute_bits_without_widening_the_mode ... ok
+test build::tests::edge_parse_build_args_refuses_a_dash_leading_target_value ... ok
+test build::tests::edge_parse_build_args_refuses_a_missing_or_empty_output_value ... ok
+test build::tests::edge_parse_build_args_refuses_a_second_positional ... ok
+test build::tests::edge_parse_build_args_refuses_an_unknown_flag ... ok
+test build::tests::edge_parse_build_args_refuses_conflicting_and_repeated_flags ... ok
+test build::tests::edge_resolve_target_accepts_a_platform_alias_on_a_differently_hosted_platform ... ok
+test build::tests::edge_resolve_target_is_case_insensitive_for_canonical_triples ... ok
+test build::tests::edge_resolve_target_refuses_an_unknown_triple_listing_the_supported_targets ... ok
+test build::tests::edge_resolve_target_produces_the_aliased_target_when_it_is_the_host ... ok
+test build::tests::edge_resolve_target_refuses_wasm_and_names_the_missing_backend ... ok
+test build::tests::edge_source_text_metadata_round_trips_backslash_crlf_and_unicode ... ok
+test build::tests::embedded_trailer_round_trips_and_keeps_the_executable_image ... ok
+test build::tests::parse_build_args_accepts_native_flag_and_rejects_repeats ... ok
+test build::tests::parse_build_args_honours_the_option_terminator ... ok
+test build::tests::host_triples_puts_the_current_host_first_and_lists_every_known_triple ... ok
+test build::tests::resolve_target_accepts_the_host_and_every_alias_for_it ... ok
+test build::tests::resolve_target_maps_every_platform_alias_to_its_canonical_triple ... ok
+test bootstrap::tests::edge_a_stage_two_run_that_writes_no_bytecode_is_refused ... ok
+test bundle::tests::edge_bundle_circular_import_is_an_error ... ok
+test bundle::tests::edge_bundle_missing_module_is_an_error ... ok
+test bytecode::format::native_study_tests::edge_native_study_empty_source_compiles_to_an_empty_chunk ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_foreign_magic ... ok
+test bundle::tests::edge_bundle_module_declared_after_import_is_an_ordering_error ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_truncated_chunk ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_an_unknown_future_bytecode_version ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_unknown_tags_are_refused ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_nested_past_limit_is_refused ... ok
+test bytecode::format::native_study_tests::native_study_pins_the_bytecode_surface_a_backend_would_consume ... ok
+test bytecode::jit::tests::edge_aot_live_list_relocation_patches_loaded_root_pointer ... ok
+test bytecode::jit::tests::edge_aot_live_list_relocation_recycles_dynamic_float_slots ... ok
+test bytecode::jit::tests::edge_aot_load_rejects_oversized_machine_code_before_relocating ... ok
+test bytecode::jit::tests::edge_inlined_callee_dropped_parameter_reload_is_refused ... ok
+test bytecode::jit::tests::edge_osr_region_rejects_value_defined_before_entry_block ... ok
+test bytecode::sra::tests::edge_sra_conflicting_planned_actions_are_rejected ... ok
+test bytecode::sra::tests::edge_sra_loop_exit_action_rejects_plan ... ok
+test bytecode::vm::buffered_output_limit_tests::edge_buffered_output_limit_accepts_exact_fit_and_refuses_overflow ... ok
+done
+test bytecode::vm::cycle_collector_tests::a_run_reclaims_a_cycle_after_its_binding_is_reassigned ... ok
+done
+test bytecode::vm::cycle_collector_tests::edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end ... ok
+test bundle::tests::edge_bundle_deep_import_chain_is_an_error ... ok
+test bytecode::vm::explicit_limits_tests::edge_a_fiber_handle_from_another_vm_is_refused ... ok
+test bytecode::vm::explicit_limits_tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope ... ok
+test bytecode::vm::cycle_collector_tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths_bytecode ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_cancelled_reduce_stops_ordered_merge_bytecode ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_child_panic_is_clean_in_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_live_worker_cap_is_enforced_through_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_spawn_failure_is_clean_in_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_with_limits_and_depth_normalizes_zero_call_depth ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order_in_bytecode ... ok
+test bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_body_local_set_stays_in_the_turn_scope ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_variable_write_stays_in_the_turn_scope ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_closure_captures_the_turn ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_multiple_assignment_rolls_back_a_body_local_target ... ok
+test bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites ... ok
+test bytecode::vm::osr_restore_tests::edge_restore_osr_loop_iterations_recreates_missing_entry ... ok
+test bytecode::vm::globals_only_loop_tests::core_user_bindings_keep_a_name_that_full_treats_as_a_builtin ... ok
+test capability::tests::edge_a_bare_flag_grants_every_path ... ok
+test capability::tests::edge_a_granted_root_is_the_root_itself_and_its_children ... ok
+test capability::tests::edge_allow_env_alone_engages_a_deny_by_default_sandbox ... ok
+test capability::tests::edge_an_unknown_capability_flag_is_refused ... ok
+test bytecode::vm::sra_store_target_tests::edge_sra_materializes_into_a_local_store_target_and_stays_inactive ... ok
+test bytecode::vm::osr_restore_tests::edge_osr_error_preserves_native_bindings_and_constants ... ok
+test capability::tests::edge_empty_sandbox_denies_every_capability ... ok
+test capability::tests::edge_enter_function_package_ambient_shadows_outer_package_scope ... ok
+test capability::tests::edge_enter_function_package_fast_path_skips_ambient_scope_when_stack_empty ... ok
+test capability::tests::edge_builtin_registry_has_no_duplicate_or_overlapping_names ... ok
+test capability::tests::edge_lone_net_grant_leaves_files_denied_and_allows_net ... ok
+test capability::tests::edge_logging_destination_needs_write_under_a_read_only_sandbox ... ok
+test capability::tests::edge_reset_package_scopes_invalidates_live_guards_fail_closed ... ok
+test capability::tests::edge_path_same_file_checks_both_arguments_under_a_scoped_read ... ok
+test capability::tests::edge_scoped_read_rejects_a_parent_dir_escape ... ok
+test capability::tests::edge_unresolvable_real_path_denial_names_the_capability ... ok
+test capability::tests::edge_every_effectful_builtin_is_guarded_or_allowlisted ... ok
+test channel::tests::edge_cancelled_wait_is_distinct_from_an_ordinary_runtime_failure ... ok
+test capability::tests::edge_scoped_root_refuses_a_symlink_that_leaves_it ... ok
+test channel::tests::edge_bounded_channel_blocks_sender_until_receive_frees_a_slot ... ok
+test channel::tests::edge_channel_buffer_byte_budget_refuses_large_payloads_and_frees_on_receive ... ok
+test bundle::tests::edge_bundle_max_depth_chain_to_a_stdlib_tail_bundles ... ok
+test channel::tests::edge_channel_byte_budget_terminates_on_cyclic_module_scope ... ok
+test channel::tests::edge_channel_capacity_bounds_are_enforced ... ok
+test channel::tests::edge_channel_byte_budget_accounts_for_module_scope_once_and_traverses_values ... ok
+test channel::tests::edge_channel_program_caps_the_number_of_live_channels ... ok
+test channel::tests::edge_channel_byte_budget_accounts_for_closure_captured_scopes ... ok
+test channel::tests::edge_channel_state_drop_releases_program_budget ... ok
+test channel::tests::edge_collection_worker_reservation_intersects_the_live_worker_budget ... ok
+test channel::tests::edge_closed_channel_drains_buffered_items_before_reporting_closed ... ok
+test channel::tests::edge_close_wakes_a_blocked_sender_with_closed_error ... ok
+test channel::tests::edge_ordinary_record_with_hidden_looking_field_is_not_a_handle ... ok
+test channel::tests::edge_forged_and_foreign_channel_handles_are_refused ... ok
+test channel::tests::edge_planned_collection_reservation_leaves_last_slot_untouched ... ok
+test channel::tests::edge_parallel_scope_enforces_live_worker_cap_and_releases_slots ... ok
+test channel::tests::edge_user_crafted_marker_name_record_displays_its_fields ... ok
+test channel::tests::edge_program_channel_byte_budget_is_aggregate_and_frees_on_receive ... ok
+test debugger::tests::hidden_this_type_binding_is_not_a_frame_binding ... ok
+test decimal::tests::addition_is_exact_where_f64_is_not ... ok
+test decimal::tests::compare_is_exact_across_scales ... ok
+test decimal::tests::display_keeps_the_written_scale ... ok
+test decimal::tests::edge_arithmetic_refuses_overflow_and_scale_overflow ... ok
+test decimal::tests::edge_compare_does_not_overflow_when_scales_differ_widely ... ok
+test decimal::tests::edge_cross_scale_arithmetic_cancels_before_alignment_overflow ... ok
+test decimal::tests::edge_division_of_large_representable_quotients_does_not_overflow ... ok
+test decimal::tests::edge_division_rounds_half_away_from_zero_and_refuses_zero ... ok
+test decimal::tests::edge_parse_rejects_empty_pointless_and_too_long_text ... ok
+test decimal::tests::edge_negative_minimum_is_representable_as_text_and_quotient ... ok
+test decimal::tests::edge_remainder_is_exact_and_handles_the_minimum ... ok
+test decimal::tests::edge_product_normalizes_before_refusing_the_scale ... ok
+test decimal::tests::parsing_normalizes_trailing_zeros ... ok
+test decimal::tests::edge_sum_all_cancels_before_checking_the_mantissa_range ... ok
+test dialect::tests::edge_every_dialect_is_named_once_and_parses_back_to_itself ... ok
+test dialect::tests::edge_every_keyword_has_a_spelling_in_every_dialect ... ok
+test channel::tests::edge_unbounded_channel_buffer_is_capped ... ok
+test channel::tests::edge_channel_byte_budget_refuses_oversized_single_payload_and_honors_exact_boundary ... ok
+test doc_link_tests::edge_private_intra_doc_link_is_rejected ... ok
+test doc_link_tests::edge_document_with_no_links_is_accepted ... ok
+test doc_link_tests::edge_unresolved_intra_doc_link_is_rejected ... ok
+test doc_server::tests::edge_answer_read_error_names_a_transport_failure ... ok
+test doc_server::tests::edge_answer_read_error_omits_the_body_for_a_head_request ... ok
+test doc_server::tests::edge_doc_files_reports_an_unreadable_directory ... ok
+test doc_link_tests::edge_single_public_intra_doc_link_is_accepted ... ok
+test doc_link_tests::edge_private_item_link_requires_document_private_items ... ok
+test doc_server::tests::edge_doc_tree_does_not_mark_a_doc_free_deep_directory_as_truncated ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_file_cap ... ok
+test doc_server::tests::edge_excluded_paths_are_not_listed_documentation ... ok
+test doc_server::tests::edge_open_doc_example_refuses_a_non_regular_file ... ok
+test doc_server::tests::edge_open_doc_example_rejects_a_fifo_swapped_after_the_walk ... ok
+test doc_server::tests::edge_read_line_capped_bounds_an_overlong_invalid_utf8_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_of_an_overlong_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_when_a_timeout_interrupts_the_line ... ok
+test doc_server::tests::edge_read_line_capped_refuses_an_expired_request_deadline ... ok
+test doc_server::tests::edge_read_request_head_refuses_an_overlong_header_line ... ok
+test doc_server::tests::edge_read_request_head_refuses_more_headers_than_the_cap ... ok
+test doc_server::tests::edge_request_timeout_is_answered_with_a_408 ... ok
+test doc_server::tests::edge_skipped_deep_directory_budget_exhaustion_is_truncated ... ok
+test doc_server::tests::edge_skipped_deep_directory_that_cannot_be_read_is_truncated ... ok
+test doc_server::tests::edge_unreadable_request_line_is_answered_with_a_400 ... ok
+test doc_server::tests::read_line_capped_accepts_a_line_before_the_deadline ... ok
+test ffi::tests::edge_a_non_finite_number_is_refused_for_float_and_accepted_for_double ... ok
+test ffi::tests::edge_a_refusal_quotes_at_most_a_short_prefix_of_a_long_signature ... ok
+test ffi::tests::edge_a_signature_parses_and_normalises_its_spelling ... ok
+test ffi::tests::edge_a_signature_with_too_many_parameters_is_refused ... ok
+test ffi::tests::edge_a_thousand_parameter_signature_is_refused_at_the_bound ... ok
+test ffi::tests::edge_a_void_parameter_is_refused ... ok
+test ffi::tests::edge_an_empty_signature_is_refused_with_a_shape_to_write ... ok
+test ffi::tests::edge_an_identifier_rule_matches_c ... ok
+test doc_server::tests::edge_doc_tree_shares_one_probe_budget_across_deep_directories ... ok
+test ffi::tests::edge_the_quote_of_a_non_ascii_signature_stays_valid_text ... ok
+test fiber::tests::edge_fiber_handle_is_scoped_to_its_vm ... ok
+test fiber::tests::edge_fiber_id_allocation_refuses_exhaustion_instead_of_reusing_id ... ok
+test fiber::tests::edge_finished_fiber_tombstones_survive_lookups_until_evicted ... ok
+test fiber::tests::edge_finished_tombstone_eviction_releases_its_marker_mapping ... ok
+test fiber::tests::edge_forged_fiber_handle_records_are_refused ... ok
+test fiber::tests::edge_mutating_a_marker_field_cannot_retarget_a_handle ... ok
+test formats::tests::edge_archive_refuses_an_entry_name_with_a_nul ... ok
+test formats::tests::edge_archive_round_trips_a_non_utf8_entry_as_bytes ... ok
+test formats::tests::edge_csv_refuses_a_row_with_no_cells ... ok
+test formats::tests::edge_tar_refuses_a_non_utf8_entry_name ... ok
+test formats::tests::edge_tar_refuses_a_truncated_archive ... ok
+test formats::tests::edge_tar_refuses_an_entry_larger_than_its_size_field ... ok
+test formats::tests::edge_toml_refuses_a_table_defined_twice ... ok
+test formats::tests::edge_toml_refuses_an_array_of_tables_over_a_value_array ... ok
+test formats::tests::edge_toml_refuses_an_integer_a_number_cannot_hold_exactly ... ok
+test formats::tests::edge_toml_refuses_time_only_and_single_digit_dates_as_dates ... ok
+test formats::tests::edge_zip_reads_a_cp437_name_when_utf8_is_unset ... ok
+test formats::tests::edge_zip_refuses_a_corrupted_stored_entry ... ok
+test formats::tests::edge_zip_refuses_a_local_offset_past_the_archive ... ok
+test formats::tests::edge_zip_refuses_an_entry_name_longer_than_its_field ... ok
+test formats::tests::edge_zip_refuses_an_unsupported_compression_method_by_name ... ok
+test interpreter::tests::edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end ... ok
+test interpreter::tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence ... ok
+test interpreter::tests::edge_a_fiber_handle_from_another_vm_is_refused ... ok
+test ffi::tests::edge_the_handle_registry_is_bounded_and_reuses_closed_slots ... ok
+test interpreter::tests::edge_a_give_back_inside_two_loops_returns_the_outer_answer ... ok
+test interpreter::tests::edge_a_give_back_with_a_failing_expression_is_reported_at_the_call ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_entry_scan_budget ... ok
+test interpreter::tests::edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function ... ok
+test interpreter::tests::edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked ... ok
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok
+test interpreter::tests::edge_a_return_in_either_branch_leaves_the_trailing_return_unreached ... ok
+test interpreter::tests::edge_a_return_with_a_failing_expression_inside_a_loop_is_reported ... ok
+test interpreter::tests::edge_a_valueless_return_from_a_repeat_loop_answers_nothing ... ok
+test interpreter::tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope ... ok
+test interpreter::tests::edge_observing_bindings_restarts_the_frame_base ... ok
+test interpreter::tests::edge_explicit_limits_normalize_zero_call_depth_for_stack_and_vm ... ok
+test interpreter::tests::edge_parallel_child_panic_is_clean_in_the_tree_walking_engine ... ok
+test interpreter::tests::edge_parallel_live_worker_cap_is_enforced_through_the_tree_walking_engine ... ok
+test interpreter::tests::edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight ... ok
+test interpreter::tests::edge_parallel_cancelled_reduce_stops_ordered_merge ... ok
+test interpreter::tests::edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths ... ok
+test interpreter::tests::edge_parallel_spawn_failure_is_clean_in_the_tree_walking_engine ... ok
+test intrusive::tests::edge_empty_payload_still_has_a_header ... ok
+test intrusive::tests::edge_make_mut_copies_when_an_external_weak_handle_exists ... ok
+test intrusive::tests::edge_weak_handle_does_not_keep_the_payload_alive ... ok
+test intrusive::tests::make_mut_copies_when_shared_and_writes_in_place_when_unique ... ok
+test lexer::tests::test_bare_dollar_is_still_a_lexer_error ... ok
+test lexer::tests::test_hello_world ... ok
+test lexer::tests::test_keywords ... ok
+test interpreter::tests::edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order ... ok
+test lexer::tests::test_last_value_is_one_identifier ... ok
+test lexer::tests::test_last_value_name_does_not_swallow_a_suffix ... ok
+test lexer::tests::test_numbers ... ok
+test logging::tests::a_known_instant_is_formatted_in_utc_to_the_millisecond ... ok
+test logging::tests::edge_a_pre_epoch_host_clock_reaches_the_timestamp_formatter ... ok
+test logging::tests::edge_an_instant_past_chronos_range_means_no_timestamp ... ok
+test logging::tests::edge_a_pre_epoch_instant_keeps_its_timestamp ... ok
+test logging::tests::edge_no_clock_means_a_record_without_a_timestamp ... ok
+test manifest::tests::an_empty_lockfile_path_is_refused_as_missing_not_escaping ... ok
+test matrix::tests::dense_kernels_match_scalar_baselines ... ok
+test manifest::tests::a_lock_digest_that_cannot_be_verified_is_refused ... ok
+test matrix::tests::edge_dense_kernels_propagate_nan_and_handle_empty_or_single_elements ... ok
+test matrix::tests::edge_contiguous_kernels_refuse_non_contiguous_layouts ... ok
+test matrix::tests::edge_matmul_work_limit_allows_the_exact_threshold ... ok
+test matrix::tests::edge_matrix_builtin_rejects_nan_elements_cleanly ... ok
+test package::tests::edge_advisory_malformed_version_and_affected_fields_are_refused ... ok
+test package::tests::edge_advisory_non_text_typed_fields_are_refused ... ok
+test package::tests::edge_current_project_root_refuses_marker_only_directory_without_manifest ... ok
+test package::tests::edge_tree_reports_declared_dependency_missing_from_resolution ... ok
+test package::tests::edge_typosquat_exact_name_case_variants_are_not_distance_zero_refusals ... ok
+test parallel::tests::edge_chunk_output_bytes_counts_newline_and_clamps ... ok
+test matrix::tests::edge_matmul_work_limit_refuses_one_step_over ... ok
+test parallel::tests::edge_chunk_output_gate_abort_wakes_waiters ... ok
+test parallel::tests::edge_chunk_output_gate_caps_aggregate_bytes_in_chunk_order ... ok
+test parallel::tests::edge_chunk_output_gate_release_refunds_merge_slot ... ok
+test parallel::tests::edge_chunk_output_gate_release_refunds_only_the_active_chunk ... ok
+test parallel::tests::edge_chunk_step_allowance_handles_tiny_remaining_budget ... ok
+test parallel::tests::edge_chunk_step_allowance_window_inherits_consumption_across_items ... ok
+test parallel::tests::edge_chunk_step_allowances_partition_the_remaining_budget ... ok
+test parallel::tests::edge_chunk_step_start_carries_consumed_budget_forward ... ok
+test parallel::tests::edge_collection_call_rejects_a_non_function_callback ... ok
+test parallel::tests::edge_collection_plan_failure_refuses_exhausted_worker_budget ... ok
+test parallel::tests::edge_collection_reservation_matches_actual_spawned_os_threads ... ok
+test parallel::tests::edge_collection_work_budget_caps_aggregate_speculation_across_threads ... ok
+test parallel::tests::edge_chunk_output_gate_child_forwards_to_the_enclosing_budget ... ok
+test parallel::tests::edge_limit_discriminants_classify_without_matching_the_message ... ok
+test parallel::tests::edge_ordered_merge_chunk0_spawn_failure_aborts_gate_without_starting_pool ... ok
+test parallel::tests::edge_ordered_merge_stop_delivers_no_later_chunks ... ok
+test parallel::tests::edge_ordered_merge_stop_preserves_worker_failure ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_propagates_callback_error ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_reports_task_panic ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_spawns_nothing_and_respects_stop ... ok
+test parallel::tests::edge_output_budget_accepts_exact_limit_and_stays_full ... ok
+test parallel::tests::edge_output_budget_error_is_clean ... ok
+test parallel::tests::edge_output_bytes_of_counts_unicode_and_empty_lines ... ok
+test parallel::tests::edge_parallel_parses_empty_and_refuses_non_functions ... ok
+test parallel::tests::edge_parallel_rejects_more_than_the_child_limit ... ok
+test parallel::tests::edge_plan_collection_sequential_reserves_no_worker_slots ... ok
+test parallel::tests::edge_shared_step_budget_charges_exactly_to_the_limit_across_threads ... ok
+test parallel::tests::edge_work_stealing_ordered_single_worker_runs_chunks_in_order ... ok
+test parallel::tests::output_byte_accounting_clamps_every_boundary ... ok
+test parser::tests::a_literal_parses_in_both_forms_with_the_body_it_was_written_with ... ok
+test parser::tests::edge_a_block_whole_on_one_line_is_already_closed ... ok
+test parser::tests::edge_a_duplicate_multiple_assignment_name_points_at_the_repeat ... ok
+test parser::tests::edge_a_post_test_loop_is_closed_by_its_until_and_not_by_an_end ... ok
+
+[lines 300-1150 of 1504 cut (132 KB); full output saved to /home/runner/.local/share/opencode/shell/56acabdc982f04b491d8911805f6806e1fa12cbc/sh_2c8097edc001JNWGepYhh55VwP.out]
+
+test statistics::tests::edge_median_and_percentile_stay_finite_at_the_extremes ... ok
+test statistics::tests::edge_percentile_refuses_a_rank_outside_zero_to_one_hundred ... ok
+test statistics::tests::edge_statistics_refuse_a_non_finite_value_that_reaches_them ... ok
+test statistics::tests::edge_statistics_refuse_an_empty_list ... ok
+test statistics::tests::mean_and_median_agree_with_hand_computation ... ok
+test statistics::tests::mode_answers_every_tie_in_ascending_order ... ok
+test statistics::tests::percentile_interpolates_between_ranks ... ok
+test statistics::tests::type_mismatch_is_a_runtime_error_naming_the_item ... ok
+test statistics::tests::variance_and_deviation_are_the_population_forms ... ok
+test stream::tests::edge_a_handle_prints_as_a_debugging_record_with_its_random_serial ... ok
+test stream::tests::edge_a_reader_serial_is_not_derivable_from_its_id ... ok
+test stream::tests::edge_open_at_the_bound_refuses_before_touching_the_file ... ok
+test stream::tests::edge_reset_releases_every_reader_the_program_held ... ok
+test stream::tests::edge_the_finished_list_is_bounded ... ok
+test stream::tests::edge_the_oldest_finished_reader_is_forgotten_past_the_bound ... ok
+test stream::tests::edge_the_reader_registry_is_bounded_and_never_reuses_an_id ... ok
+test suggest::tests::edge_a_single_candidate_is_accepted_or_rejected_on_its_merits ... ok
+test suggest::tests::edge_a_tie_is_broken_the_same_way_every_time ... ok
+test suggest::tests::edge_no_candidate_is_too_close ... ok
+test suggest::tests::edge_the_nearest_of_several_is_chosen ... ok
+test suggest::tests::test_a_transposition_costs_one ... ok
+test suggest::tests::test_the_message_half_reads_as_a_sentence ... ok
+test update_dispatch_tests::edge_update_dispatch_ignores_package_marker_only_directory ... ok
+test update_dispatch_tests::edge_update_dispatch_preserves_upgrade_alias_outside_projects ... ok
+test update_dispatch_tests::edge_update_dispatch_refuses_bare_separator_and_missing_flag_values ... ok
+test scheduler::tests::edge_run_io_batch_times_out_without_parking_forever ... ok
+test upgrade::tests::edge_apply_release_installs_from_a_github_asset_digest ... ok
+test upgrade::tests::edge_apply_release_installs_a_local_release ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_a_checksum ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_the_host_asset ... ok
+test upgrade::tests::edge_check_with_explicit_version_reports_that_release ... ok
+test upgrade::tests::edge_download_budget_is_not_the_metadata_budget ... ok
+test upgrade::tests::edge_cache_refresh_preserves_the_notice_throttle ... ok
+test upgrade::tests::edge_explicit_version_installs_even_when_not_newer ... ok
+test upgrade::tests::edge_failed_update_check_is_negatively_cached ... ok
+test upgrade::tests::edge_read_capped_rejects_declared_and_actual_oversize ... ok
+test upgrade::tests::edge_release_metadata_body_past_the_cap_is_refused ... ok
+test upgrade::tests::edge_successful_update_check_records_latest ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending ... ok
+test value::cycle_registry_tests::edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass ... ok
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... ok
+test value::cycle_registry_tests::edge_a_thread_candidate_is_consumed_by_its_own_collection ... ok
+test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
+test value::cycle_registry_tests::edge_another_threads_collection_does_not_clear_this_threads_candidate ... ok
+test value::cycle_registry_tests::edge_busy_bounded_step_preserves_dead_buffer_for_next_step ... ok
+test value::cycle_registry_tests::edge_busy_step_preserves_deferred_obligation_until_end_of_run ... ok
+test upgrade::tests::edge_failed_check_does_not_rearm_the_notice_throttle ... ok
+test value::cycle_registry_tests::edge_cache_frame_snapshot_deep_list_tears_down_iteratively ... ok
+test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
+test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
+test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
+test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
+test value::cycle_registry_tests::edge_cycle_through_cache_frame_snapshot_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
+test value::cycle_registry_tests::edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step ... ok
+test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
+test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
+test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
+test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
+test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
+test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
+test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
+test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
+test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+test value::representation_invariants_tests::edge_heap_pointer_encoding_rejects_unaligned_and_oversized_addresses ... ok
+test value::representation_invariants_tests::edge_heap_value_crosses_threads_with_shared_node ... ok
+test value::representation_invariants_tests::edge_high_heap_addresses_use_the_indirect_side_table_without_panicking ... ok
+test value::representation_invariants_tests::edge_indirect_heap_slot_reuse_rebinds_the_lookup_to_the_new_node ... ok
+test value::representation_invariants_tests::edge_indirect_heap_values_round_trip_and_release_their_slot ... ok
+test value::representation_invariants_tests::edge_inline_scalars_have_no_node_identity ... ok
+test value::representation_invariants_tests::edge_value_identity_requires_a_heap_allocation ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test window::tests::edge_normalize_event_accepts_text_fields_with_inline_scalar_coordinates ... ok
+test window::tests::edge_normalize_event_rejects_inline_scalar_text_fields_by_type_name ... ok
+test window::tests::failure_missing_event_field_differs_from_present_inline_scalar ... ok
+test value::module_scope_tests::edge_module_scope_attaches_beyond_128_containers_without_stack_growth ... ok
+test runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 1161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.65s
+
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.08s
+[1m[92m     Running[0m tests/phase_226_module_resolution_edge_test.rs (target/debug/build/redblue/38e7c6ec0e9cd301/out/phase_226_module_resolution_edge_test-38e7c6ec0e9cd301)
+
+running 9 tests
+test edge_bundler_inlines_selected_module_from_multi_module_file ... ok
+test edge_bundler_inlines_declared_module_after_leading_import ... ok
+test edge_bundler_inlines_snake_case_module_for_pascal_case_import ... ok
+test edge_imported_file_with_leading_import_and_matching_module_exposes_exports ... ok
+test edge_app_toml_and_manifest_are_recognized_test_roots ... ok
+test edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere ... ok
+test edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module ... ok
+test edge_missing_module_and_private_helper_fail_cleanly_on_both_engines ... ok
+test edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.63s
+[1m[92m     Running[0m tests/phase_218_module_resolution_visibility_test.rs (target/debug/build/redblue/489ff67625008b40/out/phase_218_module_resolution_visibility_test-489ff67625008b40)
+
+running 66 tests
+21
+7
+31
+21
+31
+7
+test edge_bundler_prefers_modules_rbl_over_src_rbl ... ok
+21
+31
+7
+test edge_bundler_embeds_src_rb_module_when_modules_is_absent ... ok
+test edge_bundler_embeds_src_redblue_module_when_modules_is_absent ... ok
+test edge_bundler_embeds_src_module_when_modules_is_absent ... ok
+test edge_declared_module_function_reads_later_hidden_set_on_both_engines ... ok
+test edge_declared_module_functions_reach_later_private_helpers_on_both_engines ... ok
+test edge_bundler_prefers_src_rbl_over_modules_rb_stub ... ok
+test edge_bundler_prefers_src_rbl_over_modules_redblue ... ok
+test edge_declared_module_property_does_not_shadow_bound_record_on_both_engines ... ok
+test edge_declared_module_property_missing_member_answers_nothing_on_both_engines ... ok
+test edge_declared_module_property_reads_exported_value_through_alias_on_both_engines ... ok
+test edge_explicit_nothing_restored_after_failed_multiple_assignment_on_both_engines ... ok
+test edge_explicit_nothing_restored_after_failed_import_on_both_engines ... ok
+test edge_explicit_export_unlisted_helper_reaches_later_unlisted_sibling_on_both_engines ... ok
+test edge_deeply_nested_src_tree_is_bounded_and_falls_back_cleanly ... ok
+test edge_find_project_root_and_bare_rb_test_resolve_package_marker_root ... ok
+test edge_exported_shared_dag_attaches_module_scope_without_exponential_walk ... ok
+test edge_import_placeholder_still_resolves_declared_module_property_on_both_engines ... ok
+test edge_explicit_nothing_shadows_declared_module_property_on_both_engines ... ok
+test edge_explicit_nothing_survives_fiber_fork_and_snapshot_on_both_engines ... ok
+test edge_missing_module_import_is_an_error_on_both_engines ... ok
+test edge_local_shadowing_module_name_in_property_read_on_both_engines ... ok
+test edge_missing_module_is_refused_cleanly_on_both_engines ... ok
+test edge_module_file_property_refuses_private_member_through_alias_on_both_engines ... ok
+test edge_module_function_scope_equality_matches_scope_identity ... ok
+test edge_module_function_groupby_hash_agrees_with_equality_on_both_engines ... ok
+test edge_module_list_held_function_literal_gains_module_scope_on_both_engines ... ok
+test edge_module_file_container_export_reaches_later_sibling_on_both_engines ... ok
+test edge_module_container_held_declared_helper_reaches_later_sibling_on_both_engines ... ok
+test edge_module_resolves_from_src_rb_on_both_engines ... ok
+test edge_module_functions_reach_later_sibling_helpers_on_both_engines ... ok
+test edge_module_resolves_from_src_redblue_on_both_engines ... ok
+test edge_module_member_property_through_alias_on_both_engines ... ok
+test edge_module_top_level_set_can_call_declared_helper_on_both_engines ... ok
+test edge_modules_redblue_is_outranked_by_src_rbl ... ok
+test edge_native_declared_module_property_read_falls_back_to_bytecode ... ok
+test edge_nested_package_marker_root_beats_enclosing_manifest ... ok
+test edge_package_json_beside_ruby_rb_source_is_not_a_package_root ... ok
+test edge_package_json_beside_symlinked_rbl_source_is_a_package_root ... ok
+test edge_package_json_with_only_tests_source_is_a_package_root ... ok
+test edge_package_command_refuses_marker_only_directory_without_manifest ... ok
+test edge_package_marker_that_is_not_a_regular_file_is_refused ... ok
+test edge_nested_declared_module_keeps_inner_scope_when_reexported_on_both_engines ... ok
+test edge_property_receiver_flag_is_scoped_to_module_and_import_names ... ok
+test edge_private_helper_in_declared_module_is_not_exported ... ok
+test edge_rb_toml_bom_package_header_is_accepted ... ok
+test edge_rb_toml_multiline_string_package_is_not_a_marker ... ok
+test edge_rb_toml_non_utf8_marker_is_refused_without_panicking ... ok
+test edge_rb_toml_package_header_with_trailing_comment_is_accepted ... ok
+test edge_rb_toml_package_with_legacy_rb_source_is_a_package_root ... ok
+test edge_package_src_module_resolves_for_explicit_test_file_on_both_engines ... ok
+test edge_same_directory_manifest_takes_precedence_over_package_marker ... ok
+test edge_rbl_module_outranks_rb_path_stub_on_both_engines ... ok
+test edge_src_rbl_module_outranks_src_rb_sibling_on_both_engines ... ok
+test edge_returned_module_helper_keeps_sibling_scope_on_both_engines ... ok
+test edge_src_redblue_module_outranks_modules_rb_stub_for_engines_and_bundler ... ok
+test edge_stage2_agrees_on_variable_receiver_property_read ... ok
+test edge_stage2_agrees_on_import_alias_property_reads_with_later_module ... ok
+test edge_stage2_agrees_on_nested_property_and_member_read_chain ... ok
+test edge_module_scope_attaches_beyond_128_containers_on_both_engines ... ok
+test edge_unbound_existing_module_alias_property_errors_on_both_engines ... ok
+test edge_test_root_ignores_intermediate_unrelated_package_marker ... ok
+test edge_unbound_import_receiver_property_errors_instead_of_answering_nothing_on_both_engines ... ok
+test edge_unbound_declared_module_receiver_property_errors_on_both_engines ... ok
+test edge_unrelated_js_package_with_src_does_not_shadow_enclosing_manifest ... ok
+test edge_stage2_refuses_malformed_property_read_with_a_clean_error ... ok
+
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.73s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.53s
+[1m[92m     Running[0m tests/bundle_test.rs (target/debug/build/redblue/ded8ecdeea64e5a4/out/bundle_test-ded8ecdeea64e5a4)
+
+running 41 tests
+test edge_bundle_bare_module_file_is_wrapped ... ok
+test bundle_runs_identically_with_sibling_modules_removed ... ok
+test edge_bundle_bare_set_name_that_looks_like_a_getter_is_preserved ... ok
+test bundle_can_emit_runnable_bytecode ... ok
+test edge_bundle_conditional_module_without_a_file_names_the_ordering_error ... ok
+test edge_bundle_circular_import_fails_cleanly ... ok
+test edge_bundle_bytecode_preserves_a_module_files_bare_set_and_constant_names ... ok
+test edge_bundle_conditional_then_unconditional_import_runs_the_body_once ... ok
+test edge_bundle_embedded_declaration_wins_over_a_sibling_file ... ok
+test edge_bundle_empty_output_path_is_a_usage_error ... ok
+test edge_bundle_embeds_a_local_module_that_shares_a_stdlib_name ... ok
+test edge_bundle_empty_module_file_is_wrapped ... ok
+test edge_bundle_entry_declaration_after_an_import_is_an_ordering_error ... ok
+test edge_bundle_entry_declared_module_is_visible_to_a_module_file ... ok
+test edge_bundle_export_widening_handles_a_shared_closing_line ... ok
+test edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries ... ok
+test edge_bundle_export_widening_preserves_a_compact_closing_end ... ok
+test edge_bundle_export_widening_uses_the_modules_real_closing_line ... ok
+test edge_bundle_missing_entry_file_names_the_path ... ok
+test edge_bundle_guard_sentinel_does_not_clobber_a_program_binding ... ok
+test edge_bundle_missing_module_names_the_dependency ... ok
+test edge_bundle_mixed_module_file_is_refused_cleanly ... ok
+test edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import ... ok
+test edge_bundle_module_declared_in_a_skipped_loop_uses_the_file ... ok
+test edge_bundle_module_declared_in_a_skipped_unless_uses_the_file ... ok
+test edge_bundle_module_declared_in_a_taken_branch_wins_over_the_file ... ok
+test edge_bundle_module_declared_in_an_untaken_else_uses_the_file ... ok
+test edge_bundle_module_declared_inside_a_conditional_is_importable ... ok
+test edge_bundle_module_declared_in_an_uncalled_function_uses_the_file ... ok
+test edge_bundle_nested_module_is_not_live_before_its_outer_module_runs ... ok
+test edge_bundle_module_declared_inside_a_module_file_is_importable ... ok
+test edge_bundle_nested_module_declared_before_an_import_is_live_for_its_dependency ... ok
+test edge_bundle_nested_declaration_in_a_taken_conditional_file_wins_over_the_file ... ok
+test edge_bundle_preserves_a_carriage_return_inside_a_string_literal ... ok
+test edge_bundle_preserves_a_module_files_bare_set_and_constant_names ... ok
+test edge_bundle_preserves_every_bare_multiple_assignment_target ... ok
+test edge_bundle_refuses_a_module_whose_manifest_declares_capabilities ... ok
+test edge_bundle_transitive_missing_module_is_an_error ... ok
+test edge_bundle_resolves_transitive_module_imports ... ok
+test edge_bundle_widens_exports_like_loading_a_module_file ... ok
+test edge_bundle_renamed_file_is_not_live_before_its_later_declaration ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.83s
+[1m[92m     Running[0m tests/module_system_test.rs (target/debug/build/redblue/7dbe60bececb7d4c/out/module_system_test-7dbe60bececb7d4c)
+
+running 84 tests
+test cli_flags::declared_flags_parse_into_a_typed_record ... ok
+Usage: [options] [arguments]
+
+Options:
+  --count <number> (required)
+  --help, -h  show this help
+test cli_flags::argument_list_failures_name_the_item ... ok
+body ran
+test cli_flags::defaults_must_have_the_declared_type ... ok
+2
+test cli_flags::cli_module_prints_usage_and_skips_the_body_for_help ... ok
+test cli_flags::edge_boolean_values_and_unicode_survive_the_parse ... ok
+test cli_flags::edge_empty_declaration_and_no_arguments ... ok
+Usage: [options] [arguments]
+
+Options:
+  --count <number> (required)
+  --help, -h  show this help
+test cli_flags::declaration_shape_failures_name_the_declaration ... ok
+test cli_flags::duplicate_reserved_and_unusable_names_are_refused ... ok
+test cli_flags::edge_flag_value_forms_cover_equals_empty_and_no_arguments ... ok
+test cli_flags::edge_help_in_value_position_answers_usage ... ok
+test cli_flags::edge_help_does_not_run_a_body_that_would_fail ... ok
+test cli_flags::edge_help_skips_required_flags_and_double_dash_ends_flags ... ok
+yes
+after
+test cli_flags::edge_inline_value_on_a_value_less_flag_is_refused ... ok
+test cli_flags::edge_negative_positionals_are_values_not_unknown_flags ... ok
+test cli_flags::edge_path_flags_are_path_values_and_defaults_fill_in ... ok
+test cli_flags::edge_parse_failures_are_catchable_in_redblue ... ok
+test cli_flags::edge_missing_value_before_another_flag_names_the_flag_and_type ... ok
+test cli_flags::edge_usage_lists_a_flag_added_to_the_declaration ... ok
+test cli_flags::repeated_flags_last_wins_after_a_positional ... ok
+test cli_flags::failures_name_the_flag_that_was_wrong ... ok
+5
+test edge_a_conditional_module_does_not_hide_a_same_named_files_members ... ok
+test edge_a_declared_module_does_not_bind_a_same_named_files_members ... ok
+test edge_a_module_constant_is_a_global_and_not_a_published_member ... ok
+declared
+test cli_flags::numeric_boundary_refuses_non_finite_text_and_keeps_negatives ... ok
+test edge_a_declared_module_owns_its_name_over_a_same_named_file ... ok
+test cli_flags::malformed_declarations_are_refused ... ok
+test edge_a_module_function_outranks_a_builtin_of_the_same_name ... ok
+test edge_a_package_src_module_is_importable_from_the_package_root ... ok
+test edge_a_published_modules_file_outranks_the_src_copy ... ok
+test edge_empty_module_declaration_is_accepted ... ok
+test edge_circular_import_is_a_caught_runtime_error ... ok
+test edge_alias_call_of_an_unknown_member_names_it ... ok
+test edge_duplicate_export_names_publish_once ... ok
+test edge_import_alias_shadowing_a_local_is_the_local ... ok
+test edge_module_declaration_without_a_name_is_refused ... ok
+test edge_export_of_an_undefined_name_is_refused ... ok
+test edge_malformed_module_declarations_are_parser_errors ... ok
+test edge_module_member_argument_type_mismatch_is_the_builtin_error ... ok
+test edge_module_redeclared_in_the_same_file_is_refused ... ok
+test edge_module_with_nothing_exported_binds_nothing ... ok
+test export_all_publishes_the_modules_functions ... ok
+test edge_unknown_import_name_is_an_error_that_names_it ... ok
+test import_alias_accepts_the_older_to_spelling ... ok
+test module_declaration_parses_and_runs ... ok
+test module_membership_reaches_across_two_modules ... ok
+test import_alias_binds_the_module_name ... ok
+test visibility::edge_a_module_in_a_block_does_not_shadow_a_later_same_named_parameter ... ok
+test visibility::edge_a_conditional_module_declaration_reusing_a_variable_name_refuses_private ... ok
+test import_alias_reaches_a_module_files_function ... ok
+test visibility::edge_a_nested_module_cannot_reach_the_enclosing_modules_private_member ... ok
+test visibility::edge_a_module_reaches_its_own_private_helper ... ok
+test visibility::edge_a_rebinding_before_a_conditional_stays_shadowed_after_it ... ok
+test visibility::edge_a_private_module_helper_is_refused_from_outside ... ok
+test visibility::edge_a_module_metadata_mutation_inside_a_deferred_or_conditional_body_does_not_leak ... ok
+test visibility::edge_a_private_recursive_helper_is_callable_inside_but_not_outside ... ok
+test visibility::edge_a_rebinding_inside_a_deferred_or_conditional_body_does_not_shadow_the_alias ... ok
+test visibility::edge_a_same_scope_rebinding_of_a_module_alias_is_the_value ... ok
+test visibility::edge_duplicate_and_misplaced_visibility_modifiers_are_parser_errors ... ok
+test visibility::edge_a_shadowed_module_alias_is_the_local_not_the_module ... ok
+test visibility::edge_bare_module_file_honors_private_modifier ... ok
+test visibility::edge_explicit_public_modifier_formats_to_the_default ... ok
+test visibility::edge_declared_module_private_is_hidden_from_export_all ... ok
+test visibility::edge_export_list_mixing_public_and_private_refuses_the_private_name ... ok
+test visibility::edge_empty_visibility_module_exports_no_members ... ok
+test visibility::edge_exporting_a_private_declaration_is_refused ... ok
+test visibility::edge_explicit_export_list_omitting_private_member_stays_valid ... ok
+test visibility::edge_first_import_inside_conditional_still_refuses_private ... ok
+test visibility::edge_legacy_module_without_modifiers_stays_public ... ok
+test visibility::edge_module_file_explicit_export_list_publishes_only_listed_members ... ok
+test visibility::edge_module_file_export_list_naming_an_object_is_refused ... ok
+test visibility::edge_module_file_export_list_naming_private_is_refused ... ok
+test visibility::edge_private_modifier_survives_formatting ... ok
+test visibility::edge_private_member_is_refused_through_every_alias ... ok
+test visibility::edge_private_only_bare_module_hides_its_only_member ... ok
+test visibility::edge_private_names_do_not_leak_between_modules ... ok
+test visibility::edge_property_access_to_a_private_module_member_is_refused ... ok
+test visibility::edge_top_level_private_declaration_is_accepted_and_inert ... ok
+test visibility::edge_module_file_export_list_hides_unlisted_variables ... ok
+test visibility::edge_public_marker_publishes_the_declaration ... ok
+test visibility::edge_visibility_keywords_are_reserved_from_identifier_positions ... ok
+test visibility::edge_visibility_modifier_outside_a_module_is_refused ... ok
+test visibility::edge_unlisted_module_file_constant_refuses_multiple_assignment_rebind ... ok
+test visibility::edge_transitive_reexport_does_not_leak_a_private_helper ... ok
+test visibility::edge_unlisted_module_file_variables_keep_constant_refusals ... ok
+
+test result: ok. 84 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-226"
+[1m== manifest[0m
+  [32mPASS[0m phase phase-226 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-226/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +734 -155 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/ docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 2
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 9
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1161 passing, actual run has 5545 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1161) does not exceed actual (5545)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-226           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops && grep -n "under-claimed\|report claims\|actual run has" -C 12 rbops/verify.sh
+179-  done
+180-  # The evidence table must contain at least one real data row: a markdown row
+181-  # that names a path. A header-only or placeholder table is a stub.
+182-  if awk '
+183-    /^##[[:space:]]+What changed/ { insec=1; next }
+184-    /^##[[:space:]]/           { insec=0 }
+185-    insec && /^\|/ && /\// && !/^\|[[:space:]]*-+/ && !/^\|[[:space:]]*File[[:space:]]*\|/ { found=1 }
+186-    END { exit(found ? 0 : 1) }
+187-  ' "$REPORT"; then ok "report has at least one real evidence row"
+188-  else bad "report evidence table is a stub — needs a row naming an actual file"; fi
+189-  # a report claiming a green gate it cannot have run
+190-  if grep -qiE 'cargo test *\| *(pass|green)' "$REPORT" && ! grep -qE '[1-9][0-9]* passed' "$REPORT"; then
+191:    bad "report claims cargo test passed but records no passing count"
+192-  fi
+193-else
+194-  # Under preflight a missing report is EXPECTED, not a defect: preflight runs
+195-  # BEFORE the agent, so it is judging a tree nobody has written a report into
+196-  # yet. Failing it there would refuse every retry of every phase, which is the
+197-  # opposite of what an early warning is for. The report is still required by the
+198-  # full gate, which runs after the agent. A report that EXISTS is checked in
+199-  # full even under preflight — only its absence is tolerated.
+200-  if [ "$PREFLIGHT" = "1" ]; then
+201-    warn "no REPORT.md yet — expected under preflight (the agent has not run); the full gate requires one"
+202-  else
+203-    bad "$REPORT missing — a phase without a report cannot pass"
+--
+545-step "report honesty"
+546-if [ -f "$REPORT" ] && [ -f /tmp/test.log ]; then
+547-  REAL="$(grep -oE '[0-9]+ passed' /tmp/test.log | awk '{s+=$1} END{print s+0}')"
+548-  CLAIM="$(grep -oE '[0-9]+ passed' "$REPORT" | head -1 | awk '{print $1}')"
+549-  if [ -n "${CLAIM:-}" ]; then
+550-    # Asymmetric by design. The threat model is FABRICATION: claiming green
+551-    # that was never earned. A claim ABOVE reality (+2 tolerance for reruns)
+552-    # fails the phase. A claim BELOW reality is sloppiness in prose, not a lie
+553-    # that ships bad code — the gate itself measured the real number, so warn
+554-    # and move on. This distinction once blocked a phase with 59 green tests
+555-    # over a "0 passing" typo.
+556-    if [ "$CLAIM" -gt $((REAL + 2)) ]; then
+557:      bad "report claims $CLAIM passing, actual run has $REAL — over-claiming is fabrication"
+558-    elif [ "$CLAIM" -lt $((REAL - 2)) ]; then
+559:      warn "report claims $CLAIM passing, actual run has $REAL — under-claimed, fix the number"
+560-      ok "reported test count ($CLAIM) does not exceed actual ($REAL)"
+561-    else
+562-      ok "reported test count ($CLAIM) matches actual ($REAL)"
+563-    fi
+564-  fi
+565-fi
+566-
+567-# --- verdict -----------------------------------------------------------------
+568-printf '\n'
+569-if [ "$PREFLIGHT" = "1" ]; then
+570-  # A preflight PASS is NOT a gate pass, and the exit code says so: 0 means "no
+571-  # defect found in the cheap half", never "this phase may be marked .done". The
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --stat -- src tests phases/phase-226/REPORT.md
+phases/phase-226/REPORT.md                     |  54 ++++
+ src/analyzer.rs                                |   2 +-
+ src/bundle.rs                                  | 184 ++++++------
+ src/bytecode/vm.rs                             |  30 +-
+ src/interpreter.rs                             |  40 +--
+ src/parser.rs                                  |  22 ++
+ src/project.rs                                 |  39 +--
+ src/runtime.rs                                 | 132 ++++++++-
+ tests/phase_226_module_resolution_edge_test.rs | 384 +++++++++++++++++++++++++
+ 9 files changed, 733 insertions(+), 154 deletions(-)
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && git diff --numstat -- src tests
+1	1	src/analyzer.rs
+104	80	src/bundle.rs
+9	21	src/bytecode/vm.rs
+12	28	src/interpreter.rs
+22	0	src/parser.rs
+22	17	src/project.rs
+125	7	src/runtime.rs
+384	0	tests/phase_226_module_resolution_edge_test.rs
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit phases/phase-226/REPORT.md
+Index: phases/phase-226/REPORT.md
+===================================================================
+--- phases/phase-226/REPORT.md
++++ phases/phase-226/REPORT.md
+@@ -2,17 +2,17 @@
+ 
+ ## What changed
+ | File | Lines | What |
+ |---|---|---|
+-| src/parser.rs | +21 −0 | `module_body_named` selects the declared module matching the imported name after leading imports or sibling modules |
+-| src/runtime.rs | +66 −4 | snake_case module fallback helper; `module_bindings_named` binds the matching declared module |
+-| src/interpreter.rs | +38 −14 | snake_case search paths; named module body selection for analyzer/runtime/private/member lookups |
+-| src/bytecode/vm.rs | +36 −10 | snake_case search paths; named module body selection for module loading/private/member lookups |
+-| src/bundle.rs | +101 −37 | snake_case resolution; bundling a declared module after leading imports; named body selection |
+-| src/analyzer.rs | +1 −1 | module effect resolution reads the matching named module body |
+-| src/project.rs | +10 −10 | `find_test_root` accepts `rb.toml` with top-level `[app]` as well as `[package]` |
++| src/parser.rs | +22 −0 | `module_body_named` selects the declared module matching the imported name after leading imports or sibling modules |
++| src/runtime.rs | +125 −7 | shared ordered module search candidates; snake_case fallback and effective declared-name resolution; `module_bindings_named` binds the selected declaration |
++| src/interpreter.rs | +12 −28 | shared module search candidates; resolved named module body selection for analyzer/runtime/private/member lookups |
++| src/bytecode/vm.rs | +9 −21 | shared module search candidates; resolved named module body selection for module loading/private/member lookups |
++| src/bundle.rs | +104 −80 | shared module search candidates; snake_case declaration acceptance and emission under the import name; bundling a declared module after leading imports |
++| src/analyzer.rs | +1 −1 | module effect resolution reads the resolved named module body |
++| src/project.rs | +22 −17 | `find_test_root` accepts `rb.toml` with top-level `[app]` as well as `[package]`; matching doc contract |
+ | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +1 −1 | F-NIGHTLY-01 remaining cases resolved by phase-226 |
+-| tests/phase_226_module_resolution_edge_test.rs | +247 −0 | New both-engine regression tests |
++| tests/phase_226_module_resolution_edge_test.rs | +384 −0 | New both-engine and bundler regression tests |
+ 
+ ## Tests added
+ | Test | Edge class covered |
+ |---|---|
+
+[0m← [0mEdit phases/phase-226/REPORT.md
+Index: phases/phase-226/REPORT.md
+===================================================================
+--- phases/phase-226/REPORT.md
++++ phases/phase-226/REPORT.md
+@@ -19,8 +19,12 @@
+ | edge_imported_file_with_leading_import_and_matching_module_exposes_exports | leading imports / multiple module declarations / selection |
+ | edge_bundler_inlines_declared_module_after_leading_import | leading imports / bundler inline |
+ | edge_app_toml_and_manifest_are_recognized_test_roots | `[app]` package root / redblue.manifest root / test harness both engines |
+ | edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines | exact-case precedence / PascalCase-to-snake_case fallback |
++| edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module | snake_case fallback / sibling modules / selected declaration bindings |
++| edge_bundler_inlines_snake_case_module_for_pascal_case_import | bundler PascalCase import / snake_case declaration |
++| edge_bundler_inlines_selected_module_from_multi_module_file | bundler multi-module file / matching declaration selection |
++| edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere | shared search precedence across both engines and bundler |
+ | edge_missing_module_and_private_helper_fail_cleanly_on_both_engines | missing module failure / unlisted private helper failure |
+ 
+ ## Required edge-case matrix
+ - empty — N/A: module lookup and marker detection have no empty-collection input.
+
+[0m← [0mEdit phases/phase-226/REPORT.md
+Index: phases/phase-226/REPORT.md
+===================================================================
+--- phases/phase-226/REPORT.md
++++ phases/phase-226/REPORT.md
+@@ -44,9 +44,9 @@
+ |---|---|
+ | cargo fmt --all -- --check | pass |
+ | cargo clippy --all-targets -- -D warnings | pass |
+ | cargo test --lib | pass (1161 passed, 0 failed) |
+-| cargo test --test phase_226_module_resolution_edge_test | pass (5 passed, 0 failed) |
++| cargo test --test phase_226_module_resolution_edge_test | pass (9 passed, 0 failed) |
+ | cargo test --test phase_218_module_resolution_visibility_test | pass (66 passed, 0 failed) |
+ | cargo test --test bundle_test | pass (41 passed, 0 failed) |
+ | cargo test --test module_system_test | pass (84 passed, 0 failed) |
+ | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-226 | pass (PREFLIGHT CLEAN) |
+
+> build · deepseek-v4.1-flash-free
+[0m✗ [0mEdit src/runtime.rs failed
+[91m[1mError: [0mCould not find oldString in /home/runner/work/rbops/rbops/redblue/src/runtime.rs. It must match exactly, including whitespace and indentation.
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --test phase_226_module_resolution_edge_test && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-226"
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 14.87s
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 12.17s
+[1m[92m     Running[0m tests/phase_226_module_resolution_edge_test.rs (target/debug/build/redblue/38e7c6ec0e9cd301/out/phase_226_module_resolution_edge_test-38e7c6ec0e9cd301)
+
+running 9 tests
+test edge_bundler_inlines_selected_module_from_multi_module_file ... ok
+test edge_bundler_inlines_declared_module_after_leading_import ... ok
+test edge_bundler_inlines_snake_case_module_for_pascal_case_import ... ok
+test edge_app_toml_and_manifest_are_recognized_test_roots ... ok
+test edge_imported_file_with_leading_import_and_matching_module_exposes_exports ... ok
+test edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere ... ok
+test edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module ... ok
+test edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines ... ok
+test edge_missing_module_and_private_helper_fail_cleanly_on_both_engines ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-226 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-226/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +738 -155 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/ docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 2
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 9
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1161 passing, actual run has 5545 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1161) does not exceed actual (5545)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-226           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+[0m→ [0mRead src/runtime.rs [90m[offset=100, limit=70][0m
+> build · deepseek-v4.1-flash-free
+[0m← [0mEdit src/runtime.rs
+Index: src/runtime.rs
+===================================================================
+--- src/runtime.rs
++++ src/runtime.rs
+@@ -134,28 +134,30 @@
+     }
+     paths
+ }
+ 
++/// Whether a declaration called `declared` answers an import of `name`: the
++/// exact spelling, the snake_case fallback, or a declaration whose own
++/// snake_case spelling is that fallback.
++fn module_name_matches(declared: &str, name: &str) -> bool {
++    if declared == name {
++        return true;
++    }
++    let Some(snake) = snake_case_module_name(name) else {
++        return false;
++    };
++    declared == snake || snake_case_module_name(declared).as_deref() == Some(snake.as_str())
++}
++
+ /// The declared module name in `program` that answers an import of `name`:
+-/// the exact spelling when the file declares it, otherwise its snake_case
+-/// fallback spelling.
++/// the exact spelling when the file declares it, otherwise a snake_case match.
+ pub(crate) fn declared_module_name<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
+-    let find = |candidate: &str| {
+-        program
+-            .statements
+-            .iter()
+-            .find_map(|stmt| match &stmt.statement {
+-                Statement::Module { name: declared, .. } if declared == candidate => {
+-                    Some(declared.as_str())
+-                }
+-                _ => None,
+-            })
+-    };
+-    if let Some(found) = find(name) {
+-        return Some(found);
+-    }
+-    let snake = snake_case_module_name(name)?;
+-    find(&snake)
++    program.statements.iter().find_map(|stmt| match &stmt.statement {
++        Statement::Module { name: declared, .. } if module_name_matches(declared, name) => {
++            Some(declared.as_str())
++        }
++        _ => None,
++    })
+ }
+ 
+ /// The body of the module an import of `name` selects from `program`.
+ ///
+
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --lib && cargo test --test phase_226_module_resolution_edge_test && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-226"
+Diff in /home/runner/work/rbops/rbops/redblue/src/runtime.rs:151:
+ /// The declared module name in `program` that answers an import of `name`:
+ /// the exact spelling when the file declares it, otherwise a snake_case match.
+ pub(crate) fn declared_module_name<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
+-    program.statements.iter().find_map(|stmt| match &stmt.statement {
+-        Statement::Module { name: declared, .. } if module_name_matches(declared, name) => {
+-            Some(declared.as_str())
+-        }
+-        _ => None,
+-    })
++    program
++        .statements
++        .iter()
++        .find_map(|stmt| match &stmt.statement {
++            Statement::Module { name: declared, .. } if module_name_matches(declared, name) => {
++                Some(declared.as_str())
++            }
++            _ => None,
++        })
+ }
+ 
+ /// The body of the module an import of `name` selects from `program`.
+> build · deepseek-v4.1-flash-free
+[0m$ [0mcd /home/runner/work/rbops/rbops/redblue && cargo fmt --all && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test --lib && cargo test --test phase_226_module_resolution_edge_test && cargo test --test phase_218_module_resolution_visibility_test && cargo test --test bundle_test && cargo test --test module_system_test && RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-226"
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `dev` profile [unoptimized] target(s) in 14.66s
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 15.72s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/redblue/cf7cc1010e3f585b/out/redblue-cf7cc1010e3f585b)
+
+running 1161 tests
+test analyzer::tests::a_bound_name_is_readable_by_the_next_program ... ok
+test analyzer::tests::edge_a_name_the_session_bound_can_be_assigned_again ... ok
+test analyzer::tests::edge_a_name_the_session_never_bound_is_still_unknown ... ok
+test analyzer::tests::edge_a_session_refuses_underscore_even_before_it_is_bound ... ok
+test analyzer::tests::edge_a_standalone_program_may_still_bind_underscore ... ok
+test analyzer::tests::edge_module_metadata_does_not_leak_between_programs ... ok
+test analyzer::tests::edge_a_session_keeps_module_privacy_across_lines ... ok
+test analyzer::tests::edge_the_underscore_binding_cannot_be_assigned ... ok
+test bigint::tests::arithmetic_and_division_match_hand_computed_values ... ok
+test analyzer::tests::two_programs_of_one_session_both_pass ... ok
+test bigint::tests::edge_division_and_modulo_by_zero_are_refused ... ok
+test bigint::tests::edge_parse_and_display_round_trip_boundaries ... ok
+test analyzer::tests::edge_an_in_memory_program_is_not_refused_by_the_import_directory_language ... ok
+test bigint::tests::edge_results_past_the_limb_cap_are_refused ... ok
+test analyzer::tests::edge_object_metadata_does_not_leak_between_programs ... ok
+test bootstrap::tests::a_stage_two_that_is_not_the_fixed_point_ships_nothing ... ok
+test bootstrap::tests::a_stage_two_refusal_keeps_its_kind_and_position ... ok
+test bootstrap::tests::an_empty_compiler_is_refused_by_the_rollback_path_too ... ok
+test bootstrap::tests::edge_the_fixed_point_comparison_names_the_offset_that_differs ... ok
+test build::tests::artifact_metadata_names_the_container_format_it_is_written_in ... ok
+test bootstrap::tests::a_stage_two_that_is_the_fixed_point_is_written ... ok
+test build::tests::classify_aot_emit_emits_compiled_machine_code ... ok
+test build::tests::classify_aot_emit_falls_back_only_on_unsupported_subset_errors ... ok
+test build::tests::classify_native_run_surfaces_loader_errors_and_replays_user_failures ... ok
+test build::tests::edge_aot_payload_round_trips_and_rejects_malformed_bytes ... ok
+test build::tests::edge_artifact_metadata_marks_a_host_artifact_as_a_native_executable ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_root_with_control_characters ... ok
+test build::tests::edge_artifact_metadata_round_trips_a_source_with_control_characters ... ok
+test build::tests::edge_default_output_path_keeps_the_source_directory_and_its_own_extension ... ok
+test build::tests::edge_embedded_source_cap_rejects_oversized_source_and_metadata ... ok
+test build::tests::edge_embedded_trailer_rejects_truncated_or_corrupted_tails ... ok
+test build::tests::edge_host_triple_for_names_every_platform_env_segment ... ok
+test build::tests::edge_host_triple_names_the_c_library_this_binary_was_linked_against ... ok
+test build::tests::edge_no_embed_source_flag_disables_source_embedding_and_rejects_repeats ... ok
+test build::tests::edge_parse_build_args_refuses_a_dash_leading_target_value ... ok
+test build::tests::edge_make_executable_adds_execute_bits_without_widening_the_mode ... ok
+test build::tests::edge_parse_build_args_refuses_a_missing_or_empty_output_value ... ok
+test build::tests::edge_parse_build_args_refuses_a_second_positional ... ok
+test bootstrap::tests::a_stage_two_run_restores_the_arguments_it_published ... ok
+test build::tests::edge_parse_build_args_refuses_an_unknown_flag ... ok
+test build::tests::edge_parse_build_args_refuses_conflicting_and_repeated_flags ... ok
+test build::tests::edge_resolve_target_accepts_a_platform_alias_on_a_differently_hosted_platform ... ok
+test build::tests::edge_resolve_target_is_case_insensitive_for_canonical_triples ... ok
+test build::tests::edge_resolve_target_produces_the_aliased_target_when_it_is_the_host ... ok
+test build::tests::edge_resolve_target_refuses_wasm_and_names_the_missing_backend ... ok
+test build::tests::edge_resolve_target_refuses_an_unknown_triple_listing_the_supported_targets ... ok
+test build::tests::edge_source_text_metadata_round_trips_backslash_crlf_and_unicode ... ok
+test build::tests::embedded_trailer_round_trips_and_keeps_the_executable_image ... ok
+test build::tests::host_triples_puts_the_current_host_first_and_lists_every_known_triple ... ok
+test build::tests::parse_build_args_accepts_native_flag_and_rejects_repeats ... ok
+test build::tests::parse_build_args_honours_the_option_terminator ... ok
+test build::tests::resolve_target_accepts_the_host_and_every_alias_for_it ... ok
+test build::tests::resolve_target_maps_every_platform_alias_to_its_canonical_triple ... ok
+test bootstrap::tests::edge_a_stage_two_run_that_writes_no_bytecode_is_refused ... ok
+test bundle::tests::edge_bundle_circular_import_is_an_error ... ok
+test bundle::tests::edge_bundle_missing_module_is_an_error ... ok
+test bytecode::format::native_study_tests::edge_native_study_empty_source_compiles_to_an_empty_chunk ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_foreign_magic ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_a_truncated_chunk ... ok
+test bundle::tests::edge_bundle_module_declared_after_import_is_an_ordering_error ... ok
+test bytecode::format::native_study_tests::edge_native_study_rejects_an_unknown_future_bytecode_version ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_unknown_tags_are_refused ... ok
+test bytecode::format::native_study_tests::edge_pattern_constant_nested_past_limit_is_refused ... ok
+test bytecode::format::native_study_tests::native_study_pins_the_bytecode_surface_a_backend_would_consume ... ok
+test bytecode::jit::tests::edge_aot_live_list_relocation_patches_loaded_root_pointer ... ok
+test bytecode::jit::tests::edge_aot_live_list_relocation_recycles_dynamic_float_slots ... ok
+test bytecode::jit::tests::edge_aot_load_rejects_oversized_machine_code_before_relocating ... ok
+test bytecode::jit::tests::edge_inlined_callee_dropped_parameter_reload_is_refused ... ok
+test bytecode::jit::tests::edge_osr_region_rejects_value_defined_before_entry_block ... ok
+test bytecode::sra::tests::edge_sra_conflicting_planned_actions_are_rejected ... ok
+test bytecode::sra::tests::edge_sra_loop_exit_action_rejects_plan ... ok
+test bytecode::vm::buffered_output_limit_tests::edge_buffered_output_limit_accepts_exact_fit_and_refuses_overflow ... ok
+test bundle::tests::edge_bundle_deep_import_chain_is_an_error ... ok
+done
+test bytecode::vm::cycle_collector_tests::a_run_reclaims_a_cycle_after_its_binding_is_reassigned ... ok
+done
+test bytecode::vm::cycle_collector_tests::edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end ... ok
+test bytecode::vm::explicit_limits_tests::edge_a_fiber_handle_from_another_vm_is_refused ... ok
+test bytecode::vm::explicit_limits_tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths_bytecode ... ok
+test bytecode::vm::cycle_collector_tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_cancelled_reduce_stops_ordered_merge_bytecode ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_live_worker_cap_is_enforced_through_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_child_panic_is_clean_in_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight ... ok
+test bytecode::format::native_study_tests::native_study_records_a_recommendation_and_the_components_it_cites ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_spawn_failure_is_clean_in_the_bytecode_engine ... ok
+test bytecode::vm::explicit_limits_tests::edge_with_limits_and_depth_normalizes_zero_call_depth ... ok
+test bytecode::vm::failing_handler_stack_tests::edge_a_failing_catch_body_leaves_no_operand_for_the_finally ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_closure_captures_the_turn ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_body_local_set_stays_in_the_turn_scope ... ok
+test bytecode::vm::explicit_limits_tests::edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order_in_bytecode ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_loop_variable_write_stays_in_the_turn_scope ... ok
+test bundle::tests::edge_bundle_max_depth_chain_to_a_stdlib_tail_bundles ... ok
+test bytecode::vm::osr_restore_tests::edge_restore_osr_loop_iterations_recreates_missing_entry ... ok
+test bytecode::vm::globals_only_loop_tests::a_globals_only_multiple_assignment_rolls_back_a_body_local_target ... ok
+test capability::tests::edge_a_bare_flag_grants_every_path ... ok
+test capability::tests::edge_a_granted_root_is_the_root_itself_and_its_children ... ok
+test capability::tests::edge_allow_env_alone_engages_a_deny_by_default_sandbox ... ok
+test capability::tests::edge_an_unknown_capability_flag_is_refused ... ok
+test bytecode::vm::sra_store_target_tests::edge_sra_materializes_into_a_local_store_target_and_stays_inactive ... ok
+test bytecode::vm::osr_restore_tests::edge_osr_error_preserves_native_bindings_and_constants ... ok
+test capability::tests::edge_builtin_registry_has_no_duplicate_or_overlapping_names ... ok
+test capability::tests::edge_empty_sandbox_denies_every_capability ... ok
+test bytecode::vm::globals_only_loop_tests::core_user_bindings_keep_a_name_that_full_treats_as_a_builtin ... ok
+test capability::tests::edge_enter_function_package_ambient_shadows_outer_package_scope ... ok
+test capability::tests::edge_enter_function_package_fast_path_skips_ambient_scope_when_stack_empty ... ok
+test capability::tests::edge_lone_net_grant_leaves_files_denied_and_allows_net ... ok
+test capability::tests::edge_logging_destination_needs_write_under_a_read_only_sandbox ... ok
+test capability::tests::edge_reset_package_scopes_invalidates_live_guards_fail_closed ... ok
+test capability::tests::edge_path_same_file_checks_both_arguments_under_a_scoped_read ... ok
+test capability::tests::edge_scoped_read_rejects_a_parent_dir_escape ... ok
+test channel::tests::edge_bounded_channel_blocks_sender_until_receive_frees_a_slot ... ok
+test channel::tests::edge_cancelled_wait_is_distinct_from_an_ordinary_runtime_failure ... ok
+test capability::tests::edge_unresolvable_real_path_denial_names_the_capability ... ok
+test capability::tests::edge_every_effectful_builtin_is_guarded_or_allowlisted ... ok
+test capability::tests::edge_scoped_root_refuses_a_symlink_that_leaves_it ... ok
+test channel::tests::edge_channel_buffer_byte_budget_refuses_large_payloads_and_frees_on_receive ... ok
+test channel::tests::edge_channel_byte_budget_terminates_on_cyclic_module_scope ... ok
+test channel::tests::edge_channel_capacity_bounds_are_enforced ... ok
+test channel::tests::edge_channel_program_caps_the_number_of_live_channels ... ok
+test channel::tests::edge_channel_state_drop_releases_program_budget ... ok
+test channel::tests::edge_close_wakes_a_blocked_sender_with_closed_error ... ok
+test channel::tests::edge_closed_channel_drains_buffered_items_before_reporting_closed ... ok
+test channel::tests::edge_collection_worker_reservation_intersects_the_live_worker_budget ... ok
+test channel::tests::edge_forged_and_foreign_channel_handles_are_refused ... ok
+test channel::tests::edge_ordinary_record_with_hidden_looking_field_is_not_a_handle ... ok
+test channel::tests::edge_parallel_scope_enforces_live_worker_cap_and_releases_slots ... ok
+test channel::tests::edge_channel_byte_budget_accounts_for_closure_captured_scopes ... ok
+test channel::tests::edge_planned_collection_reservation_leaves_last_slot_untouched ... ok
+test channel::tests::edge_channel_byte_budget_accounts_for_module_scope_once_and_traverses_values ... ok
+test channel::tests::edge_program_channel_byte_budget_is_aggregate_and_frees_on_receive ... ok
+test debugger::tests::hidden_this_type_binding_is_not_a_frame_binding ... ok
+test channel::tests::edge_user_crafted_marker_name_record_displays_its_fields ... ok
+test decimal::tests::addition_is_exact_where_f64_is_not ... ok
+test decimal::tests::compare_is_exact_across_scales ... ok
+test decimal::tests::display_keeps_the_written_scale ... ok
+test decimal::tests::edge_arithmetic_refuses_overflow_and_scale_overflow ... ok
+test decimal::tests::edge_compare_does_not_overflow_when_scales_differ_widely ... ok
+test decimal::tests::edge_cross_scale_arithmetic_cancels_before_alignment_overflow ... ok
+test decimal::tests::edge_division_of_large_representable_quotients_does_not_overflow ... ok
+test decimal::tests::edge_division_rounds_half_away_from_zero_and_refuses_zero ... ok
+test decimal::tests::edge_negative_minimum_is_representable_as_text_and_quotient ... ok
+test decimal::tests::edge_parse_rejects_empty_pointless_and_too_long_text ... ok
+test decimal::tests::edge_product_normalizes_before_refusing_the_scale ... ok
+test decimal::tests::edge_remainder_is_exact_and_handles_the_minimum ... ok
+test decimal::tests::edge_sum_all_cancels_before_checking_the_mantissa_range ... ok
+test decimal::tests::parsing_normalizes_trailing_zeros ... ok
+test dialect::tests::edge_every_dialect_is_named_once_and_parses_back_to_itself ... ok
+test dialect::tests::edge_every_keyword_has_a_spelling_in_every_dialect ... ok
+test channel::tests::edge_unbounded_channel_buffer_is_capped ... ok
+test channel::tests::edge_channel_byte_budget_refuses_oversized_single_payload_and_honors_exact_boundary ... ok
+test doc_link_tests::edge_private_intra_doc_link_is_rejected ... ok
+test doc_link_tests::edge_document_with_no_links_is_accepted ... ok
+test doc_link_tests::edge_unresolved_intra_doc_link_is_rejected ... ok
+test doc_server::tests::edge_answer_read_error_names_a_transport_failure ... ok
+test doc_server::tests::edge_answer_read_error_omits_the_body_for_a_head_request ... ok
+test doc_server::tests::edge_doc_files_reports_an_unreadable_directory ... ok
+test doc_link_tests::edge_private_item_link_requires_document_private_items ... ok
+test doc_link_tests::edge_single_public_intra_doc_link_is_accepted ... ok
+test doc_server::tests::edge_doc_tree_does_not_mark_a_doc_free_deep_directory_as_truncated ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_file_cap ... ok
+test doc_server::tests::edge_excluded_paths_are_not_listed_documentation ... ok
+test doc_server::tests::edge_open_doc_example_refuses_a_non_regular_file ... ok
+test doc_server::tests::edge_open_doc_example_rejects_a_fifo_swapped_after_the_walk ... ok
+test doc_server::tests::edge_read_line_capped_bounds_an_overlong_invalid_utf8_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_of_an_overlong_line ... ok
+test doc_server::tests::edge_read_line_capped_keeps_the_method_when_a_timeout_interrupts_the_line ... ok
+test doc_server::tests::edge_read_line_capped_refuses_an_expired_request_deadline ... ok
+test doc_server::tests::edge_read_request_head_refuses_an_overlong_header_line ... ok
+test doc_server::tests::edge_read_request_head_refuses_more_headers_than_the_cap ... ok
+test doc_server::tests::edge_request_timeout_is_answered_with_a_408 ... ok
+test doc_server::tests::edge_skipped_deep_directory_budget_exhaustion_is_truncated ... ok
+test doc_server::tests::edge_skipped_deep_directory_that_cannot_be_read_is_truncated ... ok
+test doc_server::tests::edge_unreadable_request_line_is_answered_with_a_400 ... ok
+test doc_server::tests::read_line_capped_accepts_a_line_before_the_deadline ... ok
+test ffi::tests::edge_a_non_finite_number_is_refused_for_float_and_accepted_for_double ... ok
+test ffi::tests::edge_a_refusal_quotes_at_most_a_short_prefix_of_a_long_signature ... ok
+test ffi::tests::edge_a_signature_parses_and_normalises_its_spelling ... ok
+test ffi::tests::edge_a_signature_with_too_many_parameters_is_refused ... ok
+test ffi::tests::edge_a_thousand_parameter_signature_is_refused_at_the_bound ... ok
+test ffi::tests::edge_a_void_parameter_is_refused ... ok
+test ffi::tests::edge_an_empty_signature_is_refused_with_a_shape_to_write ... ok
+test ffi::tests::edge_an_identifier_rule_matches_c ... ok
+test doc_server::tests::edge_doc_tree_shares_one_probe_budget_across_deep_directories ... ok
+test ffi::tests::edge_the_quote_of_a_non_ascii_signature_stays_valid_text ... ok
+test fiber::tests::edge_fiber_handle_is_scoped_to_its_vm ... ok
+test fiber::tests::edge_fiber_id_allocation_refuses_exhaustion_instead_of_reusing_id ... ok
+test fiber::tests::edge_finished_fiber_tombstones_survive_lookups_until_evicted ... ok
+test fiber::tests::edge_finished_tombstone_eviction_releases_its_marker_mapping ... ok
+test fiber::tests::edge_forged_fiber_handle_records_are_refused ... ok
+test fiber::tests::edge_mutating_a_marker_field_cannot_retarget_a_handle ... ok
+test formats::tests::edge_archive_refuses_an_entry_name_with_a_nul ... ok
+test formats::tests::edge_archive_round_trips_a_non_utf8_entry_as_bytes ... ok
+test formats::tests::edge_csv_refuses_a_row_with_no_cells ... ok
+test formats::tests::edge_tar_refuses_a_non_utf8_entry_name ... ok
+test formats::tests::edge_tar_refuses_a_truncated_archive ... ok
+test formats::tests::edge_tar_refuses_an_entry_larger_than_its_size_field ... ok
+test formats::tests::edge_toml_refuses_a_table_defined_twice ... ok
+test formats::tests::edge_toml_refuses_an_array_of_tables_over_a_value_array ... ok
+test formats::tests::edge_toml_refuses_an_integer_a_number_cannot_hold_exactly ... ok
+test formats::tests::edge_toml_refuses_time_only_and_single_digit_dates_as_dates ... ok
+test formats::tests::edge_zip_reads_a_cp437_name_when_utf8_is_unset ... ok
+test formats::tests::edge_zip_refuses_a_corrupted_stored_entry ... ok
+test formats::tests::edge_zip_refuses_a_local_offset_past_the_archive ... ok
+test formats::tests::edge_zip_refuses_an_entry_name_longer_than_its_field ... ok
+test formats::tests::edge_zip_refuses_an_unsupported_compression_method_by_name ... ok
+test interpreter::tests::edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end ... ok
+test ffi::tests::edge_the_handle_registry_is_bounded_and_reuses_closed_slots ... ok
+test interpreter::tests::edge_a_fiber_handle_from_another_vm_is_refused ... ok
+test interpreter::tests::edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence ... ok
+test interpreter::tests::edge_a_give_back_inside_two_loops_returns_the_outer_answer ... ok
+test interpreter::tests::edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked ... ok
+test interpreter::tests::edge_a_give_back_with_a_failing_expression_is_reported_at_the_call ... ok
+test interpreter::tests::edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function ... ok
+test interpreter::tests::edge_a_return_in_either_branch_leaves_the_trailing_return_unreached ... ok
+test interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived - should panic ... ok
+test interpreter::tests::edge_a_return_with_a_failing_expression_inside_a_loop_is_reported ... ok
+test interpreter::tests::edge_a_valueless_return_from_a_repeat_loop_answers_nothing ... ok
+test interpreter::tests::edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope ... ok
+test interpreter::tests::edge_observing_bindings_restarts_the_frame_base ... ok
+test interpreter::tests::edge_explicit_limits_normalize_zero_call_depth_for_stack_and_vm ... ok
+test doc_server::tests::edge_doc_files_stops_at_the_entry_scan_budget ... ok
+test interpreter::tests::edge_parallel_child_panic_is_clean_in_the_tree_walking_engine ... ok
+test interpreter::tests::edge_parallel_live_worker_cap_is_enforced_through_the_tree_walking_engine ... ok
+test interpreter::tests::edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight ... ok
+test interpreter::tests::edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths ... ok
+test interpreter::tests::edge_parallel_cancelled_reduce_stops_ordered_merge ... ok
+test interpreter::tests::edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order ... ok
+test intrusive::tests::edge_empty_payload_still_has_a_header ... ok
+test intrusive::tests::edge_make_mut_copies_when_an_external_weak_handle_exists ... ok
+test intrusive::tests::edge_weak_handle_does_not_keep_the_payload_alive ... ok
+test intrusive::tests::make_mut_copies_when_shared_and_writes_in_place_when_unique ... ok
+test lexer::tests::test_bare_dollar_is_still_a_lexer_error ... ok
+test lexer::tests::test_hello_world ... ok
+test lexer::tests::test_keywords ... ok
+test lexer::tests::test_last_value_is_one_identifier ... ok
+test lexer::tests::test_last_value_name_does_not_swallow_a_suffix ... ok
+test lexer::tests::test_numbers ... ok
+test logging::tests::a_known_instant_is_formatted_in_utc_to_the_millisecond ... ok
+test logging::tests::edge_a_pre_epoch_host_clock_reaches_the_timestamp_formatter ... ok
+test logging::tests::edge_a_pre_epoch_instant_keeps_its_timestamp ... ok
+test logging::tests::edge_an_instant_past_chronos_range_means_no_timestamp ... ok
+test logging::tests::edge_no_clock_means_a_record_without_a_timestamp ... ok
+test manifest::tests::a_lock_digest_that_cannot_be_verified_is_refused ... ok
+test manifest::tests::an_empty_lockfile_path_is_refused_as_missing_not_escaping ... ok
+test matrix::tests::dense_kernels_match_scalar_baselines ... ok
+test interpreter::tests::edge_parallel_spawn_failure_is_clean_in_the_tree_walking_engine ... ok
+test matrix::tests::edge_dense_kernels_propagate_nan_and_handle_empty_or_single_elements ... ok
+test matrix::tests::edge_contiguous_kernels_refuse_non_contiguous_layouts ... ok
+test matrix::tests::edge_matmul_work_limit_allows_the_exact_threshold ... ok
+test matrix::tests::edge_matrix_builtin_rejects_nan_elements_cleanly ... ok
+test package::tests::edge_advisory_malformed_version_and_affected_fields_are_refused ... ok
+test package::tests::edge_advisory_non_text_typed_fields_are_refused ... ok
+test package::tests::edge_current_project_root_refuses_marker_only_directory_without_manifest ... ok
+test package::tests::edge_tree_reports_declared_dependency_missing_from_resolution ... ok
+test package::tests::edge_typosquat_exact_name_case_variants_are_not_distance_zero_refusals ... ok
+test matrix::tests::edge_matmul_work_limit_refuses_one_step_over ... ok
+test parallel::tests::edge_chunk_output_bytes_counts_newline_and_clamps ... ok
+test parallel::tests::edge_chunk_output_gate_abort_wakes_waiters ... ok
+test parallel::tests::edge_chunk_output_gate_caps_aggregate_bytes_in_chunk_order ... ok
+test parallel::tests::edge_chunk_output_gate_release_refunds_merge_slot ... ok
+test parallel::tests::edge_chunk_output_gate_release_refunds_only_the_active_chunk ... ok
+test parallel::tests::edge_chunk_step_allowance_handles_tiny_remaining_budget ... ok
+test parallel::tests::edge_chunk_step_allowance_window_inherits_consumption_across_items ... ok
+test parallel::tests::edge_chunk_step_allowances_partition_the_remaining_budget ... ok
+test parallel::tests::edge_chunk_step_start_carries_consumed_budget_forward ... ok
+test parallel::tests::edge_collection_call_rejects_a_non_function_callback ... ok
+test parallel::tests::edge_collection_plan_failure_refuses_exhausted_worker_budget ... ok
+test parallel::tests::edge_collection_reservation_matches_actual_spawned_os_threads ... ok
+test parallel::tests::edge_collection_work_budget_caps_aggregate_speculation_across_threads ... ok
+test parallel::tests::edge_chunk_output_gate_child_forwards_to_the_enclosing_budget ... ok
+test parallel::tests::edge_limit_discriminants_classify_without_matching_the_message ... ok
+test parallel::tests::edge_ordered_merge_chunk0_spawn_failure_aborts_gate_without_starting_pool ... ok
+test parallel::tests::edge_ordered_merge_stop_delivers_no_later_chunks ... ok
+test parallel::tests::edge_ordered_merge_stop_preserves_worker_failure ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_propagates_callback_error ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_reports_task_panic ... ok
+test parallel::tests::edge_ordered_merge_zero_workers_spawns_nothing_and_respects_stop ... ok
+test parallel::tests::edge_output_budget_accepts_exact_limit_and_stays_full ... ok
+test parallel::tests::edge_output_budget_error_is_clean ... ok
+test parallel::tests::edge_output_bytes_of_counts_unicode_and_empty_lines ... ok
+test parallel::tests::edge_parallel_parses_empty_and_refuses_non_functions ... ok
+test parallel::tests::edge_parallel_rejects_more_than_the_child_limit ... ok
+test parallel::tests::edge_plan_collection_sequential_reserves_no_worker_slots ... ok
+test parallel::tests::edge_shared_step_budget_charges_exactly_to_the_limit_across_threads ... ok
+test parallel::tests::edge_work_stealing_ordered_single_worker_runs_chunks_in_order ... ok
+test parallel::tests::output_byte_accounting_clamps_every_boundary ... ok
+test parser::tests::a_literal_parses_in_both_forms_with_the_body_it_was_written_with ... ok
+test parser::tests::edge_a_block_whole_on_one_line_is_already_closed ... ok
+test parser::tests::edge_a_duplicate_multiple_assignment_name_points_at_the_repeat ... ok
+test parser::tests::edge_a_post_test_loop_is_closed_by_its_until_and_not_by_an_end ... ok
+
+[lines 300-1173 of 1544 cut (134 KB); full output saved to /home/runner/.local/share/opencode/shell/56acabdc982f04b491d8911805f6806e1fa12cbc/sh_2c80b5f8c001Ncn7128Z7gdFcX.out]
+
+test update_dispatch_tests::edge_update_dispatch_preserves_upgrade_alias_outside_projects ... ok
+test update_dispatch_tests::edge_update_dispatch_refuses_bare_separator_and_missing_flag_values ... ok
+test scheduler::tests::edge_run_io_batch_times_out_without_parking_forever ... ok
+test upgrade::tests::edge_apply_release_installs_from_a_github_asset_digest ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_a_checksum ... ok
+test upgrade::tests::edge_apply_release_refuses_a_release_without_the_host_asset ... ok
+test upgrade::tests::edge_cache_refresh_preserves_the_notice_throttle ... ok
+test upgrade::tests::edge_apply_release_installs_a_local_release ... ok
+test upgrade::tests::edge_check_with_explicit_version_reports_that_release ... ok
+test upgrade::tests::edge_download_budget_is_not_the_metadata_budget ... ok
+test upgrade::tests::edge_explicit_version_installs_even_when_not_newer ... ok
+test upgrade::tests::edge_failed_update_check_is_negatively_cached ... ok
+test upgrade::tests::edge_read_capped_rejects_declared_and_actual_oversize ... ok
+test upgrade::tests::edge_release_metadata_body_past_the_cap_is_refused ... ok
+test upgrade::tests::edge_failed_check_does_not_rearm_the_notice_throttle ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step ... ok
+test upgrade::tests::edge_successful_update_check_records_latest ... ok
+test value::cycle_registry_tests::edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending ... ok
+test value::cycle_registry_tests::edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass ... ok
+test value::cycle_registry_tests::edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle ... ok
+test value::cycle_registry_tests::edge_a_thread_candidate_is_consumed_by_its_own_collection ... ok
+test value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection ... ok
+test value::cycle_registry_tests::edge_another_threads_collection_does_not_clear_this_threads_candidate ... ok
+test value::cycle_registry_tests::edge_busy_bounded_step_preserves_dead_buffer_for_next_step ... ok
+test value::cycle_registry_tests::edge_busy_step_preserves_deferred_obligation_until_end_of_run ... ok
+test value::cycle_registry_tests::edge_cache_frame_snapshot_deep_list_tears_down_iteratively ... ok
+test value::cycle_registry_tests::edge_collected_cache_cycle_cannot_be_revived - should panic ... ok
+test value::cycle_registry_tests::edge_cadence_step_runs_registry_backstop_on_buffer_overflow ... ok
+test value::cycle_registry_tests::edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass ... ok
+test value::cycle_registry_tests::edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end ... ok
+test value::cycle_registry_tests::edge_construction_alone_does_not_initialize_the_cycle_registry ... ok
+test value::cycle_registry_tests::edge_cycle_through_cache_frame_snapshot_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_cycle_with_a_constructed_member_is_reclaimed ... ok
+test value::cycle_registry_tests::edge_dead_roots_at_the_head_do_not_starve_a_live_cycle_in_the_same_step ... ok
+test value::cycle_registry_tests::edge_end_of_run_collect_terminates_with_mutations_between_steps ... ok
+test value::cycle_registry_tests::edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step ... ok
+test value::cycle_registry_tests::edge_explicit_collection_sweeps_registry_even_with_live_candidates ... ok
+test value::cycle_registry_tests::edge_explicit_collection_clears_overflow_backstop ... ok
+test value::cycle_registry_tests::edge_handle_appearing_after_the_root_pass_is_not_cleared ... ok
+test value::cycle_registry_tests::edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge ... ok
+test value::cycle_registry_tests::edge_large_cycle_is_reclaimed_mid_run_while_unrelated_records_are_written ... ok
+test value::cycle_registry_tests::edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect ... ok
+test value::cycle_registry_tests::edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node ... ok
+test value::cycle_registry_tests::edge_other_threads_complete_collection_discharges_deferred_purple_work ... ok
+test value::cycle_registry_tests::edge_many_dead_candidates_do_not_grow_the_registry_without_bound ... ok
+test value::cycle_registry_tests::edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick ... ok
+test value::cycle_registry_tests::edge_overflow_raised_during_the_backstop_survives_for_the_next_step ... ok
+test value::cycle_registry_tests::edge_releasing_a_shared_value_marks_a_cycle_candidate ... ok
+test value::cycle_registry_tests::edge_plain_record_writes_do_not_force_registry_sweeps ... ok
+test value::cycle_registry_tests::edge_reused_address_is_buffered_after_stale_root_dies ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep ... ok
+test value::cycle_registry_tests::edge_step_compacts_dead_roots_but_keeps_live_buffered_roots ... ok
+test value::cycle_registry_tests::edge_unshared_container_release_buffers_its_shared_cycle_child ... ok
+test value::cycle_registry_tests::edge_releasing_the_only_handle_of_a_self_cycle_buffers_it ... ok
+test value::representation_invariants_tests::edge_heap_pointer_encoding_rejects_unaligned_and_oversized_addresses ... ok
+test value::representation_invariants_tests::edge_heap_value_crosses_threads_with_shared_node ... ok
+test value::representation_invariants_tests::edge_high_heap_addresses_use_the_indirect_side_table_without_panicking ... ok
+test value::representation_invariants_tests::edge_indirect_heap_slot_reuse_rebinds_the_lookup_to_the_new_node ... ok
+test value::representation_invariants_tests::edge_indirect_heap_values_round_trip_and_release_their_slot ... ok
+test value::representation_invariants_tests::edge_inline_scalars_have_no_node_identity ... ok
+test value::representation_invariants_tests::edge_value_identity_requires_a_heap_allocation ... ok
+test version_tests::edge_version_heading_is_non_empty_and_has_no_trailing_whitespace ... ok
+test version_tests::edge_version_heading_rejects_a_stale_literal ... ok
+test version_tests::version_heading_names_the_crate_version ... ok
+[unrelated thread]
+test wasm::tests::edge_an_unrelated_thread_is_not_part_of_an_open_capture ... ok
+test value::module_scope_tests::edge_module_scope_attaches_beyond_128_containers_without_stack_growth ... ok
+test window::tests::edge_normalize_event_rejects_inline_scalar_text_fields_by_type_name ... ok
+test window::tests::failure_missing_event_field_differs_from_present_inline_scalar ... ok
+test window::tests::edge_normalize_event_accepts_text_fields_with_inline_scalar_coordinates ... ok
+test runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error ... ok
+test doc_link_tests::doc_links_resolve_to_public_items ... ok
+
+test result: ok. 1161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.54s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 12.13s
+[1m[92m     Running[0m tests/phase_226_module_resolution_edge_test.rs (target/debug/build/redblue/38e7c6ec0e9cd301/out/phase_226_module_resolution_edge_test-38e7c6ec0e9cd301)
+
+running 9 tests
+test edge_bundler_inlines_selected_module_from_multi_module_file ... ok
+test edge_bundler_inlines_snake_case_module_for_pascal_case_import ... ok
+test edge_bundler_inlines_declared_module_after_leading_import ... ok
+test edge_app_toml_and_manifest_are_recognized_test_roots ... ok
+test edge_imported_file_with_leading_import_and_matching_module_exposes_exports ... ok
+test edge_exact_case_root_file_wins_over_snake_case_fallback_everywhere ... ok
+test edge_pascal_case_import_snake_file_with_two_modules_binds_selected_module ... ok
+test edge_missing_module_and_private_helper_fail_cleanly_on_both_engines ... ok
+test edge_pascal_case_import_falls_back_to_snake_case_module_on_both_engines ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.62s
+[1m[92m     Running[0m tests/phase_218_module_resolution_visibility_test.rs (target/debug/build/redblue/489ff67625008b40/out/phase_218_module_resolution_visibility_test-489ff67625008b40)
+
+running 66 tests
+7
+31
+21
+7
+31
+21
+7
+31
+test edge_bundler_prefers_modules_rbl_over_src_rbl ... ok
+21
+test edge_bundler_embeds_src_module_when_modules_is_absent ... ok
+test edge_bundler_embeds_src_redblue_module_when_modules_is_absent ... ok
+test edge_bundler_embeds_src_rb_module_when_modules_is_absent ... ok
+test edge_declared_module_function_reads_later_hidden_set_on_both_engines ... ok
+test edge_declared_module_functions_reach_later_private_helpers_on_both_engines ... ok
+test edge_bundler_prefers_src_rbl_over_modules_rb_stub ... ok
+test edge_declared_module_property_missing_member_answers_nothing_on_both_engines ... ok
+test edge_declared_module_property_does_not_shadow_bound_record_on_both_engines ... ok
+test edge_bundler_prefers_src_rbl_over_modules_redblue ... ok
+test edge_declared_module_property_reads_exported_value_through_alias_on_both_engines ... ok
+test edge_explicit_nothing_restored_after_failed_multiple_assignment_on_both_engines ... ok
+test edge_explicit_nothing_restored_after_failed_import_on_both_engines ... ok
+test edge_explicit_export_unlisted_helper_reaches_later_unlisted_sibling_on_both_engines ... ok
+test edge_deeply_nested_src_tree_is_bounded_and_falls_back_cleanly ... ok
+test edge_explicit_nothing_survives_fiber_fork_and_snapshot_on_both_engines ... ok
+test edge_find_project_root_and_bare_rb_test_resolve_package_marker_root ... ok
+test edge_explicit_nothing_shadows_declared_module_property_on_both_engines ... ok
+test edge_exported_shared_dag_attaches_module_scope_without_exponential_walk ... ok
+test edge_import_placeholder_still_resolves_declared_module_property_on_both_engines ... ok
+test edge_missing_module_import_is_an_error_on_both_engines ... ok
+test edge_local_shadowing_module_name_in_property_read_on_both_engines ... ok
+test edge_missing_module_is_refused_cleanly_on_both_engines ... ok
+test edge_module_file_property_refuses_private_member_through_alias_on_both_engines ... ok
+test edge_module_function_scope_equality_matches_scope_identity ... ok
+test edge_module_function_groupby_hash_agrees_with_equality_on_both_engines ... ok
+test edge_module_list_held_function_literal_gains_module_scope_on_both_engines ... ok
+test edge_module_container_held_declared_helper_reaches_later_sibling_on_both_engines ... ok
+test edge_module_file_container_export_reaches_later_sibling_on_both_engines ... ok
+test edge_module_resolves_from_src_rb_on_both_engines ... ok
+test edge_module_functions_reach_later_sibling_helpers_on_both_engines ... ok
+test edge_module_member_property_through_alias_on_both_engines ... ok
+test edge_module_top_level_set_can_call_declared_helper_on_both_engines ... ok
+test edge_module_resolves_from_src_redblue_on_both_engines ... ok
+test edge_modules_redblue_is_outranked_by_src_rbl ... ok
+test edge_nested_package_marker_root_beats_enclosing_manifest ... ok
+test edge_package_command_refuses_marker_only_directory_without_manifest ... ok
+test edge_package_json_beside_ruby_rb_source_is_not_a_package_root ... ok
+test edge_nested_declared_module_keeps_inner_scope_when_reexported_on_both_engines ... ok
+test edge_native_declared_module_property_read_falls_back_to_bytecode ... ok
+test edge_package_marker_that_is_not_a_regular_file_is_refused ... ok
+test edge_package_json_beside_symlinked_rbl_source_is_a_package_root ... ok
+test edge_package_json_with_only_tests_source_is_a_package_root ... ok
+test edge_property_receiver_flag_is_scoped_to_module_and_import_names ... ok
+test edge_rb_toml_bom_package_header_is_accepted ... ok
+test edge_rb_toml_multiline_string_package_is_not_a_marker ... ok
+test edge_rb_toml_non_utf8_marker_is_refused_without_panicking ... ok
+test edge_rb_toml_package_header_with_trailing_comment_is_accepted ... ok
+test edge_private_helper_in_declared_module_is_not_exported ... ok
+test edge_rb_toml_package_with_legacy_rb_source_is_a_package_root ... ok
+test edge_package_src_module_resolves_for_explicit_test_file_on_both_engines ... ok
+test edge_same_directory_manifest_takes_precedence_over_package_marker ... ok
+test edge_rbl_module_outranks_rb_path_stub_on_both_engines ... ok
+test edge_src_rbl_module_outranks_src_rb_sibling_on_both_engines ... ok
+test edge_returned_module_helper_keeps_sibling_scope_on_both_engines ... ok
+test edge_src_redblue_module_outranks_modules_rb_stub_for_engines_and_bundler ... ok
+test edge_stage2_agrees_on_variable_receiver_property_read ... ok
+test edge_stage2_agrees_on_import_alias_property_reads_with_later_module ... ok
+test edge_stage2_agrees_on_nested_property_and_member_read_chain ... ok
+test edge_module_scope_attaches_beyond_128_containers_on_both_engines ... ok
+test edge_unbound_existing_module_alias_property_errors_on_both_engines ... ok
+test edge_unbound_declared_module_receiver_property_errors_on_both_engines ... ok
+test edge_unbound_import_receiver_property_errors_instead_of_answering_nothing_on_both_engines ... ok
+test edge_test_root_ignores_intermediate_unrelated_package_marker ... ok
+test edge_unrelated_js_package_with_src_does_not_shadow_enclosing_manifest ... ok
+test edge_stage2_refuses_malformed_property_read_with_a_clean_error ... ok
+
+test result: ok. 66 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.56s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.54s
+[1m[92m     Running[0m tests/bundle_test.rs (target/debug/build/redblue/ded8ecdeea64e5a4/out/bundle_test-ded8ecdeea64e5a4)
+
+running 41 tests
+test bundle_can_emit_runnable_bytecode ... ok
+test edge_bundle_bare_module_file_is_wrapped ... ok
+test edge_bundle_bare_set_name_that_looks_like_a_getter_is_preserved ... ok
+test bundle_runs_identically_with_sibling_modules_removed ... ok
+test edge_bundle_conditional_module_without_a_file_names_the_ordering_error ... ok
+test edge_bundle_circular_import_fails_cleanly ... ok
+test edge_bundle_conditional_then_unconditional_import_runs_the_body_once ... ok
+test edge_bundle_bytecode_preserves_a_module_files_bare_set_and_constant_names ... ok
+test edge_bundle_empty_output_path_is_a_usage_error ... ok
+test edge_bundle_embeds_a_local_module_that_shares_a_stdlib_name ... ok
+test edge_bundle_embedded_declaration_wins_over_a_sibling_file ... ok
+test edge_bundle_entry_declaration_after_an_import_is_an_ordering_error ... ok
+test edge_bundle_empty_module_file_is_wrapped ... ok
+test edge_bundle_export_widening_handles_a_shared_closing_line ... ok
+test edge_bundle_entry_declared_module_is_visible_to_a_module_file ... ok
+test edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries ... ok
+test edge_bundle_export_widening_uses_the_modules_real_closing_line ... ok
+test edge_bundle_export_widening_preserves_a_compact_closing_end ... ok
+test edge_bundle_missing_entry_file_names_the_path ... ok
+test edge_bundle_missing_module_names_the_dependency ... ok
+test edge_bundle_guard_sentinel_does_not_clobber_a_program_binding ... ok
+test edge_bundle_mixed_module_file_is_refused_cleanly ... ok
+test edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import ... ok
+test edge_bundle_module_declared_in_a_skipped_loop_uses_the_file ... ok
+test edge_bundle_module_declared_in_a_skipped_unless_uses_the_file ... ok
+test edge_bundle_module_declared_in_a_taken_branch_wins_over_the_file ... ok
+test edge_bundle_module_declared_in_an_uncalled_function_uses_the_file ... ok
+test edge_bundle_module_declared_in_an_untaken_else_uses_the_file ... ok
+test edge_bundle_module_declared_inside_a_conditional_is_importable ... ok
+test edge_bundle_nested_module_is_not_live_before_its_outer_module_runs ... ok
+test edge_bundle_module_declared_inside_a_module_file_is_importable ... ok
+test edge_bundle_nested_module_declared_before_an_import_is_live_for_its_dependency ... ok
+test edge_bundle_nested_declaration_in_a_taken_conditional_file_wins_over_the_file ... ok
+test edge_bundle_preserves_a_carriage_return_inside_a_string_literal ... ok
+test edge_bundle_preserves_a_module_files_bare_set_and_constant_names ... ok
+test edge_bundle_preserves_every_bare_multiple_assignment_target ... ok
+test edge_bundle_refuses_a_module_whose_manifest_declares_capabilities ... ok
+test edge_bundle_transitive_missing_module_is_an_error ... ok
+test edge_bundle_resolves_transitive_module_imports ... ok
+test edge_bundle_renamed_file_is_not_live_before_its_later_declaration ... ok
+test edge_bundle_widens_exports_like_loading_a_module_file ... ok
+
+test result: ok. 41 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+[1m[92m   Compiling[0m redblue v0.58.5 (/home/runner/work/rbops/rbops/redblue)
+[1m[92m    Finished[0m `test` profile [unoptimized] target(s) in 0.67s
+[1m[92m     Running[0m tests/module_system_test.rs (target/debug/build/redblue/7dbe60bececb7d4c/out/module_system_test-7dbe60bececb7d4c)
+
+running 84 tests
+test cli_flags::declared_flags_parse_into_a_typed_record ... ok
+Usage: [options] [arguments]
+
+Options:
+  --count <number> (required)
+  --help, -h  show this help
+test cli_flags::argument_list_failures_name_the_item ... ok
+body ran
+test cli_flags::defaults_must_have_the_declared_type ... ok
+2
+test cli_flags::declaration_shape_failures_name_the_declaration ... ok
+test cli_flags::cli_module_prints_usage_and_skips_the_body_for_help ... ok
+test cli_flags::edge_boolean_values_and_unicode_survive_the_parse ... ok
+test cli_flags::edge_empty_declaration_and_no_arguments ... ok
+test cli_flags::duplicate_reserved_and_unusable_names_are_refused ... ok
+Usage: [options] [arguments]
+
+Options:
+  --count <number> (required)
+  --help, -h  show this help
+test cli_flags::edge_flag_value_forms_cover_equals_empty_and_no_arguments ... ok
+test cli_flags::edge_help_in_value_position_answers_usage ... ok
+test cli_flags::edge_help_does_not_run_a_body_that_would_fail ... ok
+test cli_flags::edge_help_skips_required_flags_and_double_dash_ends_flags ... ok
+test cli_flags::edge_inline_value_on_a_value_less_flag_is_refused ... ok
+yes
+after
+test cli_flags::edge_negative_positionals_are_values_not_unknown_flags ... ok
+test cli_flags::edge_parse_failures_are_catchable_in_redblue ... ok
+test cli_flags::edge_path_flags_are_path_values_and_defaults_fill_in ... ok
+test cli_flags::edge_missing_value_before_another_flag_names_the_flag_and_type ... ok
+test cli_flags::edge_usage_lists_a_flag_added_to_the_declaration ... ok
+test cli_flags::repeated_flags_last_wins_after_a_positional ... ok
+test cli_flags::failures_name_the_flag_that_was_wrong ... ok
+5
+test edge_a_declared_module_does_not_bind_a_same_named_files_members ... ok
+test edge_a_conditional_module_does_not_hide_a_same_named_files_members ... ok
+test edge_a_module_constant_is_a_global_and_not_a_published_member ... ok
+declared
+test cli_flags::malformed_declarations_are_refused ... ok
+test cli_flags::numeric_boundary_refuses_non_finite_text_and_keeps_negatives ... ok
+test edge_a_declared_module_owns_its_name_over_a_same_named_file ... ok
+test edge_a_published_modules_file_outranks_the_src_copy ... ok
+test edge_alias_call_of_an_unknown_member_names_it ... ok
+test edge_a_package_src_module_is_importable_from_the_package_root ... ok
+test edge_a_module_function_outranks_a_builtin_of_the_same_name ... ok
+test edge_empty_module_declaration_is_accepted ... ok
+test edge_export_of_an_undefined_name_is_refused ... ok
+test edge_circular_import_is_a_caught_runtime_error ... ok
+test edge_malformed_module_declarations_are_parser_errors ... ok
+test edge_module_declaration_without_a_name_is_refused ... ok
+test edge_import_alias_shadowing_a_local_is_the_local ... ok
+test edge_duplicate_export_names_publish_once ... ok
+test edge_module_member_argument_type_mismatch_is_the_builtin_error ... ok
+test edge_module_redeclared_in_the_same_file_is_refused ... ok
+test edge_module_with_nothing_exported_binds_nothing ... ok
+test edge_unknown_import_name_is_an_error_that_names_it ... ok
+test export_all_publishes_the_modules_functions ... ok
+test import_alias_accepts_the_older_to_spelling ... ok
+test import_alias_binds_the_module_name ... ok
+test module_declaration_parses_and_runs ... ok
+test visibility::edge_a_module_in_a_block_does_not_shadow_a_later_same_named_parameter ... ok
+test module_membership_reaches_across_two_modules ... ok
+test visibility::edge_a_conditional_module_declaration_reusing_a_variable_name_refuses_private ... ok
+test import_alias_reaches_a_module_files_function ... ok
+test visibility::edge_a_module_reaches_its_own_private_helper ... ok
+test visibility::edge_a_nested_module_cannot_reach_the_enclosing_modules_private_member ... ok
+test visibility::edge_a_private_module_helper_is_refused_from_outside ... ok
+test visibility::edge_a_rebinding_before_a_conditional_stays_shadowed_after_it ... ok
+test visibility::edge_a_module_metadata_mutation_inside_a_deferred_or_conditional_body_does_not_leak ... ok
+test visibility::edge_a_rebinding_inside_a_deferred_or_conditional_body_does_not_shadow_the_alias ... ok
+test visibility::edge_a_private_recursive_helper_is_callable_inside_but_not_outside ... ok
+test visibility::edge_a_same_scope_rebinding_of_a_module_alias_is_the_value ... ok
+test visibility::edge_duplicate_and_misplaced_visibility_modifiers_are_parser_errors ... ok
+test visibility::edge_a_shadowed_module_alias_is_the_local_not_the_module ... ok
+test visibility::edge_bare_module_file_honors_private_modifier ... ok
+test visibility::edge_explicit_public_modifier_formats_to_the_default ... ok
+test visibility::edge_empty_visibility_module_exports_no_members ... ok
+test visibility::edge_declared_module_private_is_hidden_from_export_all ... ok
+test visibility::edge_export_list_mixing_public_and_private_refuses_the_private_name ... ok
+test visibility::edge_exporting_a_private_declaration_is_refused ... ok
+test visibility::edge_explicit_export_list_omitting_private_member_stays_valid ... ok
+test visibility::edge_first_import_inside_conditional_still_refuses_private ... ok
+test visibility::edge_legacy_module_without_modifiers_stays_public ... ok
+test visibility::edge_module_file_export_list_naming_an_object_is_refused ... ok
+test visibility::edge_module_file_explicit_export_list_publishes_only_listed_members ... ok
+test visibility::edge_module_file_export_list_naming_private_is_refused ... ok
+test visibility::edge_private_modifier_survives_formatting ... ok
+test visibility::edge_private_member_is_refused_through_every_alias ... ok
+test visibility::edge_private_only_bare_module_hides_its_only_member ... ok
+test visibility::edge_property_access_to_a_private_module_member_is_refused ... ok
+test visibility::edge_private_names_do_not_leak_between_modules ... ok
+test visibility::edge_top_level_private_declaration_is_accepted_and_inert ... ok
+test visibility::edge_public_marker_publishes_the_declaration ... ok
+test visibility::edge_unlisted_module_file_constant_refuses_multiple_assignment_rebind ... ok
+test visibility::edge_visibility_keywords_are_reserved_from_identifier_positions ... ok
+test visibility::edge_visibility_modifier_outside_a_module_is_refused ... ok
+test visibility::edge_module_file_export_list_hides_unlisted_variables ... ok
+test visibility::edge_transitive_reexport_does_not_leak_a_private_helper ... ok
+test visibility::edge_unlisted_module_file_variables_keep_constant_refusals ... ok
+
+test result: ok. 84 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+
+[1m== manifest[0m
+  [32mPASS[0m phase phase-226 is declared in /home/runner/work/rbops/rbops/rbops/phases.json
+
+[1m== report[0m
+  [32mPASS[0m /home/runner/work/rbops/rbops/phases/phase-226/REPORT.md exists
+  [32mPASS[0m section: What changed
+  [32mPASS[0m section: Tests added
+  [32mPASS[0m section: Gates
+  [32mPASS[0m section: Known gaps
+  [32mPASS[0m report has at least one real evidence row
+
+[1m== diff hygiene[0m
+  [32mPASS[0m forbidden-path scan done
+  [32mPASS[0m no gate-weakening constructs added
+  [32mPASS[0m no scratch files
+  [32mPASS[0m diff substance: +743 -155 (min +5)
+  [32mPASS[0m implementation touched src/ (must_touch: src/ tests/ docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md)
+
+[1m== cargo fmt[0m
+  [33mSKIP[0m cargo fmt — needs a build; preflight does not build
+
+[1m== examples[0m
+  [33mSKIP[0m examples — needs a build; preflight does not build
+
+[1m== test policy[0m
+  [32mPASS[0m failure-asserting test present: 2
+  [32mPASS[0m test quota met: 9 rust / 0 redblue (need 3 or 2)
+  [32mPASS[0m edge case test present: 9
+  [32mPASS[0m no newly skipped tests
+
+[1m== report honesty[0m
+  [33mWARN[0m report claims 1161 passing, actual run has 5545 — under-claimed, fix the number
+  [32mPASS[0m reported test count (1161) does not exceed actual (5545)
+
+[33m╔══════════════════════════════════════╗[0m
+[33m║ PREFLIGHT CLEAN — phase-226           ║[0m
+[33m║ diff-based checks only; no build run ║[0m
+[33m╚══════════════════════════════════════╝[0m
+> build · deepseek-v4.1-flash-free
+Fixed all reviewer findings for phase-226:
+
+1. **BLOCKER — bundler snake_case declarations**: `inline_source` now resolves declarations via shared name matching (exact, snake_case, or matching snake_case spelling), accepts snake_case declarations for PascalCase imports, and renames the bundled declaration to the import name so the bundled import resolves. Genuine unrelated declaration names still error.
+2. **MAJOR — multi-module snake_case binding**: added `declared_module_name` / `module_body_for` and updated runtime, analyzer, interpreter, bytecode VM, and bundler call sites to resolve the effective declared name once before selecting the module body. `module_bindings_named` now binds the selected declaration in multi-module snake_case files.
+3. **MAJOR — shared precedence**: extracted `runtime::module_search_candidates` and used it in interpreter, bytecode VM, and bundler so all three search candidates in the same order.
+4. **MINOR — project docs**: updated `find_test_root` doc comment to document `[app]` roots.
+5. **Tests**: added four regression tests covering snake_case multi-module binding, snake_case bundling for PascalCase imports, multi-module bundling, and shared exact-case-over-snake-case precedence.
+
+Validation run:
+- `cargo fmt --all -- --check` — pass
+- `cargo clippy --all-targets -- -D warnings` — pass
+- `cargo test --lib` — 1161 passed
+- `cargo test --test phase_226_module_resolution_edge_test` — 9 passed
+- Additional targeted suites: phase-218 (66), bundle_test (41), module_system_test (84) — all passed
+- `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-226"` — PREFLIGHT CLEAN
