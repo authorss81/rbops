@@ -8,7 +8,7 @@
 | src/channel.rs | +6 −0 | Promote the complete value graph at the channel send boundary before another thread can observe the payload |
 | src/parallel.rs | +8 −0 | Promote `parallel.run` task closures and collection-call input graphs at the worker spawn boundary |
 | src/runtime.rs | +10 −3 | Text `+` reuses a unique left text via `Value::try_concat_text` before falling back to `SmallString::concat`; owned list builtins use the unique-owner reuse helpers |
-| tests/phase_342_memory_layer2_test.rs | +968 | 8 integration tests covering zero shared atomic RMW on local heap clone/drop, recursive Send-boundary promotion, cross-thread channel/parallel leak verification, unique-owner List/Record/Object/Text reuse, zero-extra-allocation paths with counting allocator, weak/shared header promotion semantics, and explicit type/bounds failure diagnostics |
+| tests/phase_342_memory_layer2_test.rs | +1037 | 9 integration tests covering zero shared atomic RMW on local heap clone/drop, recursive Send-boundary promotion, cross-thread channel/parallel leak verification, unique-owner List/Record/Object/Text reuse, zero-extra-allocation paths with counting allocator, weak/shared header promotion semantics, language-level consuming map/filter reuse on both engines, and explicit type/bounds failure diagnostics |
 | docs/PERFORMANCE_HISTORY.md | +59 | Same-machine v0.59.1 vs current release benchmark table, hardware profile, deterministic RC/allocation evidence, and focused heap-clone overhead note |
 | phases/phase-342/REPORT.md | new | This report |
 
@@ -22,6 +22,7 @@
 | tests/phase_342_memory_layer2_test.rs::edge_perceus_record_object_and_text_reuse_preserve_cow | unicode/empty/duplicate_missing_keys: unique record/object existing-field updates and missing-field inserts keep node identity; shared aliases copy on write; text append/concat keep node identity for long, short, empty, escaped, emoji/CJK/RTL/combining text and reject shared in-place concat |
 | tests/phase_342_memory_layer2_test.rs::edge_perceus_unique_operations_perform_zero_extra_allocations | resource_limit: counting allocator observes **0** allocations for unique list append inside spare capacity, `set_index`, warm `map`/`filter`, record/object field update, long text append/concat inside spare capacity, and inline short-text append; positive control proves a heap list construction allocates |
 | tests/phase_342_memory_layer2_test.rs::edge_shared_header_promotion_and_weak_reuse_semantics | weak/shared boundary: local `Shared` clone/drop uses local fast path only; weak handle forces COW; `try_get_mut` returns `SharedBorrowError`; explicit promotion makes weak upgrade atomic and cross-thread shared use sound |
+| tests/phase_342_memory_layer2_test.rs::edge_language_map_and_filter_reuse_consuming_transform_on_both_engines | empty/singleton/boundary: language `map`/`filter` consume unique receivers in place on both walker and bytecode engines while preserving shared aliases |
 | tests/phase_342_memory_layer2_test.rs::failure_perceus_bounds_and_type_mismatches_are_rejected | failure assertion: non-list `set_index`, empty-list index 0, singleton out-of-bounds indices 1/999 name the error and length; non-container `set_field`/`append`/`append_text`/`try_concat_text` return false; non-list `map`/`filter` return `Error::Runtime` |
 
 ## Edge-case matrix
@@ -42,8 +43,8 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
-| cargo test --lib | 1174 passed, 0 failed |
-| cargo test --test phase_342_memory_layer2_test | 8 passed, 0 failed |
+| cargo test --lib | 1177 passed, 0 failed |
+| cargo test --test phase_342_memory_layer2_test | 9 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-342" | PREFLIGHT CLEAN |
 
 ## Invariants touched
