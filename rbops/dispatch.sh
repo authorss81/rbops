@@ -353,9 +353,10 @@ cmd_select() {
           else 1
           end
         ),
+        _sub: (if ((.title // "") | test("MEM-001")) then 0 else 1 end),
         _num: ((.id | ltrimstr("phase-")) | tonumber)
       })
-    | sort_by([._tier, ._num])
+    | sort_by([._tier, ._sub, ._num])
     | .[].id
   ' "$PHASES" 2>/dev/null | tr -d '\r' )"
 
