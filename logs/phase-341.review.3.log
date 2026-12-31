@@ -1,0 +1,36 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the changed files efficiently. Let me start with the lib.rs run path and value.rs leak-verifier code.
+[0m✱ [0mGrep "env::var|REDBLUE_LEAK_VERIFY|--leak-verify|leak_verify|finish\(|LeakVerification|write_error|process::exit|exit\(" [90min src/lib.rs · 82 matches[0m
+[0m✱ [0mGrep "LeakVerification|leak_verify|LeakSnapshot|LeakReport|leak_verification_snapshot|needs_leak_verify|leak_verifier" [90min src · 50 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the leak-verify run path in lib.rs and the relevant dispatch.
+[0m→ [0mRead src/lib.rs [90m[offset=1620, limit=80][0m
+[0m→ [0mRead src/lib.rs [90m[offset=805, limit=80][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the LeakVerification implementation in value.rs.
+[0m→ [0mRead src/value.rs [90m[offset=6350, limit=180][0m
+[0m→ [0mRead src/value.rs [90m[offset=6150, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check where tracking hooks are invoked and read the integration test file.
+[0m✱ [0mGrep "track_live_heap_node|untrack_live_heap_node|record_rc_operation|ACTIVE_LEAK_WINDOWS|LEAK_TRACKING_ENABLED|LEAK_RC_OPERATIONS" [90min src/value.rs · 24 matches[0m
+[0m→ [0mRead tests/phase_341_leak_verifier_test.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me read the remaining integration tests to check for weak/fake assertions.
+[0m→ [0mRead tests/phase_341_leak_verifier_test.rs [90m[offset=401, limit=194][0m
+[0m→ [0mRead tests/phase_341_leak_verifier_test.rs [90m[offset=201, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me verify the actual tracking hook placement in value.rs (construction/clone/drop and CycleCell drop/into_inner).
+[0m→ [0mRead src/value.rs [90m[offset=1255, limit=150][0m
+[0m→ [0mRead src/value.rs [90m[offset=3685, limit=55][0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+1. [MAJOR] src/value.rs:6306 — `LeakReport::is_clean` treats any non-positive signed delta as clean (`net_live_nodes <= 0` and every `net_nodes_by_kind` value `<= 0`, lines 6306-6312), so in a nested/overlapping window (a scenario this phase explicitly supports and tests) a leak can be masked: if the baseline holds one live node of a kind (e.g. a record) and during the window that baseline node is freed while a *new* record is leaked, `net_live_nodes == 0`, `net_nodes_by_kind["record"] == 0`, and `is_clean()` returns `true` — the verifier silently misses the leak. The primary CLI window is immune only because `start()` clears the map so baseline is 0, but the signed-delta comparison is not identity-based. Same masking applies to `net_indirect_entries`/`net_detached_registry_slots`. Fix: compare the live-node identity set (the `LIVE_HEAP_NODES` map is already keyed by address) between baseline and current, or at minimum require the *current* per-kind count not to exceed the baseline per-kind count of still-live baseline nodes; do not rely solely on signed totals. — VERIFIED: traced `LeakReport::between` (6285-6289) and `is_clean` (6306-6312) against the baseline snapshot captured in `LeakVerification::start` (6458); the masking requires only baseline>0 plus same-kind free+leak, neither of which is excluded. Note: `edge_leak_report_keeps_signed_deltas_consistent_with_snapshot_totals` (tests/phase_341_leak_verifier_test.rs:519-523) pins only *pure* negative cleanup, not the net-zero replacement case.
+
+2. [MAJOR] src/value.rs:6447 — `LeakVerification` is process-global, not isolated per window/thread: `ACTIVE_LEAK_WINDOWS`, `LEAK_TRACKING_ENABLED` and the single `LIVE_HEAP_NODES` map (lines 6156-6183) are shared by every window, and `leak_verification_snapshot()` (6368-6396) counts *all* tracked nodes in the process. If two threads each open a `LeakVerification` concurrently (the type is `pub` and re-exported at src/lib.rs:2210, so any embedder or any downstream `cargo test` with parallel tests can do this), each window's baseline includes the other window's live nodes, and a leak in one thread is attributed to the other (or masked via the signed-delta issue above). The added integration tests only stay deterministic because every in-process test serializes itself behind a private `SERIAL` mutex (tests/phase_341_leak_verifier_test.rs:24, 49-53); nothing in the library enforces or documents single-window/thread affinity. Fix: either make tracking state per-window/per-thread (thread-local node map or a per-window set), or reject concurrent `start()` beyond a single owner with a documented `Result`, or at minimum document the single-window constraint and stop exporting the API as a general harness. — VERIFIED: read `start`/`Drop` (6447-6499) and `leak_verification_snapshot` (6368-6396), which use globals with no thread/session key; read the test file's `SERIAL` guard (lines 24, 110, 200, 265, 291, 337, 380, 584) showing the tests mask this.
+
+3. [MINOR] src/value.rs:6295 — `LeakReport::indirect_unbalanced` is set from `current.indirect_unbalanced` (absolute process state), not a delta, unlike every other field of the report. If the baseline was already unbalanced for reasons predating the window, `is_clean()` (6311) fails for every run even when the window caused no leak; conversely an imbalance fixed during the window becomes clean. The other counters (`net_indirect_entries`, `net_detached_registry_slots`) use signed deltas, so the report's semantics are internally inconsistent. Fix: carry `baseline.indirect_unbalanced` and only fail on a *new* imbalance (`!baseline.unbalanced && current.unbalanced`) or on a non-zero net entry delta.
+
+4. [MINOR] src/value.rs:1356 — the new instrumentation adds an unconditional `LEAK_TRACKING_ENABLED` atomic acquire load to the interpreter's hot path on every heap `Value` clone (`Value::clone`, line 1356), every heap `Value` drop (line 1388), every `heap_arc` (line 1336) and every heap allocation (`encode_heap_arc`, line 1278), even when the leak verifier is disabled. AGENTS.md's Performance & Optimization Protocol requires before/after same-machine measurement for VM execution changes, and `docs/PERFORMANCE_HISTORY.md` (Phase 341 entry) records only the scalar zero-alloc/zero-RC baseline, not the default-path overhead added by these branches/loads. Fix: measure and record default-run before/after on the benchmark harness, or gate the check behind a compile-time feature flag so the production run pays nothing.
+
+REVIEW VERDICT: FINDINGS 4
