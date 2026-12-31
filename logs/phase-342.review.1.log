@@ -1,0 +1,34 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll inspect the core changed files. Starting with the unsafe RC header logic and the promotion walker.
+[0m→ [0mRead src/channel.rs [90m[offset=440, limit=60][0m
+[0m✱ [0mGrep "fn (promote_for_send|enter_local|promote|add_ref|release_ref|release_weak|try_lock_exclusive|unlock_exclusive|take_unique|add_weak|with_unique_kind_mut|take_unique_list_items|put_unique_list_items|into_mapped|into_filtered|try_concat_text|append_text)" [90min src · 26 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=3420, limit=200][0m
+[0m→ [0mRead src/value.rs [90m[offset=3640, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=430, limit=180][0m
+[0m→ [0mRead src/value.rs [90m[offset=3613, limit=50][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead tests/phase_342_memory_layer2_test.rs [90m[offset=1, limit=210][0m
+[0m→ [0mRead src/value.rs [90m[offset=3839, limit=70][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "TAG_HEAP_INDIRECT|fn heap_ptr|enum ValueKind|Indirect|fn promote_storage|fn with_kind" [90min src/value.rs · 30 matches[0m
+[0m✱ [0mGrep "fn |assert|expect\(|#\[test\]|#\[ignore\]" [90min tests/phase_342_memory_layer2_test.rs · 140 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=1280, limit=60][0m
+[0m✱ [0mGrep "promote_for_send|\.promote\(\)|promote_storage" [90min src · 25 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+FINDINGS:
+
+1. [MAJOR] src/value.rs:3615 and src/value.rs:3651 — The headline FBIP primitive (`into_mapped` / `into_filtered`) is reachable only from Rust tests, not from any Redblue program: the phase's own REPORT.md "Known gaps / follow-ups" states that the language-level `map`/`filter` builtins in `src/interpreter.rs` and `src/bytecode/vm.rs` "still allocate a fresh result list because their call paths borrow the receiver rather than consuming it; the unique-owner FBIP primitives are implemented as `Value::into_mapped`/`Value::into_filtered` and exercised directly here." That is hunt-list item 1 ("implemented where the code path is unreachable"): the phase claims Perceus/FBIP reuse, ships it as dead public API, and does not wire it into either engine. AGENTS.md hard rule 9 and the reviewer contract require either the real implementation or an explicit `[OPEN]` entry in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`; this change set adds no ledger entry (not in the file list). Fix: either wire consuming `map`/`filter` in `interpreter.rs`/`bytecode/vm.rs` (where the receiver is a moved register/scope slot, `into_mapped`/`into_filtered` can be called directly), or add the `[OPEN]` ledger entry naming `src/interpreter.rs` / `src/bytecode/vm.rs` before shipping. What would settle it: a grep for callers of `into_mapped`/`into_filtered` outside `value.rs` and `tests/` (I could not spend a call on that grep within budget).
+
+2. [MAJOR] src/intrusive.rs:176–189 and docs/PERFORMANCE_HISTORY.md:1390 — The "thread-local non-atomic" fast path replaces a single lock-free `fetch_add`/`fetch_sub` with two `SeqCst` loads (`mode.load` at lines 177 and 181) plus three `SeqCst` stores (`local_inflight.store(1)` at 180, `local_inflight.store(0)` at 185 via `leave_local` at 190–193) per clone/drop, and the phase's own measurement shows the result is *slower* than the baseline: the report's table records `--interpreter` `tight_int_loop` 0.1661 → 0.1869 (+12.5 %) and the focused 300k heap clone/drop loop 1.1406 s → 1.3163 s (0.87×), yet the prose at docs/PERFORMANCE_HISTORY.md:1397 claims "The standard suite medians stayed within run-to-run noise". A +12.5 % interpreter delta and a −13 % clone/drop delta are not noise. On top of that, the headline evidence (`shared_rc_atomic_operations() == 0`) is tautological: `record_shared_op()` is only called from the shared branches added by this same phase (`src/intrusive.rs:205, 283, 319, 366, 397, 856`), so the counter can never observe the `SeqCst` loads/stores the fast path still executes; it measures only that the new `enter_local` branch was taken, not that any atomic operation was avoided. Fix: drop the handshake to `Acquire`/`Release` (or keep a cached per-header owner token so the TLS lookup and `SeqCst` pair leave the hot path) and re-measure before claiming the local path is a win; correct the "run-to-run noise" sentence to state the measured regressions.
+
+3. [MAJOR] src/intrusive.rs:344 — `release_weak`'s local path computes `let next = previous - 1;` between `enter_local()` (line 341) and `leave_local()` (line 347). In a debug build a `weak_count` of 0 panics mid-section; because the panic unwinds before `leave_local()`, `local_inflight` remains 1 forever, and any other thread that later touches that header blocks permanently in `promote()`'s `while self.local_inflight.load(SeqCst) != 0 { spin_loop(); }` (src/intrusive.rs:161–166). Two compounding defects: the subtraction is unchecked where the sibling `release_ref` deliberately uses `saturating_sub` (src/intrusive.rs:253), and the inflight flag has no unwind guard, no `yield_now`, and no liveness bound. Fix: use `saturating_sub`/checked arithmetic (or `debug_assert!`), reset `local_inflight` through a guard value so any unwind clears it, and add `std::thread::yield_now()` in the spin loops (`promote` at 161–166, `add_ref` at 285–288, `release_ref` at 266–269, `wait_shared_count` at 196–203).
+
+4. [MINOR] src/value.rs:3623–3626 and src/value.rs:3659–3662 — The new `into_mapped` / `into_filtered` failure paths construct `Error::Runtime(..., Span::unknown())`, unlike `set_index_at` (src/value.rs:3506) which takes an explicit `Span`. When these are eventually wired into the interpreter/VM, type-mismatch errors will lose their line/column entirely (hunt-list item 5: error variants constructed without a source span). Fix: take a `Span` parameter (or add `*_at` variants matching `set_index_at`) and thread the call-site span through.
+
+5. [MINOR] src/channel.rs:471 — `value.promote_for_send()` runs *before* the channel validates the send (buffer-byte limit at lines 473–478, closed-channel check at line 481, capacity limit at 484–489). A send that is rejected still permanently flips every header in the graph to `MODE_SHARED`, so the sender's still-local value pays atomic RMW on every subsequent clone/drop even though nothing ever crossed a thread boundary. Fix: promote after the checks accept the item (e.g., immediately before `push_buffered` at line 492/501).
+
+REVIEW VERDICT: FINDINGS 5
