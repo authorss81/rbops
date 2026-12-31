@@ -1883,7 +1883,7 @@ if grep -qE '\[(BLOCKER|CRITICAL)\]|\*\*?(BLOCKER|CRITICAL)\*\*?|(^|[^A-Za-z])(B
   # that fails again and then passes leaves the sequence easy to get wrong), and
   # phase-015 shipped to redblue twice with `.done` absent and `.failed` present,
   # so it was queued for a third attempt against work already merged.
-  rm -f "$(marker "$phase" .failed)" "$(marker "$phase" .deferred)" \
+  rm -f "$(marker "$phase" .failed)" "$(marker "$phase" .blocked)" "$(marker "$phase" .deferred)" \
         "$(marker "$phase" .deferred_attempts)" "$(marker "$phase" .checkpoint)"
   touch "$(marker "$phase" .done)"
   [ -f "$(marker "$phase" .done)" ] || { log "$phase FAILED to write .done"; return 3; }
