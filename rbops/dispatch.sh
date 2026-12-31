@@ -332,8 +332,32 @@ cmd_select() {
   # progress clears the counters (gate pass wipes .deferred/.deferred_attempts).
   local yield_at="${RBOPS_DEFER_YIELD_AT:-3}"
   case "$yield_at" in ''|*[!0-9]*) yield_at=3;; esac
+  # Priority hierarchy (enforced automatically from both explicit .priority and
+  # title/finding markers so no nightly regression or ledger defect can ever be
+  # starved behind normal roadmap phases):
+  #   Tier -1: Nighttime / nightly sweep regressions (F-NIGHTLY-*, COMPILER_REGRESSION)
+  #   Tier  0: Out-of-scope / [BLOCKED_BY_CORE] / ledger defects (F-NNN-NN, PKG-00X, SYS-00X)
+  #   Tier  1: Normal queued phases (lowest numeric id first)
   local ordered_ids
-  ordered_ids="$( "$JQ" -r '.phases | map(. + { _tier: (if .priority == "regression" then -1 elif .priority == "unblock" then 0 else 1 end), _num: ((.id | ltrimstr("phase-")) | tonumber) }) | sort_by([._tier, ._num]) | .[].id' "$PHASES" 2>/dev/null | tr -d '\r' )"
+  ordered_ids="$( "$JQ" -r '
+    .phases
+    | map(. + {
+        _txt: ((.title // "") + " " + (.finding // "")),
+        _tier: (
+          if (.priority == "regression")
+             or (((.title // "") + " " + (.finding // "")) | test("F-NIGHTLY-|COMPILER_REGRESSION|nightly sweep"; "i"))
+          then -1
+          elif (.priority == "unblock" or .priority == "out_of_scope")
+               or (((.title // "") + " " + (.finding // "")) | test("\\[BLOCKED_BY_CORE\\]|OUT_OF_SCOPE_FINDINGS_LEDGER|F-[0-9]{3}-[0-9]{2}|PKG-00[1-6]|SYS-00[5-7]"))
+          then 0
+          else 1
+          end
+        ),
+        _num: ((.id | ltrimstr("phase-")) | tonumber)
+      })
+    | sort_by([._tier, ._num])
+    | .[].id
+  ' "$PHASES" 2>/dev/null | tr -d '\r' )"
 
   # 1. resume a deferral — unless it has already yielded priority
   p="$( printf '%s\n' "$ordered_ids" \
