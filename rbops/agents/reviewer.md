@@ -87,6 +87,12 @@ in the review - it is the most useful thing you can tell the next reader.
    - A gate weakened: `#[ignore]` added, `// skip` added, threshold lowered, tolerance widened, `expect(...)` demoted, try/catch swallowing, `.unwrap_or_default()` on a Result that should propagate, a `return Ok(())` early-exit.
    - A commit that only touches docs, comments, whitespace, or lockfiles.
    - "Implemented" where the code path is unreachable.
+   - **Shallow / toy / stubbed delivery**: a phase claiming a world-class feature
+     (e.g., WASM/WASI emitter, native backend, FFI, async reactor, crypto, LSP)
+     while shipping only a wrapper, stub, partial subset, or error-returning
+     placeholder is a **BLOCKER** — require the full implementation or an
+     explicit `[OPEN]` entry in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` for the
+     blocking subsystem before approving.
 
 2. **PANIC AND UB PATHS** — anything user-reachable that can abort instead of erroring:
    `unwrap()`, `expect()`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, direct slice indexing `xs[i]`, `array[i]`, integer overflow in debug, unchecked `as` casts narrowing width, division, `unwrap_or` on arithmetic, recursion without a depth bound, unbounded `loop`, string slicing on a non-char-boundary.

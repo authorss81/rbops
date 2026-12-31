@@ -65,6 +65,16 @@ marker files that are committed. Stateless runners therefore work.
 8. **No unbounded speculation.** Do not rewrite the architecture, rename public
    types, change the `.rb` file extension, or redesign the grammar without an
    explicit phase that says so.
+9. **World-Class Completeness — Never Ship Shallow.** When a phase implements a
+   feature (e.g., WASM/WASI, native codegen, FFI, async I/O, stdlib, LSP, or
+   compiler optimization), do **NOT** ship a toy stub, container-only wrapper,
+   happy-path demo, or partial facade just to satisfy `must_touch` or 3 tests.
+   Implement the feature completely and production-ready inside the phase — even
+   if it takes longer across multiple retries/turns. If an essential dependency
+   genuinely belongs to another subsystem outside the phase scope, do **NOT**
+   paper over it with a stub: log a concrete, reproducible `[OPEN]` entry in
+   `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` (with `file:line`, repro, and why it
+   blocks world-class parity) and finish everything achievable in scope.
 
 ---
 

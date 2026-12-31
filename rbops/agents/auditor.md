@@ -129,6 +129,7 @@ Rules:
 - `accept` must be checkable by `cargo`/`rbops/verify.sh`. "Works correctly" is not acceptable. "`rb test` reports 0 failures across >=40 blocks" is.
 - `finding` MUST contain a real `file:line`. If you cannot cite one, do not create the phase.
 - Correctness and safety phases before feature phases. Test infrastructure before anything that needs tests.
+- **World-Class Completeness**: reject shallow/stubbed implementations as complete. If a shipped subsystem (e.g., WASM, native codegen, FFI, async, stdlib) only covers a partial subset or emits stubs, file an `[OPEN]` finding with `file:line` and promote a follow-up phase until it reaches full production parity with Rust/Go/Zig.
 - Max 12 phases per audit. Prefer 0–4 truly necessary critical ones over padding the queue.
 - Order `depends_on` so that unblocking work comes first.
 
