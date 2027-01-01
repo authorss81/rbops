@@ -1,0 +1,29 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by inspecting the actual implementation of `CycleTestLock` and the purple-buffer handoff.
+[0m✱ [0mGrep "buffer_purple_root\(|flush_buffer_to_shared\(" [90min src/value.rs · 24 matches[0m
+[0m✱ [0mGrep "CycleTestLock|cycle_test_lock" [90min . · 100 matches[0m
+[0m→ [0mRead src/value.rs [90m[offset=4700, limit=130][0m
+> reviewer · deepseek-v4.1-flash-free
+Now let me examine the purple buffer plumbing and the TLS destructor the diagnosis blames.
+[0m✱ [0mGrep "THREAD_PURPLE|PurpleState|impl Drop for .*Purple|thread_local!|struct PurpleBuffer" [90min src/value.rs · 11 matches[0m
+[0m→ [0mRead src/value.rs [90m[offset=6160, limit=165][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me confirm where purple roots are buffered in production, and inspect the two tests that originally failed.
+[0m✱ [0mGrep "Value::record\(|Value::list\(" [90min src/stdlib.rs · 7 matches[0m
+[0m→ [0mRead src/value.rs [90m[offset=265, limit=45][0m
+[0m→ [0mRead src/value.rs [90m[offset=9880, limit=115][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check whether ordinary container construction buffers purple roots (which would mean unlocked tests can still pollute the shared queue).
+[0m→ [0mRead src/value.rs [90m[offset=5028, limit=32][0m
+[0m→ [0mRead src/value.rs [90m[offset=5290, limit=80][0m
+[0m✱ [0mGrep "cycle_test_lock|#\[test\]" [90min src/stdlib.rs · 0 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I have enough to synthesize. Two things stand out: the new tests deliberately release the serial lock mid-body (violating the invariant the same file documents at `src/value.rs:4758-4762`), and the fix only covers locked threads while `ThreadPurpleState::drop` (`src/value.rs:6200`) still flushes unlocked/child threads' roots into the shared queue at arbitrary times.
+
+FINDINGS:
+1. [MAJOR] src/value.rs:10036 — Test 1 (`edge_serial_lock_handoff_flushes_private_roots_before_release`) calls `drop(guard)` to release `CYCLE_TEST_SERIAL` and then keeps touching process-wide collector state for the rest of the body: `collect_cycles_locked()` (~10042), plus trailing `drop(root)`/`drop(collection)` (~10047-10048). The same pattern appears in test 2 (`drop(guard)` then `try_collect_cycles_step()` / `collect_cycles_locked()`) and test 3. The invariant documented immediately above the type in this same file is explicit: “Every lib unit test that … creates, mutates, or releases a cycle-capable value … must hold this lock for its whole body — not merely around its assertions” (src/value.rs:4758-4762). Releasing the lock mid-test lets these tests' root-buffering and `collect_cycles_locked()` sweeps interleave with the next serial-locked test's exact-count assertions — precisely the race F-343-01 describes — and any roots buffered after the release still flush to `SHARED_PURPLE_BUFFER` from this thread's TLS destructor with no lock held. — Fix: do not run global-state assertions after the guard is dropped; e.g. re-acquire `let guard = test_lock();` immediately after the drop before calling `collect_cycles_locked()`, or restrict the post-drop observation to a single `shared_purple_addresses().contains(...)` check with no collection and no cycle-capable values still live past the drop.
+2. [MAJOR] src/value.rs:6200 — The fix only serialises handoff for threads that happen to hold `CycleTestLock`. `ThreadPurpleState::drop` (src/value.rs:6200-6207) still pushes any thread's private roots into `SHARED_PURPLE_BUFFER` at thread teardown, and roots reach that private buffer from ordinary write paths (`register_cycle_node` src/value.rs:5040, `note_released_value` src/value.rs:5305, `note_released_scope` src/value.rs:5355, record mutation src/value.rs:291) on *any* thread, including unlocked lib tests and child threads that a locked test spawns. `purple_roots_buffered()` counts `own + shared` (src/value.rs:6300-6304), so the exact-total assertions at src/value.rs:9928 (`== 2`) and src/value.rs:9944 (`== 0`) remain exposed to a foreign thread's teardown flush. Marking F-343-01 `[RESOLVED by phase-345]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and “Known gaps: None” in the REPORT overstates what changed: the window narrowed, the unserialised write into the shared queue did not go away. — Fix: make the two exact-total assertions address-based using the helpers this phase already added (assert the specific buffered addresses are present/absent instead of `purple_roots_buffered() == N`), and/or in `cfg(test)` route a teardown flush from a thread that does not hold `CYCLE_TEST_SERIAL` to a quarantine the count does not include.
+3. [MINOR] src/value.rs:10078 — Test 2's failure assertion is mislabelled: `try_collect_cycles_step()` returns `CycleSweepError::Busy` because *this same thread* already holds `lock_cycle_collection()`, not because “another collector holds the lock” as the assertion message at ~10085 claims. It pins mutex non-reentrancy, not the cross-thread busy path it advertises. Similarly, test 3's `watch.upgrade().is_none()` reclamation assertion is satisfied by the registry backstop armed by the explicit `cycle.register_cycle_candidate()` call just above the `buffer_purple_root` at src/value.rs:10113, so it does not prove the handed-off purple root was the thing consumed. — Fix: assert `shared_purple_addresses()` no longer contains the handed-off address after the sweep, and add a real second-thread busy test (spawn a thread that holds the collection lock while the test calls `try_collect_cycles_step()`).
+
+REVIEW VERDICT: FINDINGS 3
