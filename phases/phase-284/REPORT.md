@@ -115,7 +115,7 @@ unrelated feature work is carried in the working tree.
 | `edge_guard_drop_is_silent_while_the_test_body_is_unwinding` (`src/value.rs`) | `F-343-01` / failure channel: a guarded test body that panics preserves the original failure message instead of a drop-time double panic, clears its leaked roots during unwind, and a subsequent guarded acquisition recovers the poisoned serial lock. |
 | `edge_child_thread_deferred_roots_enter_shared_queue_and_busy_step_refuses` (`src/value.rs`) | `F-343-01` / `resource_limit`: a busy collector still refuses a bounded step with `Err(CycleSweepError::Busy)`; a child thread's parked step hands its deferred live root to the shared queue (`purple_roots_buffered() == 1`) and the explicit drain empties it. |
 | `edge_guarded_deliberate_handoff_keeps_private_roots_without_panicking` (`src/value.rs`) | `F-343-01` / `resource_limit`: a thread holding `cycle_test_lock()` that opts into deliberate handoff retains its buffered private root after the guard drops without panicking, keeps it out of `SHARED_PURPLE_BUFFER` during the guarded lifetime, and can still drain it in cleanup. |
-| `edge_guarded_thread_without_opt_in_reports_and_clears_private_leak` (`src/value.rs`) | `F-343-01` / `resource_limit` / failure channel: a guarded thread that did NOT opt in panics with the leaked-root count when it retains a private root, and the guard clears the banned root so later tests do not cascade. |
+| `edge_guarded_thread_without_opt_in_discards_and_clears_private_leak` (`src/value.rs`) | `F-343-01` / `resource_limit`: a guarded thread that did NOT opt in has its private root discarded and counted by guard teardown, keeps it out of `SHARED_PURPLE_BUFFER`, and clears the private buffer so later tests do not cascade. |
 | `edge_guarded_deliberate_handoff_still_reports_shared_leak` (`src/value.rs`) | `F-343-01` / `resource_limit` / failure channel: opting into deliberate handoff exempts only the private buffer; a root leaked directly into `SHARED_PURPLE_BUFFER` still panics and is cleared. |
 | `edge_stage2_thread_jumps_mirror_matches_rust_on_cycles_and_out_of_range_targets` (`tests/bootstrap_selfhost_test.rs`) | `F-037-02` / `malformed_input`: drives the actual Stage-2 `thread_jumps` mirror through `bootstrap/thread_jumps_selftest.rbl` with hand-built decoded blocks covering cyclic chains, out-of-range targets, self/backward edges, unrelated back-edges and the end sentinel, and asserts every output instruction matches the Rust `thread_jumps`. |
 
@@ -141,7 +141,9 @@ unrelated feature work is carried in the working tree.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | default parallel run (`cargo test --lib`, this review-fix run): 1211 passed, 0 failed, 0 ignored |
+| `cargo test --lib` | 1224 passed, 0 failed, 0 ignored |
+| `cargo test --lib doc_link_tests::doc_links_resolve_to_public_items` | 1 passed, 0 failed |
+| `cargo test --lib value::cycle_registry_tests` | 62 passed, 0 failed |
 | `cargo test --lib edge_guarded_` | 3 passed, 0 failed (guarded deliberate-handoff and leak-reporting tests) |
 | `cargo test --test bootstrap_selfhost_test edge_nested_else_if_ladders_have_no_jump_to_jump_targets` | 1 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test edge_wide_import_lists_compile_in_bounded_call_depth` | 1 passed, 0 failed |
@@ -163,14 +165,13 @@ unrelated feature work is carried in the working tree.
 
 ## Known gaps / follow-ups
 
-- None in phase-284 scope. The `F-343-01` cycle-registry test isolation race is
-  fixed by keeping production handoff unconditional while making it opt-in per
-  thread in `cfg(test)`, so unguarded libtest workers can never publish their
-  teardown roots into `SHARED_PURPLE_BUFFER`; deliberate child-thread handoff
-  tests opt in explicitly. `CycleTestLock::drop` reports leaks in the owning
-  test (with its name and leaked root count) in a live frame, suppresses that
-  panic while already unwinding so no double panic aborts the process, and all
-  touched locks recover from poisoning. Guarded tests that previously left
-  buffered candidates behind collect their own roots at the end of their test
-  scope. The default parallel `cargo test --lib` run is green without
-  `--test-threads=1`. No follow-ups remain.
+- None in phase-284 scope. Resuming on top of phase-345 merged both cycle-test
+  isolation intents: phase-345's sealed guard, discarded-root accounting,
+  `flush_for_handoff`, and registry-teardown suppression are retained alongside
+  phase-284's opt-in test-thread purple handoff, owner-named shared-queue leak
+  checks, and guarded-test cleanup. Production handoff remains unconditional;
+  in `cfg(test)` it is opt-in per thread and guard teardown discards private
+  roots while reporting any shared-queue leak. The merge also removed the
+  `enable_purple_handoff_for_thread` intra-doc link from a production doc
+  comment that is compiled without `cfg(test)`, fixing the private-doc gate.
+  No follow-ups remain.
