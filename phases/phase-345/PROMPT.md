@@ -4,26 +4,103 @@
 
 | | |
 |---|---|
-| Severity | \critical\ |
-| Risk | \low\ |
+| Severity | `critical` |
+| Risk | `low` |
 | Depends on | phase-343 |
 | Timeout | 90 min |
-| Must change | \src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md\ |
+| Must change | `src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` |
 
-## You must change \src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md
-This phase declares \must_touch: [src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md]\. The gate fails the phase unless at
-least one changed file falls under it.
+## You must change `src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`
+
+This phase declares `must_touch: [src/value.rs or docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md]`. The gate fails the phase unless at
+least one changed file falls under it. Writing tests, documentation or a report
+is not enough — if you finish without touching that area, the phase fails on
+exactly that check.
+
 
 ## Evidence — verified finding
 
-\docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md (F-343-01): In v0.59.4 CI run 53105721117 (fast job, d393024), value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep failed at src/value.rs:9902:9 ('a dead root behind a parked sweep must not stay buffered: left: 2, right: 0'; 1200 passed; 1 failed).
-\
+```
+docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md (F-343-01): In v0.59.4 CI run 53105721117 (fast job, d393024), value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep failed at src/value.rs:9902:9 ('a dead root behind a parked sweep must not stay buffered: left: 2, right: 0'; 1200 passed; 1 failed).
+```
+
+**Re-verify this before you change anything.** If the finding no longer
+reproduces on `main`, stop and write that to `FINDINGS.md` — a stale phase must
+never be "fixed" by inventing a change.
+
 ## Goal
 
 Diagnose and fix why a dead root behind a parked sweep stays buffered (left: 2, right: 0) in src/value.rs cycle registry compaction without regressing per-thread trial-deletion collector semantics or Layer 1-4 memory invariants.
 
-## Acceptance criteria
+## Method
 
-- cargo test --lib value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep passes reliably.
-- All value::cycle_registry_tests pass with zero regressions and leak verifier clean.
-- Mark F-343-01 [RESOLVED by phase-345] in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.
+1. Read `AGENTS.md` in full. Obey every hard rule; they are not negotiable.
+2. Reproduce the finding. Record the exact command and the exact wrong output.
+3. Write the failing test FIRST. Watch it fail. Do not touch production code
+   until you have a red test that fails for the right reason.
+4. Make the smallest change that turns it green.
+5. Run the four gates yourself before claiming anything:
+
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test --all-targets
+   ./rbops/verify.sh phase-345
+   ```
+
+6. Write `REPORT.md` in the exact shape required by `AGENTS.md` section 4.
+
+## Definition of done
+
+- [ ] cargo test --lib value::cycle_registry_tests::edge_step_compacts_dead_roots_after_a_parked_sweep passes reliably.
+- [ ] All value::cycle_registry_tests pass with zero regressions and leak verifier clean.
+- [ ] Mark F-343-01 [RESOLVED by phase-345] in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.
+
+## Test requirements — non-negotiable
+
+From `AGENTS.md` section 3. Tick each row that applies to this change. For
+every row you do NOT cover, write one line in `REPORT.md` saying why.
+
+- [ ] empty — covered / N/A + why
+- [ ] singleton — covered / N/A + why
+- [ ] boundary — covered / N/A + why
+- [ ] out_of_bounds — covered / N/A + why
+- [ ] type_mismatch — covered / N/A + why
+- [ ] numeric_boundary — covered / N/A + why
+- [ ] unicode — covered / N/A + why
+- [ ] nesting_recursion — covered / N/A + why
+- [ ] duplicate_missing_keys — covered / N/A + why
+- [ ] malformed_input — covered / N/A + why
+- [ ] resource_limit — covered / N/A + why
+
+You must also:
+
+- at least 3 new `#[test]` functions (or at least 2 new Redblue `test` blocks).
+  This is a floor, not a target: it catches "no verification at all". Whether
+  your tests COVER the change is judged by the reviewer, and an untested branch
+  is a MAJOR finding that sends the phase back.
+- at least 1 test named `edge_*`
+- at least 1 test that asserts a **failure** is produced, not just a success
+- zero new `#[ignore]`, `// skip`, or `allow(clippy::` suppressions
+- zero newly-failing pre-existing tests
+
+## Constraints
+
+- Do not touch `.github/workflows/`, `rbops/`, `.opencode/agent/`, or
+  `rbops/phases.json`. The gate rejects these paths, and the bot token has no
+  `workflows` scope so a push touching `.github/` is refused by GitHub.
+- Do not weaken, delete or re-scope any existing test.
+- Do not change the language surface listed in `phases/INVARIANTS.md`.
+- Keep the diff on-topic. A refactor smuggled into a bug-fix phase is a
+  review BLOCKER.
+- Do not update README or ROADMAP to claim this works. Update them only when
+  the gate is green and you have run the examples yourself.
+
+## If you are blocked
+
+Do not fake progress. Write what you tried, the exact error, and what you
+believe is required into `FINDINGS.md`, then stop.
+
+A blocked phase with an honest report is worth more than a green phase with a
+lie in it. `verify.sh` will reject the phase anyway; a fabrication only adds a
+blocking review finding on top.

@@ -73,31 +73,70 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: { ref: main }
 
-      - name: Intake [BLOCKED_BY_CORE] issues into priority-0 phases
+      - name: Intake [BLOCKED_BY_CORE] issues, redblue CI failures & [OPEN] ledger rows
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GH_PAT || github.token }}
         run: |
           set -uo pipefail
-          ISSUES_JSON=$(gh api "/repos/${{ github.repository }}/issues?state=open&per_page=50" \
-            --jq '[.[] | select(.pull_request == null) | {number, title, body, authorAssociation: .author_association}]' 2>/dev/null || echo '[]')
-          python3 - "$ISSUES_JSON" <<'PY'
+          gh api "/repos/${{ github.repository }}/issues?state=open&per_page=50" \
+            --jq '[.[] | select(.pull_request == null) | {number, title, body, authorAssociation: .author_association}]' \
+            > /tmp/intake_issues.json 2>/dev/null || echo '[]' > /tmp/intake_issues.json
+          gh run list -R authorss81/redblue -w "CI" --branch main -L 5 \
+            --json databaseId,status,conclusion,headSha,createdAt \
+            > /tmp/intake_ci_runs.json 2>/dev/null || echo '[]' > /tmp/intake_ci_runs.json
+          gh api "repos/authorss81/redblue/contents/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md" \
+            -H "Accept: application/vnd.github.raw" \
+            > /tmp/intake_ledger.md 2>/dev/null || : > /tmp/intake_ledger.md
+
+          LATEST_FAIL_ID=$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          raw = Path("/tmp/intake_ci_runs.json").read_text(encoding="utf-8", errors="replace").strip()
+          runs = json.loads(raw) if raw else []
+          for r in runs:
+              if r.get("status") == "completed":
+                  if r.get("conclusion") == "failure":
+                      print(r.get("databaseId", ""))
+                  break
+          PY
+          )
+          : > /tmp/intake_ci_fail.log
+          if [ -n "$LATEST_FAIL_ID" ]; then
+            gh run view "$LATEST_FAIL_ID" -R authorss81/redblue --log-failed \
+              > /tmp/intake_ci_fail.log 2>/dev/null || true
+          fi
+
+          python3 - "$LATEST_FAIL_ID" <<'PY'
           import json, re, sys
           from pathlib import Path
 
-          issues = json.loads(sys.argv[1]) if sys.argv[1].strip() else []
-          if not issues:
-              raise SystemExit(0)
+          def _read_json(path):
+              txt = Path(path).read_text(encoding="utf-8", errors="replace").strip()
+              return json.loads(txt) if txt else []
+
+          issues = _read_json("/tmp/intake_issues.json")
+          ci_runs = _read_json("/tmp/intake_ci_runs.json")
+          latest_fail_id = (sys.argv[1] or "").strip()
+          ledger_raw = Path("/tmp/intake_ledger.md").read_text(encoding="utf-8", errors="replace")
+          ci_fail_log = Path("/tmp/intake_ci_fail.log").read_text(encoding="utf-8", errors="replace")
 
           pfile = Path("rbops/phases.json")
           data = json.loads(pfile.read_text(encoding="utf-8"))
           phases = data.get("phases", [])
           tracked = {p.get("upstream_issue") for p in phases if p.get("upstream_issue") is not None}
+          tracked_ci = {str(p.get("upstream_ci_run")) for p in phases if p.get("upstream_ci_run") is not None}
+          all_text = "\n".join(
+              f"{p.get('id','')} {p.get('ledger_id','')} {p.get('title','')} {p.get('finding','')} {p.get('goal','')}"
+              for p in phases
+          )
 
           max_num = max(
               [int(p["id"].split("-")[1]) for p in phases if re.match(r"^phase-\d{3}$", p.get("id", ""))] + [135]
           )
 
           added = []
+
+          # 1. Open [BLOCKED_BY_CORE] / Nightly Corpus Regression GitHub Issues
           for iss in issues:
               num = iss.get("number")
               title = iss.get("title", "").strip()
@@ -140,19 +179,117 @@ jobs:
               tracked.add(num)
               added.append(pid)
 
+          # 2. Automatic Tier -1 phase for latest failing authorss81/redblue CI run on main
+          if latest_fail_id and latest_fail_id not in tracked_ci and latest_fail_id not in all_text and max_num < 999:
+              run_meta = next((r for r in ci_runs if str(r.get("databaseId")) == latest_fail_id), {})
+              sha7 = str(run_meta.get("headSha") or "")[:7]
+              failed_tests = sorted(set(re.findall(r"test\s+([A-Za-z0-9_:]+)\s+\.\.\.\s+FAILED", ci_fail_log)))
+              panics = re.findall(r"panicked at\s+([^\n]+)", ci_fail_log)
+              compile_errs = [ln.strip()[:160] for ln in ci_fail_log.splitlines() if re.search(r"error(\[E\d+\])?:\s+", ln)][:3]
+              if failed_tests:
+                  test_summary = ", ".join(failed_tests[:3])
+              elif compile_errs:
+                  test_summary = compile_errs[0][:80]
+              else:
+                  test_summary = "CI workflow failure"
+              # Avoid duplicating an already-queued (not yet .done) phase for the exact same failing test name.
+              # A previously .done test failing again WILL open a new Tier -1 regression phase automatically.
+              already_covered = bool(failed_tests) and all(
+                  any(
+                      ft in f"{p.get('title','')} {p.get('finding','')}" and not Path(f"phases/{p['id']}/.done").exists()
+                      for p in phases
+                  )
+                  for ft in failed_tests[:3]
+              )
+              if not already_covered:
+                  max_num += 1
+                  pid = f"phase-{max_num:03d}"
+                  excerpt = (
+                      f"Failed tests: {failed_tests[:6]}. Panics: {panics[:3]}."
+                      if failed_tests
+                      else f"Errors: {compile_errs[:3]}."
+                  )
+                  phases.append({
+                      "id": pid,
+                      "title": f"Fix CI regression ({sha7 or latest_fail_id}): {test_summary}"[:140],
+                      "severity": "critical",
+                      "priority": "regression",
+                      "upstream_ci_run": latest_fail_id,
+                      "depends_on": [],
+                      "risk": "low",
+                      "finding": f"Auto-detected failing authorss81/redblue CI run {latest_fail_id} ({sha7}). {excerpt}",
+                      "goal": f"Diagnose and fix the failing test(s)/step(s) in authorss81/redblue CI run {latest_fail_id} ({test_summary}) without regressing existing tests or memory invariants.",
+                      "accept": [
+                          f"All failing test(s) from CI run {latest_fail_id} ({test_summary}) pass reliably.",
+                          "cargo test --lib and cargo clippy --all-targets -- -D warnings pass cleanly.",
+                          "Any matching [OPEN] ledger row is updated to [RESOLVED] with the fix commit/phase."
+                      ],
+                      "must_touch": ["src/", "tests/", "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"],
+                      "failure_assert": "required",
+                      "timeout_min": 90
+                  })
+                  all_text += f"\n{pid} {latest_fail_id} {test_summary}"
+                  added.append(f"{pid}(ci:{latest_fail_id})")
+
+          # 3. Automatic Tier 0 phase for unqueued new [OPEN] rows in OUT_OF_SCOPE_FINDINGS_LEDGER.md
+          if ledger_raw and max_num < 999:
+              # Only auto-queue new post-remediation IDs (F-200+, MEM-*, PKG-*, SYS-*)
+              for line in ledger_raw.splitlines():
+                  if not line.lstrip().startswith("|") or "[OPEN]" not in line:
+                      continue
+                  cols = [c.strip() for c in line.strip().strip("|").split("|")]
+                  if len(cols) < 5:
+                      continue
+                  fid = re.sub(r"[*` ]+", "", cols[0])
+                  m_f = re.match(r"^(F-(\d{3})-\d{2}|MEM-\d{3}|PKG-\d{3}|SYS-\d{3})$", fid)
+                  if not m_f:
+                      continue
+                  if m_f.group(2) and int(m_f.group(2)) < 200:
+                      continue
+                  if fid in all_text:
+                      continue
+                  if max_num >= 999:
+                      break
+                  loc = cols[2][:120] if len(cols) > 2 else ""
+                  desc = cols[3][:600] if len(cols) > 3 else ""
+                  max_num += 1
+                  pid = f"phase-{max_num:03d}"
+                  phases.append({
+                      "id": pid,
+                      "title": f"Fix out-of-scope ledger finding {fid}",
+                      "severity": "high",
+                      "priority": "out_of_scope",
+                      "ledger_id": fid,
+                      "depends_on": [],
+                      "risk": "medium",
+                      "finding": f"Auto-intook [OPEN] finding {fid} from docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md ({loc}): {desc}",
+                      "goal": f"Resolve [OPEN] finding {fid} cleanly on both engines, add regression tests, and mark {fid} [RESOLVED by {pid}] in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.",
+                      "accept": [
+                          f"Finding {fid} reproduction passes cleanly with edge_* and failure-asserting tests.",
+                          f"docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md marks {fid} [RESOLVED by {pid}].",
+                          "cargo test and cargo clippy --all-targets -- -D warnings pass cleanly."
+                      ],
+                      "must_touch": ["src/", "tests/", "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"],
+                      "failure_assert": "required",
+                      "timeout_min": 120
+                  })
+                  all_text += f"\n{pid} {fid}"
+                  added.append(f"{pid}({fid})")
+
           if added:
               data["phases"] = phases
               pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-              print(f"::notice::Intook {len(added)} priority-0 blocker phase(s): {added}")
+              print(f"::notice::Intook {len(added)} priority phase(s): {added}")
           PY
 
           if ! git diff --quiet rbops/phases.json; then
             jq empty rbops/phases.json
             bash rbops/gen-prompts.sh
+            bash rbops/gen-prompts.sh --check
             git config user.name rbops-bot
             git config user.email rbops-bot@users.noreply.github.com
             git add rbops/phases.json phases/
-            git commit -m "chore(intake): queue [BLOCKED_BY_CORE] priority-0 phase(s) [skip ci]"
+            git commit -m "chore(intake): auto-queue CI regression / [OPEN] ledger / [BLOCKED_BY_CORE] phase(s) [skip ci]"
             for i in 1 2 3 4 5; do
               git push origin HEAD:main && break
               git pull --rebase origin main || true
