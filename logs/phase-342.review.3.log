@@ -1,0 +1,37 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "PENDING_DESTROY|deferred|lock_detached_guard|unlock_exclusive|destroy_hook|WRITER_BIT|DETACHED_BIT" [90min src/intrusive.rs · 44 matches[0m
+[0m✱ [0mGrep "lock_detached_guard|unlock_exclusive|PENDING_DESTROY" [90min src · 16 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=150, limit=210][0m
+[0m→ [0mRead src/intrusive.rs [90m[offset=360, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=560, limit=220][0m
+[0m→ [0mRead src/intrusive.rs [90m[offset=780, limit=160][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=1400, limit=120][0m
+[0m✱ [0mGrep "lock_exclusive_guard|unlock_exclusive|lock_exclusive\(|lock_detached_guard|set_detached|try_lock_exclusive" [90min src · 37 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/value.rs [90m[offset=3590, limit=110][0m
+[0m→ [0mRead src/value.rs [90m[offset=3390, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=20, limit=130][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/intrusive.rs [90m[offset=1519, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+I have exhausted my tool budget (12 calls, all in `src/intrusive.rs` / `src/value.rs` / the diff hunks). Here is my synthesis.
+
+What I checked and found sound in the round-3 delta:
+- `ExclusiveWriteGuard::drop` → `unlock_exclusive()` then `finish_pending_destroy::<T>()` ordering (intrusive.rs:210-216, 767-791). `CLAIMED_BIT` is set together with `PENDING_DESTROY_BIT` (intrusive.rs:522-527), so no other thread can enter the gate, lock exclusively, or upgrade a weak handle in the window between clearing `WRITER_BIT` and dropping the payload.
+- The guarded release branch (intrusive.rs:502-529) is only ever taken by the guard-holding thread (`writer_token == token`), so the pending flag is always set and observed by the same thread; no lost-notification race.
+- `HeapRc::unlock_exclusive` (intrusive.rs:1472-1476) does call `finish_pending_destroy::<T>()`; the generic `T` in both guard constructors matches the allocation type at every call site (`CycleCell` in value.rs:3433/3569/3596; `DropCounter` in the tests).
+- Signed-half invariants: every count increment/decrement touches exactly one half, so the sum remains the live-handle count; I could not construct a torn or sign-flipped state that lets the biased fast path destroy early or skip a destroy.
+
+FINDINGS:
+1. [MINOR] src/intrusive.rs:308 — `check_strong_half_overflow` only rejects `next > MAX_STRONG`, while the decrements at src/intrusive.rs:486, 507 and 548-550 are unbounded below and immediately narrowed with `next as i32` (lines 401, 486, 507, 910). A repeated "non-owner thread clones (`shared_delta += 1`) then owner thread drops the returned handle (`local_count -= 1`)" sequence leaves `total` at 1 while `local_count` drifts monotonically negative; after ~2^31 transfers the narrowing cast wraps and turns a deeply negative half into a large positive one, which will trip `check_strong_bound` and abort the process (the same class of abort the resume just fixed). Not practically reachable in a normal program, but the stated invariant in the comment at src/intrusive.rs:161-166 ("signed halves preserve the exact total") only holds if both magnitudes are bounded. Fix: bound both directions (`if next > MAX_STRONG || next < -MAX_STRONG { abort }`) or assert `i32::try_from(next).is_ok()` before every `store`.
+2. [MINOR] src/intrusive.rs:522 — the whole `OWNER_PENDING_DESTROY_BIT` deferred-destroy machinery (set at 522-527, completed at 767-791, wired into every guard via the `finish_pending` fn-pointer at 205-215) is unreachable outside `cfg(test)`. Every production acquisition of `ExclusiveWriteGuard` (src/value.rs:3433, 3569, 3596; src/intrusive.rs:1080, 1111) reconstructs a `ManuallyDrop<HeapRc>` from the counted pointer of a live `&mut Value`/`Shared<T>` handle, so `total_strong_ordered()` is ≥ 1 for the guard's entire lifetime and the `<= 0` branch never fires. The unsafe `drop_in_place::<T>` path is therefore only validated by hand-written tests that reach in with raw headers, and it permanently adds a function pointer to every guard. Either mark the path test-only / document that it guards the public `unsafe` `HeapRc` surface, or remove it so the type-erased destroy hook does not silently become a UB surface if a future caller locks one type's header through another type's handle.
+3. [MINOR] src/intrusive.rs:449 — `Self::check_strong_bound(total.max(0))` clamps a negative total to zero before the corruption check. A negative signed total in `add_ref`'s gate section means the two halves are inconsistent, which is exactly the corruption this guard exists to catch (the resume's fix was a bound-check abort). Clamping makes the check silently accept it. Fix: `Self::check_strong_bound(total)` (the range check already rejects negatives) or assert `total >= 0` explicitly.
+4. [STYLE] src/intrusive.rs:276-284 — the doc comment on `total_strong()` states "The sum is clamped at zero only for a transient torn observation", but the function returns the raw `local + shared` and can be negative; the clamping actually lives in `ref_count()` at lines 836-842. Comment contradicts the code in the one function whose sign semantics were the subject of two review rounds; fix the comment so the negative-sum contract (deliberate, per line 161-166) is stated once, correctly.
+5. [MINOR] docs/PERFORMANCE_HISTORY.md:1414 — the phase dismisses the entire benchmark table as "stayed within run-to-run noise" while the table itself (docs/PERFORMANCE_HISTORY.md:1404-1409) shows a 12.5% interpreter regression (`tight_int_loop` 0.1661 → 0.1869 s) plus 2-3% regressions on `fib_24` and `kostya_matmul --interpreter`, measured with `--runs 3` and no variance reported. AGENTS.md's performance protocol requires verifying the optimization does not regress execution, and three runs cannot distinguish 12.5% from noise; this is the one measurable regression in the phase and it is dismissed rather than investigated. Fix: re-run the interpreter column with enough iterations to report median ± spread (or state the per-run range) and either show the delta is noise or record the regression + cause.
+
+REVIEW VERDICT: FINDINGS 5
