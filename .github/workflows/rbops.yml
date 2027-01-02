@@ -231,9 +231,9 @@ jobs:
                   all_text += f"\n{pid} {latest_fail_id} {test_summary}"
                   added.append(f"{pid}(ci:{latest_fail_id})")
 
-          # 3. Automatic Tier 0 phase for unqueued new [OPEN] rows in OUT_OF_SCOPE_FINDINGS_LEDGER.md
+          # 3. Automatic Tier 0 phase for ANY unqueued [OPEN] row in OUT_OF_SCOPE_FINDINGS_LEDGER.md
+          # (No <200 blind spot: stale pre-200 rows are reconciled, so every [OPEN] row is real.)
           if ledger_raw and max_num < 999:
-              # Only auto-queue new post-remediation IDs (F-200+, MEM-*, PKG-*, SYS-*)
               for line in ledger_raw.splitlines():
                   if not line.lstrip().startswith("|") or "[OPEN]" not in line:
                       continue
@@ -241,11 +241,10 @@ jobs:
                   if len(cols) < 5:
                       continue
                   fid = re.sub(r"[*` ]+", "", cols[0])
-                  m_f = re.match(r"^(F-(\d{3})-\d{2}|MEM-\d{3}|PKG-\d{3}|SYS-\d{3})$", fid)
+                  m_f = re.match(r"^(F-\d{3}-\d{2}|MEM-\d{3}|PKG-\d{3}|SYS-\d{3})$", fid)
                   if not m_f:
                       continue
-                  if m_f.group(2) and int(m_f.group(2)) < 200:
-                      continue
+                  # Skip rows that are already referenced by an unfinished or done phase in phases.json
                   if fid in all_text:
                       continue
                   if max_num >= 999:
@@ -275,6 +274,71 @@ jobs:
                   })
                   all_text += f"\n{pid} {fid}"
                   added.append(f"{pid}({fid})")
+
+          # 4. Automatic .done -> [RESOLVED] ledger reconciler:
+          # Only flip a finding row to [RESOLVED] when ALL phases referencing it are .done!
+          import base64, subprocess
+          id_re = re.compile(r"\b(F-\d{3}-\d{2}|MEM-\d{3}|PKG-\d{3}|SYS-\d{3})\b")
+          fid_to_phases = {}
+          for p in phases:
+              fids = set()
+              lid = str(p.get("ledger_id") or "").strip()
+              if lid:
+                  fids.add(lid)
+              for m_id in id_re.findall(f"{p.get('title','')}"):
+                  fids.add(m_id)
+              for f_id in fids:
+                  fid_to_phases.setdefault(f_id, []).append(p["id"])
+          resolved_map = {}
+          for f_id, pids in fid_to_phases.items():
+              if pids and all(Path(f"phases/{pid}/.done").exists() for pid in pids):
+                  resolved_map[f_id] = ", ".join(sorted(set(pids)))
+
+          if ledger_raw and resolved_map:
+              l_lines = ledger_raw.splitlines()
+              l_changed = []
+              for i, ln in enumerate(l_lines):
+                  if not ln.lstrip().startswith("|"):
+                      continue
+                  cols = [c.strip() for c in ln.strip().strip("|").split("|")]
+                  if len(cols) < 5:
+                      continue
+                  fid = re.sub(r"[*` ]+", "", cols[0])
+                  status_col = cols[-1]
+                  if fid in resolved_map and "[OPEN" in status_col and "RESOLVED" not in status_col and "PARTIAL" not in status_col:
+                      cols[-1] = f"`[RESOLVED by {resolved_map[fid]}]`"
+                      l_lines[i] = "| " + " | ".join(cols) + " |"
+                      l_changed.append(fid)
+              if l_changed:
+                  new_ledger = ("\n".join(l_lines) + "\n").encode("utf-8")
+                  for _att in range(1, 4):
+                      try:
+                          meta_raw = subprocess.check_output(
+                              ["gh", "api", "repos/authorss81/redblue/contents/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"],
+                              text=True,
+                          )
+                          meta = json.loads(meta_raw)
+                          payload = json.dumps({
+                              "message": f"chore(ledger): auto-mark {', '.join(l_changed)} [RESOLVED] [skip ci]",
+                              "content": base64.b64encode(new_ledger).decode("ascii"),
+                              "sha": meta["sha"],
+                              "branch": "main",
+                          })
+                          pf = Path("/tmp/intake_ledger_put.json")
+                          pf.write_text(payload, encoding="utf-8")
+                          pr = subprocess.run(
+                              ["gh", "api", "-X", "PUT", "repos/authorss81/redblue/contents/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", "--input", str(pf)],
+                              capture_output=True, text=True,
+                          )
+                          if pr.returncode == 0:
+                              print(f"::notice::Auto-marked {len(l_changed)} ledger row(s) [RESOLVED]: {l_changed}")
+                              break
+                          if "409" not in pr.stderr:
+                              print(f"::warning::Ledger auto-resolve failed: {pr.stderr[:200]}")
+                              break
+                      except Exception as ex:
+                          print(f"::warning::Ledger auto-resolve error: {ex}")
+                          break
 
           if added:
               data["phases"] = phases
