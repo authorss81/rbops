@@ -1,12 +1,34 @@
 [0m
 > reviewer · deepseek-v4.1-flash-free
-[0m✱ [0mGrep "unwrap\(\)|expect\(|panic!|unreachable!|todo!|unimplemented!|\.unwrap_or" [90min src/formats.rs · 43 matches[0m
-[0m→ [0mRead src/stream.rs [90m[limit=200][0m
+I'll start by scanning the new code for panic paths and unbounded recursion.
+[0m✱ [0mGrep "unwrap\(\)|expect\(|panic!|unreachable!|todo!|unimplemented!|\[0\]|\[i\]|\[index\]|level = |ALIAS|alias_nodes|MAX_|LIMIT" [90min src/formats.rs · 66 matches[0m
+[0m✱ [0mGrep "unwrap\(\)|expect\(|panic!|unreachable!|todo!|\[0\]|MAX_|slot|HashMap|BTreeMap" [90min src/stream.rs · 69 matches[0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead src/stream.rs [90m[offset=201, limit=260][0m
-[0m✱ [0mGrep "\[[a-z_]+ *[+\-]\s*1\]|\[\.\.|\[[a-z_]+\]|as usize|as u8|as u16|as i64" [90min src/formats.rs · 62 matches[0m
+[0m→ [0mRead src/formats.rs [90m[offset=1320, limit=200][0m
+[0m→ [0mRead src/formats.rs [90m[offset=1520, limit=200][0m
 > reviewer · deepseek-v4.1-flash-free
-[0m→ [0mRead src/formats.rs [90m[offset=1125, limit=100][0m
-[0m→ [0mRead src/stream.rs [90m[offset=461, limit=260][0m
+Now the streaming code and YAML writer/XML parser.
+[0m→ [0mRead src/formats.rs [90m[offset=1720, limit=180][0m
+[0m→ [0mRead src/stream.rs [90m[offset=100, limit=200][0m
 > reviewer · deepseek-v4.1-flash-free
-[91m[1mError: [0mFree usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.
+[0m→ [0mRead src/formats.rs [90m[offset=1900, limit=200][0m
+[0m→ [0mRead src/stream.rs [90m[offset=300, limit=190][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/formats.rs [90m[offset=2100, limit=175][0m
+[0m✱ [0mGrep "fn csv_parse|csv_parse\(|strip_prefix\('\\\\u\{feff\}'" [90min src · 1 match[0m
+> reviewer · deepseek-v4.1-flash-free
+[0m✱ [0mGrep "fn next_line_bounded|fn next_raw_line_bounded|MAX_RECORD|read_line|take\(" [90min src/vfs.rs · 7 matches[0m
+[0m→ [0mRead src/stream.rs [90m[offset=640, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+I've reached the tool budget. Synthesizing from what I read.
+
+FINDINGS:
+1. [BLOCKER] src/formats.rs:2154 — `decode_entities` does `let original = self.chars.clone();`, i.e. it clones the **entire document's** `Vec<char>` (4 bytes per char) once for **every** attribute value, because `parse_element` calls it per attribute at src/formats.rs:2056 (`let value = self.decode_entities(&raw)?;`). Parsing cost is therefore Θ(document_chars × attribute_count): a ~1 MB XML document with ~100k short attributes (`<a x1="v" x2="v" …/>` ≈ 8 bytes/attribute) performs ~100k × 4 MB ≈ hundreds of GB of `memcpy` and hangs/OOMs the interpreter, from a module whose whole point (per SPEC.md:2236-2240) is to be the *safe* XML reader. `xml.parse` input is fully attacker-controlled Redblue text and there is no document-size cap. — Fix: do not swap `self.chars`/`self.at` at all. Factor the loop into a free function `decode_entity_text(text: &str, remaining_budget: &mut usize) -> Result<String, String>` over the attribute's own `&str` (slices/`Peekable<Chars>`), and keep one shared expansion counter passed in. — VERIFIED: traced `xml_parse` → `parse_element` (src/formats.rs:2056, inside the per-attribute `loop` at 2007) → `decode_entities` (src/formats.rs:2153-2173), whose first statement is `let original = self.chars.clone();` (line 2154) and which is called once per `key="value"` pair.
+
+2. [MINOR] src/formats.rs:2221 — Numeric character references bypass the XML character set check that this round just added: `char::from_u32(code)` accepts `&#0;`, `&#1;`, `&#xB;` etc., so `xml.parse("<a>&#0;</a>")` silently produces a `Value::Text` containing NUL/C0 controls while `xml.stringify` refuses to write the very same value (`is_xml_char` at src/formats.rs:2335-2340, used at 2345). Result: parse accepts documents that its own stringify cannot re-emit, and a forbidden character is smuggled into Redblue text. — Fix: after `char::from_u32(code)`, reject with `if !is_xml_char(c) { return Err(format!("Invalid XML: character reference '&{name};' is not allowed in XML")); }`. No test currently pins this (the new `edge_xml_stringify_rejects_control_characters` test covers only the stringify side).
+
+3. [MINOR] src/formats.rs:2287 — `write_xml_element` emits `out.push_str(attribute_name)` without the `is_xml_name` validation that element names receive at src/formats.rs:2259 (`if !is_xml_name(name)`). A record such as `{name:"a", attributes:{"bad name":"x", "1<":"y"}, children:[]}` therefore yields `a bad name="x" 1<="y"` — output that `xml.parse` will refuse, exactly the class of defect the control-character fix in this same round was added to close. Note: I could only read up to line 2274 of this function (output truncated), so I could not see lines 2275-2286 and cannot rule out a check there; if one exists this finding is void. — Fix if absent: `if !is_xml_name(attribute_name) { return Err(format!("xml.stringify: '{attribute_name}' is not a valid XML attribute name")); }`, plus a test that asserts the refusal on both engines.
+
+4. [MINOR] phases/phase-323/REPORT.md:33 — The "What changed" table row says `tests/formats_streaming_test.rs | +668 | 24 new integration tests`, but the "Tests added" table that follows lists 30 test names and the Gates table reports `30 passed`; the count is wrong in one of the two places. Relatedly, five entries in the table (`edge_toml_stringify_refuses_non_finite_and_deep_values`, `edge_yaml_stringify_refuses_non_finite_and_deep_values`, `edge_toml_and_yaml_stringify_refuse_deeply_nested_values`, `edge_xml_refuses_depth_over_the_limit`, `edge_xml_parse_refuses_the_depth_limit`) appear to pin the same depth-guard branch, which reads as test-quota padding added in the last fix round. I could not read the test bodies inside my call budget, so I cannot confirm whether they differ (e.g. tree-walker vs bytecode): if they do not, consolidate them and spend the slot on an uncovered row instead (YAML `---`/`...` document markers, single-quoted `''` escape round-trip, or a `\r`-only line CSV stream). — Fix: reconcile the 24/30 count and confirm/consolidate the duplicate depth tests.
+
+REVIEW VERDICT: FINDINGS 4
