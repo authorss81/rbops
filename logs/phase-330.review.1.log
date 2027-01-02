@@ -1,0 +1,37 @@
+[0m
+> reviewer · deepseek-v4.1-flash-free
+I'll start by scanning the new server for panic-prone constructs and reading it in chunks.
+[0m✱ [0mGrep "unwrap\(\)|expect\(|panic!|unreachable!|todo!|unimplemented!|\.remove\(|\.unwrap_or|\[[0-9a-z_]+\]" [90min src/lsp_server.rs · 97 matches[0m
+[0m→ [0mRead src/lsp_server.rs [90m[offset=1, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lsp_server.rs [90m[offset=400, limit=200][0m
+[0m→ [0mRead src/lsp_server.rs [90m[offset=200, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lsp_server.rs [90m[offset=600, limit=200][0m
+[0m→ [0mRead src/lsp_server.rs [90m[offset=800, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lsp_server.rs [90m[offset=1000, limit=200][0m
+[0m→ [0mRead src/lsp_server.rs [90m[offset=1200, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+[0m→ [0mRead src/lsp_server.rs [90m[offset=2370, limit=220][0m
+[0m→ [0mRead src/lsp_server.rs [90m[offset=2170, limit=200][0m
+> reviewer · deepseek-v4.1-flash-free
+Let me check the test file to see whether the rename and error-path behaviours I suspect are pinned by existing tests.
+[0m✱ [0mGrep "fn lsp_server_|fn edge_|assert|rename|find_references" [90min tests/lsp_server_test.rs · 80 matches[0m
+> reviewer · deepseek-v4.1-flash-free
+I have inspected the transport, dispatch, document sync, rename, semantic tokens, call hierarchy, workspace scan, and the integration tests. Findings below.
+
+FINDINGS:
+1. [MAJOR] src/lsp_server.rs:808 — `on_rename` calls `lsp::find_references(&document.text, line1, col1).unwrap_or_default()` and then falls back at lines 810–813 to `identifier_ranges(&document.text, &old_name)`, i.e. it renames *every* textual occurrence of the identifier in the file when reference analysis fails or returns nothing. An error from the reference engine (e.g. a document with a syntax error mid-edit) is silently converted into a broad, wrong rename instead of a JSON-RPC error. This is exactly the `.unwrap_or_default()`-on-a-Result pattern the hunt list calls out. Fix: propagate the error as `RpcError::new(-32602, …)` and do not text-fallback on `Err`; only fall back on a genuine `Ok(vec![])`, and even then restrict to the resolved declaration name.
+
+2. [MAJOR] src/lsp_server.rs:838 — cross-document rename rewrites every textual occurrence of `old_name` in every other open document via `identifier_ranges(&other.text, &old_name)` without checking that the occurrence binds to the same symbol. Renaming a function `total` in file A rewrites unrelated local variables, record fields, or object properties named `total` in file B, corrupting user code. The existing test (`tests/lsp_server_test.rs:396-400`) only asserts the happy path (a single matching call in doc B), so nothing pins or prevents the false-positive edits. Fix: scope cross-file edits to identifiers that resolve to the same definition (or at least exclude names bound locally in the target document); add an `edge_*` test where another open document contains an unrelated identifier of the same name and assert it is not edited.
+
+3. [MAJOR] src/lsp_server.rs:1093 (and src/lsp_server.rs:697) — both `on_incoming_calls` and `on_workspace_symbol` materialise *every* workspace source file into a `BTreeMap<String, String>` before processing (`MAX_WORKSPACE_FILES = 2000` × `MAX_WORKSPACE_FILE_BYTES = 2 MiB` = ~4 GiB ceiling, with no cap on total bytes) and rescan/re-tokenize the whole tree on every request with no cache. A single request in a normal repo with a few large generated `.rbl` files can pin gigabytes and stall the server. Fix: process files one at a time (read → tokenize → collect → drop) and add a total-bytes-scanned cap; the REPORT's "bounded by MAX_WORKSPACE_FILES / MAX_WORKSPACE_SYMBOLS" claim only bounds file count/output length, not peak memory.
+
+4. [MINOR] src/lsp_server.rs:213 — `exit` is handled before the shutdown-state check and simply breaks out of `run`, which always returns `Ok(())` (line 92), so `rb lsp` exits with status 0 even when `exit` arrives without a prior `shutdown` request. LSP 3.17 requires a non-zero exit code for exit-before-shutdown. Fix: distinguish "exited after shutdown" from "exited without shutdown" and exit 1 in the latter case.
+
+5. [MINOR] src/lsp_server.rs:453 — in `on_did_change` (incremental mode, advertised as `change: 2` at line 337) an incremental edit whose `range` cannot be converted (`utf16_col_to_byte` returns `None`) or whose `start > end` is silently dropped (`continue` at lines 456/461/463), yet line 471 still publishes diagnostics for the now-desynchronised document. The client buffer and server text diverge permanently with no error. Fix: reject the change with a logged error (or request a full resync) instead of continuing; add a test feeding an out-of-range incremental range.
+
+6. [MINOR] src/lsp_server.rs:855 — `on_inlay_hint` computes `range_filter` with `?` inside an `and_then` closure, so an unconvertible range yields `None`, which line 872 treats as "no filter" and returns inlay hints for the entire document rather than an error or the requested range. The same class appears in `on_code_action` (src/lsp_server.rs:903), which ignores the `params.range` field completely and returns fixes for every diagnostic in the document. Fix: validate/convert the requested range explicitly and return `-32602` on failure; filter code actions to the requested range.
+
+REVIEW VERDICT: FINDINGS 6
